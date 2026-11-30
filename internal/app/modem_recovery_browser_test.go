@@ -32,7 +32,7 @@ func TestRecoverySettingsBrowser(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /browser-test", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = io.WriteString(w, `<!doctype html><html><body><div id="root"></div><p id="browser-result">RUNNING</p><script src="/static/htmx.min.js"></script><script src="/browser-test.js"></script></body></html>`)
+		_, _ = io.WriteString(w, `<!doctype html><html><head><link rel="stylesheet" href="/static/app.css"></head><body><div id="root"></div><p id="browser-result">RUNNING</p><script src="/static/htmx.min.js"></script><script src="/browser-test.js"></script></body></html>`)
 	})
 	mux.HandleFunc("GET /browser-test.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
@@ -96,6 +96,21 @@ const recoveryBrowserScript = `
     const root = document.querySelector('#root');
     root.innerHTML = await (await fetch('/ui/settings')).text();
     htmx.process(root);
+    for (const width of [320, 960]) {
+      root.style.width = width + 'px';
+      const checkbox = root.querySelector('#modem-recovery [name="enabled"]');
+      const label = checkbox.closest('label');
+      const text = document.createRange();
+      const node = label.lastChild;
+      const start = node.textContent.search(/\S/);
+      text.setStart(node, start);
+      text.setEnd(node, start + 1);
+      const box = checkbox.getBoundingClientRect();
+      const firstLetter = text.getBoundingClientRect();
+      assert(Math.abs(box.left - label.getBoundingClientRect().left) < 1, 'Checkbox is not left-aligned at width ' + width);
+      assert(firstLetter.left > box.right && box.top < firstLetter.bottom && box.bottom > firstLetter.top, 'Checkbox is not beside its label at width ' + width);
+    }
+    root.style.width = '';
     document.querySelector('#modem-recovery [name="enabled"]').checked = true;
     document.querySelector('#modem-recovery [name="cooldown_minutes"]').value = '60';
     await submit();
