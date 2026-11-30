@@ -73,14 +73,14 @@ const recoveryBrowserScript = `
 (async () => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   const send = async path => { const response = await fetch(path, {method: 'POST'}); assert(response.ok, 'Fixture setup failed'); };
-  const submit = () => new Promise(resolve => {
+  const submit = (selector = '#modem-recovery form', target = '#modem-recovery') => new Promise(resolve => {
     const listener = event => {
-      if (event.detail.target.id !== 'modem-recovery') return;
+      if (!event.detail.target.matches(target)) return;
       document.removeEventListener('htmx:afterSettle', listener);
       resolve();
     };
     document.addEventListener('htmx:afterSettle', listener);
-    document.querySelector('#modem-recovery form').requestSubmit();
+    document.querySelector(selector).requestSubmit();
   });
   const checkFailure = expected => {
     const card = document.querySelector('#modem-recovery');
@@ -109,8 +109,28 @@ const recoveryBrowserScript = `
       const firstLetter = text.getBoundingClientRect();
       assert(Math.abs(box.left - label.getBoundingClientRect().left) < 1, 'Checkbox is not left-aligned at width ' + width);
       assert(firstLetter.left > box.right && box.top < firstLetter.bottom && box.bottom > firstLetter.top, 'Checkbox is not beside its label at width ' + width);
+      const reference = getComputedStyle(root.querySelector('#modem-recovery section'));
+      for (const id of ['network-info', 'probe-settings', 'network-changes', 'maintenance-actions']) {
+        const card = root.querySelector('#' + id);
+        assert(card, 'Missing settings card: ' + id);
+        const style = getComputedStyle(card);
+        assert(style.backgroundColor === reference.backgroundColor && style.borderTopWidth === reference.borderTopWidth && style.borderRadius === reference.borderRadius, 'Settings card styling differs: ' + id);
+        assert(card.scrollWidth <= card.clientWidth + 1, 'Settings card overflows at width ' + width + ': ' + id);
+      }
+      const textarea = getComputedStyle(root.querySelector('[name="asset_targets"]'));
+      const input = getComputedStyle(root.querySelector('[name="note"]'));
+      assert(textarea.backgroundColor === input.backgroundColor && textarea.borderRadius === input.borderRadius && textarea.padding === input.padding && textarea.fontFamily === input.fontFamily, 'Textarea styling differs from other inputs');
     }
     root.style.width = '';
+    assert(root.querySelector('#maintenance-actions [hx-post="/ui/clear-data"]').hasAttribute('hx-confirm'), 'Clear-data confirmation was lost');
+    assert(root.querySelectorAll('#maintenance-actions [hx-post="/ui/force-probes"][hx-confirm]').length === 3, 'Force-probe confirmations were lost');
+    await submit('#probe-settings form', '.settings-content');
+    assert(root.textContent.includes('Settings updated.'), 'Probe settings did not save');
+    const note = 'Test note \u2014 unchanged';
+    root.querySelector('[name="note"]').value = note;
+    await submit('#network-changes form', '.settings-content');
+    assert(root.querySelector('#network-changes .evidence').textContent.includes(note), 'Network note was lost or changed');
+    assert(root.querySelectorAll('.settings-card').length === 4, 'Card wrappers were lost after saving');
     document.querySelector('#modem-recovery [name="enabled"]').checked = true;
     document.querySelector('#modem-recovery [name="cooldown_minutes"]').value = '60';
     await submit();
