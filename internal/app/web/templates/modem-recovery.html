@@ -1,0 +1,35 @@
+{{define "modem-recovery.html"}}
+<div id="modem-recovery" hx-get="/ui/modem-recovery" hx-trigger="teltonika-checked from:body" hx-swap="outerHTML">
+{{if .Visible}}
+<section class="pihole-health" aria-labelledby="modem-recovery-heading">
+  <strong id="modem-recovery-heading">Teltonika degradation recovery</strong>
+  {{if .Error}}<p class="alert error" role="alert">{{.Error}}</p>{{end}}
+  {{if .SaveError}}<p class="alert error" role="alert">{{.SaveError}}</p>{{end}}
+  {{if .Saved}}<p class="alert success" role="status">Recovery settings saved.</p>{{end}}
+  <p class="muted">Restart the mobile connection after 10 minutes of confirmed fallback from 5G, even when 4G internet works, or after 2 minutes of independently confirmed internet loss. Missing radio readings alone never trigger a restart. No router reboot.</p>
+  <form hx-post="/ui/modem-recovery" hx-target="#modem-recovery" hx-swap="outerHTML" hx-disabled-elt="find button">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label><input type="checkbox" name="enabled" {{if .FormSettings.Enabled}}checked{{end}}> Enable automatic connection recovery (5G expected)</label>
+    <label>Minimum time between attempts
+      <select name="cooldown_minutes">
+        <option value="30" {{if eq .FormSettings.CooldownMinutes 30}}selected{{end}}>30 minutes</option>
+        <option value="60" {{if eq .FormSettings.CooldownMinutes 60}}selected{{end}}>1 hour</option>
+        <option value="240" {{if eq .FormSettings.CooldownMinutes 240}}selected{{end}}>4 hours</option>
+        <option value="480" {{if eq .FormSettings.CooldownMinutes 480}}selected{{end}}>8 hours</option>
+        <option value="960" {{if eq .FormSettings.CooldownMinutes 960}}selected{{end}}>16 hours</option>
+        <option value="1440" {{if eq .FormSettings.CooldownMinutes 1440}}selected{{end}}>24 hours</option>
+      </select>
+    </label>
+    <small class="muted">Failure-triggered, not scheduled. Every attempt consumes the cooldown, including failed requests. A reconnect briefly interrupts working internet and may not restore 5G. Requires API write permission only for the restart-connection action.</small>
+    <button type="submit">Save recovery settings</button>
+  </form>
+  <div hx-get="/ui/modem-recovery?status=1" hx-trigger="every 30s" hx-swap="innerHTML" role="status" aria-live="polite">{{template "modem-recovery-status.html" .}}</div>
+  {{if .SMTPEnabled}}<p class="muted">Each attempt is emailed after the 5-minute observation. Failed email stays queued for retry.</p>{{else}}<p class="alert warning">Email is not configured. Configure SMTP to receive recovery notifications.</p>{{end}}
+</section>
+{{end}}
+</div>
+{{end}}
+{{define "modem-recovery-status.html"}}
+<p>Saved state: {{if not .SettingsKnown}}Unavailable{{else if .Settings.Enabled}}Enabled{{else}}Disabled{{end}}{{if .Message}} · {{.Message}}{{end}}</p>
+{{if .Last.ID}}<p>Last attempt: {{localTime .Last.CreatedAt}} · {{.Last.Reason}} · request: {{.Last.CommandResult}} · {{if .Last.Outcome}}{{.Last.Outcome}} (observed {{localTime .Last.ObservedAt}}){{else}}observing for 5 minutes{{end}}. Next eligible: {{localTime .NextAllowed}}.</p>{{end}}
+{{end}}

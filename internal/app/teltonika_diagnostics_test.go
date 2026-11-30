@@ -12,9 +12,102 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type diagnosticLockHandler struct {
+	slog.Handler
+	check func()
+}
+
+func (h diagnosticLockHandler) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == "teltonika request" {
+		h.check()
+	}
+	return h.Handler.Handle(ctx, record)
+}
+
+func TestTeltonikaDiagnosticsPersistOutsideLocks(t *testing.T) {
+	for _, operation := range []string{"fetch", "manual", "recovery_status", "restart_connection", "incident"} {
+		t.Run(operation, func(t *testing.T) {
+			a, router := recoveryTestApp(t)
+			router.status.Store(strings.Replace(recoveryLTE, `"id":`, `"rsrp":-80,"id":`, 1))
+			var calls int
+			a.logger = slog.New(diagnosticLockHandler{Handler: slog.NewTextHandler(io.Discard, nil), check: func() {
+				calls++
+				for name, mu := range map[string]*sync.Mutex{"client": &a.teltonika.mu, "modem": &a.modemMu, "incident": &a.incidentMu} {
+					if !mu.TryLock() {
+						t.Errorf("diagnostic persisted under %s lock", name)
+					} else {
+						mu.Unlock()
+					}
+				}
+			}})
+			ctx := context.Background()
+			switch operation {
+			case "fetch":
+				_, _ = a.teltonika.fetch(ctx)
+			case "manual":
+				_, _, _ = a.takeModemSample(ctx, true)
+			case "recovery_status":
+				_, _ = a.teltonika.recoveryStatus(ctx)
+			case "restart_connection":
+				_ = a.teltonika.restartConnection(ctx, "1-1.4")
+			case "incident":
+				issue := Sample{ProbeType: "aggregate", Target: "internet_outage", Severity: Error, Message: "test outage"}
+				a.updateIncident(ctx, issue)
+				a.updateIncident(ctx, issue)
+			}
+			var persisted int
+			if err := a.db.QueryRow(`SELECT COUNT(*) FROM teltonika_diagnostics`).Scan(&persisted); err != nil || calls == 0 || persisted != calls {
+				t.Fatalf("callbacks=%d persisted=%d err=%v", calls, persisted, err)
+			}
+		})
+	}
+}
+
+func TestTeltonikaRecoveryDiagnosticsAndClearCompleteConcurrently(t *testing.T) {
+	a, _ := recoveryTestApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var started atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, work := range []func(){
+		func() {
+			for range 10 {
+				_, _ = a.teltonika.recoveryStatus(ctx)
+			}
+		},
+		func() {
+			for range 10 {
+				_ = a.clearRecordedData(ctx)
+			}
+		},
+		func() {
+			for range 10 {
+				a.updateIncident(ctx, Sample{ProbeType: "aggregate", Target: "internet_outage", Severity: Error, Message: "test outage"})
+			}
+		},
+	} {
+		wg.Add(1)
+		go func() { defer wg.Done(); <-start; started.Add(1); work() }()
+	}
+	close(start)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		if ctx.Err() != nil || started.Load() != 3 {
+			t.Fatalf("work did not complete normally: %v", ctx.Err())
+		}
+	case <-ctx.Done():
+		t.Fatal("recovery, incident processing and clear-data deadlocked")
+	}
+}
 
 func TestTeltonikaDiagnosticStagesAndLateCallbacks(t *testing.T) {
 	ctx, finish := traceTeltonika(context.Background(), "login")

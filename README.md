@@ -199,6 +199,21 @@ If a path 404s in group settings, open that page as admin and copy the URL start
 
 Default `user` cannot read Network or the modem API. Without `/modems/status` read, the health check returns HTTP 403.
 
+### Optional degradation recovery
+
+After a successful Teltonika connection check, **Probe settings → Teltonika degradation recovery** offers automatic mobile connection recovery. It is **disabled by default**. Enabling it declares that 5G is expected, including when 4G internet still works. Select the minimum time between attempts: **30 minutes, 1 hour, 4 hours (default), 8 hours, 16 hours, or 24 hours**. This is a cooldown, not a periodic restart schedule.
+
+- Confirmed fallback to a known lower network generation must persist for at least **10 minutes**, sampled once a minute. Unknown status, API failures, a modem/SIM change, or a monitoring gap resets that timer. Missing NR measurements alone do not indicate failure; a router reporting 5G NSA remains healthy even without an active NR carrier.
+- Internet loss must persist for at least **2 minutes** across normal probe cycles. All configured independent public-IP TCP controls (at least two different IPs) and the HTTP control must fail. DNS-only failures, ICMP loss, one failed website, and probe malfunctions do not qualify.
+- Before acting, Stormwarden runs a small bounded set of fresh probes, then rechecks the same modem and SIM. If traffic wakes 5G, no restart is sent. Busy, switching, disabled, unknown, or ambiguous multi-modem states block the action. NSA idle behavior cannot always be distinguished from genuine fallback; sustained status and a traffic check reduce false positives but cannot eliminate them.
+- Only `POST /api/modems/{id}/actions/restart_connection` is used. There is no router reboot, modem reboot, SIM switch, or automatic replay of a failed write. The attempt is saved in SQLite **before** sending it. Failed and ambiguous requests also consume the shared cooldown. Application restarts and **Clear recorded data** do not erase it.
+- Stormwarden observes the result after **5 minutes**. The settings panel shows the request result, observed outcome, and next eligible attempt. Monitoring continues independently; recovery requests do not run in the probe scheduler.
+- With SMTP configured, every attempt is queued for email after observation, including failed attempts. Email contains the original attempt time, reason, request result, actual observation time, outcome, and next eligible time. Failed delivery retries after 15 minutes and survives application restarts. Disabling recovery does not discard an unfinished observation or queued email. Without SMTP configured, attempts remain queued and the UI warns that email is unavailable.
+
+The read-only account above cannot perform recovery. If opting in, grant API write access **only** to `/modems/*/actions/restart_connection`, plus the existing login and status-read access; do not grant broad administrator access. Verify that this action permission is supported by the installed RutOS user-group controls. A rejected action is reported and still consumes the cooldown.
+
+**A connection restart briefly interrupts usable internet and may not restore 5G.** Automatic recovery currently supports exactly one modem. The separate, unmerged SIM-failover feature is not enabled or integrated by this change; do not combine independent modem-action controllers without shared coordination.
+
 ## Probe hierarchy and classification
 
 | Classification | Typical evidence | Confidence |
@@ -269,6 +284,8 @@ go run ./cmd/stormwarden
 ```
 
 `APP_PASSWORD` must be set for local execution.
+
+To run the optional real-browser recovery-settings regression, set `CHROME_BIN` to an installed Chrome executable and run `go test ./internal/app -run '^TestRecoverySettingsBrowser$' -count=1`. The test uses an isolated headless profile, bundled HTMX, and local fake router/storage failures; it does not contact a real router or send email.
 
 ## Current Limits
 

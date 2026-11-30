@@ -164,6 +164,8 @@ func (a *App) routes() http.Handler {
 	mux.Handle("POST /ui/annotations", a.requireAuth(http.HandlerFunc(a.createAnnotation)))
 	mux.Handle("GET /ui/settings", a.requireAuth(http.HandlerFunc(a.settingsFragment)))
 	mux.Handle("POST /ui/settings", a.requireAuth(http.HandlerFunc(a.saveSettings)))
+	mux.Handle("POST /ui/modem-recovery", a.requireAuth(http.HandlerFunc(a.saveModemRecovery)))
+	mux.Handle("GET /ui/modem-recovery", a.requireAuth(http.HandlerFunc(a.modemRecoveryFragment)))
 	mux.Handle("POST /ui/clear-data", a.requireAuth(http.HandlerFunc(a.clearData)))
 	mux.Handle("POST /ui/pihole-api-health", a.requireAuth(http.HandlerFunc(a.checkPiHoleAPIHealth)))
 	mux.Handle("POST /ui/teltonika-health", a.requireAuth(http.HandlerFunc(a.checkTeltonikaHealth)))
@@ -675,7 +677,7 @@ func (a *App) settingsFragment(w http.ResponseWriter, r *http.Request) {
 	info := a.netInfo
 	a.netMu.RUnlock()
 	notes, _ := recentAnnotations(r.Context(), a.db, 8)
-	a.render(w, "settings.html", map[string]any{"Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PiHoleHealth": a.piHoleHealthView(s.CSRF), "TeltonikaHealth": a.teltonikaHealthView(s.CSRF), "SMTPHealth": a.smtpHealthView(s.CSRF), "Net": info, "Annotations": notes})
+	a.render(w, "settings.html", map[string]any{"Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PiHoleHealth": a.piHoleHealthView(s.CSRF), "TeltonikaHealth": a.teltonikaHealthView(s.CSRF), "SMTPHealth": a.smtpHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
 }
 
 func (a *App) clearData(w http.ResponseWriter, r *http.Request) {
@@ -851,6 +853,7 @@ func (a *App) checkTeltonikaHealth(w http.ResponseWriter, r *http.Request) {
 	a.teltonikaHealthMu.Lock()
 	a.teltonikaHealth = status
 	a.teltonikaHealthMu.Unlock()
+	w.Header().Set("HX-Trigger", "teltonika-checked")
 	a.render(w, "teltonika-api-health-content.html", a.teltonikaHealthViewForStatus(s.CSRF, status))
 }
 
