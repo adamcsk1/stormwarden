@@ -336,16 +336,6 @@ func formatMailTime(unix int64) string {
 	return time.Unix(unix, 0).UTC().Format(mailTimeLayout)
 }
 
-func formatSMTPMessage(from, to, subject, body string) []byte {
-	var b strings.Builder
-	fmt.Fprintf(&b, "From: %s\r\n", sanitizeHeader(from))
-	fmt.Fprintf(&b, "To: %s\r\n", sanitizeHeader(to))
-	fmt.Fprintf(&b, "Subject: %s\r\n", sanitizeHeader(subject))
-	b.WriteString("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n")
-	b.WriteString(strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\n", "\r\n"))
-	return []byte(b.String())
-}
-
 func sendSMTP(ctx context.Context, cfg Config, subject, body string) error {
 	ctx, cancel := context.WithTimeout(ctx, mailSMTPTimeout)
 	defer cancel()
@@ -360,11 +350,14 @@ func sendSMTP(ctx context.Context, cfg Config, subject, body string) error {
 	if from == "" {
 		from = recipients[0]
 	}
+	message, err := formatSMTPMessage(from, cfg.SMTPTo, subject, body)
+	if err != nil {
+		return err
+	}
 	addr := net.JoinHostPort(cfg.SMTPHost, strconv.Itoa(cfg.SMTPPort))
 	tlsCfg := &tls.Config{ServerName: cfg.SMTPHost, MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.SMTPInsecureSkipVerify}
 	dialer := &net.Dialer{Timeout: mailSMTPTimeout}
 	var conn net.Conn
-	var err error
 	if cfg.SMTPSSL {
 		conn, err = (&tls.Dialer{NetDialer: dialer, Config: tlsCfg}).DialContext(ctx, "tcp", addr)
 	} else {
@@ -405,7 +398,7 @@ func sendSMTP(ctx context.Context, cfg Config, subject, body string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := writer.Write(formatSMTPMessage(from, cfg.SMTPTo, subject, body)); err != nil {
+	if _, err := writer.Write(message); err != nil {
 		_ = writer.Close()
 		return err
 	}

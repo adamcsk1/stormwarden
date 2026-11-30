@@ -1,0 +1,145 @@
+import {readFileSync} from 'node:fs';
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+
+const source = readFileSync(new URL('../internal/app/web/static/sw.js', import.meta.url), 'utf8')
+  .replaceAll('__CACHE_VERSION__', 'test').replaceAll('__PRECACHE_ASSETS__', JSON.stringify(['/offline.html', '/static/app.css']));
+
+function worker({status = 200} = {}) {
+  const handlers = {};
+  const writes = [], deleted = [], network = [];
+  const entries = new Map([['/offline.html', new Response('offline')], ['/static/app.css', new Response('style')]]);
+  const cache = {addAll: async urls => writes.push(...urls), match: async key => entries.get(key)};
+  let fail = false, claimed = false, skipped = false;
+  vm.runInNewContext(source, {
+    URL,
+    self: {location: {origin: 'https://example.test'}, addEventListener: (name, handler) => handlers[name] = handler,
+      clients: {claim: async () => { claimed = true; }}, skipWaiting: async () => { skipped = true; }},
+    caches: {open: async () => cache, keys: async () => ['stormwarden-public-old', 'stormwarden-public-test', 'another-app'], delete: async name => deleted.push(name)},
+    fetch: async request => { network.push(request.url); if (fail) throw new Error('offline'); return new Response('network', {status}); }
+  });
+  return {handlers, writes, deleted, network, fail: () => { fail = true; }, claimed: () => claimed, skipped: () => skipped};
+}
+
+test('installation caches only allowlisted public files; activation preserves other applications', async () => {
+  const w = worker();
+  let pending;
+  w.handlers.install({waitUntil: promise => pending = promise});
+  await pending;
+  assert.deepEqual(w.writes, ['/offline.html', '/static/app.css']);
+  w.handlers.activate({waitUntil: promise => pending = promise});
+  await pending;
+  assert.deepEqual(w.deleted, ['stormwarden-public-old']);
+  assert.equal(w.claimed(), true);
+  assert.equal(w.skipped(), false);
+  w.handlers.message({data: {type: 'ACTIVATE_UPDATE'}, waitUntil: promise => pending = promise});
+  await pending;
+  assert.equal(w.skipped(), true);
+});
+
+test('private data, downloads, external requests and actions bypass worker caching', () => {
+  const w = worker();
+  for (const [path, method] of [['/ui/settings', 'GET'], ['/exports/1/download', 'GET'], ['/login', 'POST'], ['/ui/modem-recovery', 'POST'], ['/static/app.css?private=1', 'GET'], ['https://other.test/static/app.css', 'GET']]) {
+    w.handlers.fetch({request: {url: new URL(path, 'https://example.test').href, method, mode: 'cors'}, respondWith: () => assert.fail('private request intercepted')});
+  }
+  assert.deepEqual(w.writes, []);
+});
+
+test('navigations use network; offline fallback never contains cached telemetry', async () => {
+  const w = worker();
+  let response;
+  const event = {request: {url: 'https://example.test/', method: 'GET', mode: 'navigate'}, respondWith: promise => response = promise};
+  w.handlers.fetch(event);
+  assert.equal(await (await response).text(), 'network');
+  w.fail();
+  w.handlers.fetch(event);
+  assert.equal(await (await response).text(), 'offline');
+  assert.deepEqual(w.writes, []);
+});
+
+test('navigation server errors use unavailable page while client errors pass through', async () => {
+  for (const status of [400, 401, 403, 404, 429, 500, 502, 503, 504]) {
+    const w = worker({status});
+    let response;
+    w.handlers.fetch({request: {url: 'https://example.test/', method: 'GET', mode: 'navigate'}, respondWith: promise => response = promise});
+    const result = await response;
+    assert.equal(await result.text(), status >= 500 ? 'offline' : 'network', `status ${status}`);
+    assert.equal(result.status, status >= 500 ? 200 : status);
+    assert.deepEqual(w.writes, []);
+  }
+});
+
+test('static files work offline without adding runtime responses to cache', async () => {
+  const w = worker();
+  w.fail();
+  let response;
+  w.handlers.fetch({request: {url: 'https://example.test/static/app.css', method: 'GET', mode: 'cors'}, respondWith: promise => response = promise});
+  assert.equal(await (await response).text(), 'style');
+  assert.deepEqual(w.network, []);
+  assert.deepEqual(w.writes, []);
+});
+
+const clientSource = readFileSync(new URL('../internal/app/web/static/pwa.js', import.meta.url), 'utf8');
+function client({online = true, secure = true} = {}) {
+  const events = {}, documentEvents = {}, workerEvents = {};
+  const element = () => ({hidden: true, textContent: '', handlers: {}, addEventListener(name, handler) { this.handlers[name] = handler; }});
+  const connection = element(), message = element(), update = element(), install = element(), button = element();
+  const tools = {...element(), children: [connection, update, install]};
+  const elements = {'connection-status': connection, 'connection-message': message, 'pwa-update': update, 'pwa-install': install, 'pwa-update-button': button};
+  const messages = [];
+  let reloads = 0;
+  const registration = {waiting: {postMessage: message => messages.push(message)}, addEventListener() {}};
+  vm.runInNewContext(clientSource, {
+    window: {isSecureContext: secure, addEventListener: (name, handler) => events[name] = handler},
+    document: {querySelector: () => tools, getElementById: id => elements[id], querySelectorAll: () => [], addEventListener: (name, handler) => documentEvents[name] = handler},
+    navigator: {onLine: online, serviceWorker: {controller: {}, addEventListener: (name, handler) => workerEvents[name] = handler, register: async () => registration}},
+    location: {reload: () => reloads++}, Array
+  });
+  return {events, documentEvents, workerEvents, connection, message, update, install, button, tools, messages, reloads: () => reloads};
+}
+
+test('connection failures mark existing data as stale; restored connectivity still requires refresh', () => {
+  const c = client({secure: false});
+  assert.equal(c.tools.hidden, true);
+  c.documentEvents['htmx:sendError']();
+  assert.equal(c.tools.hidden, false);
+  assert.equal(c.connection.hidden, false);
+  assert.match(c.message.textContent, /outdated/);
+  c.events.online();
+  assert.equal(c.connection.hidden, false);
+  assert.match(c.message.textContent, /Reload/);
+  c.events.pageshow({persisted: true});
+  assert.equal(c.reloads(), 1);
+});
+
+test('HTMX server errors warn about stale data without treating client errors as outages', () => {
+  for (const status of [400, 401, 403, 404, 429, 500, 502, 503, 504]) {
+    const c = client({secure: false});
+    c.documentEvents['htmx:responseError']({detail: {xhr: {status}}});
+    assert.equal(c.connection.hidden, status < 500, `status ${status}`);
+    assert.equal(c.tools.hidden, status < 500, `status ${status}`);
+    if (status >= 500) assert.match(c.message.textContent, /outdated/);
+    assert.equal(c.reloads(), 0);
+  }
+});
+
+test('install prompt is user-triggered and update activation requires explicit consent', async () => {
+  const c = client();
+  await Promise.resolve();
+  assert.equal(c.update.hidden, false);
+  assert.equal(c.reloads(), 0);
+  assert.equal(c.messages.length, 0);
+  let prompted = 0, prevented = 0;
+  c.events.beforeinstallprompt({preventDefault: () => prevented++, prompt: async () => prompted++});
+  assert.equal(c.install.hidden, false);
+  assert.equal(prompted, 0);
+  await c.install.handlers.click();
+  assert.equal(prompted, 1);
+  assert.equal(prevented, 1);
+  assert.equal(c.install.hidden, true);
+  c.button.handlers.click();
+  assert.equal(c.messages[0].type, 'ACTIVATE_UPDATE');
+  c.workerEvents.controllerchange();
+  assert.equal(c.reloads(), 1);
+});

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"testing"
@@ -499,8 +500,74 @@ func TestRedactSMTPErr(t *testing.T) {
 }
 
 func TestFormatSMTPMessageStripsHeaders(t *testing.T) {
-	msg := string(formatSMTPMessage("a@x", "b@x", "sub\r\nX-Inject: 1", "body"))
+	raw, err := formatSMTPMessage("a@x", "b@x", "sub\r\nX-Inject: 1", "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := string(raw)
 	if strings.Contains(msg, "\nX-Inject") || strings.Contains(msg, "\rX-Inject") {
 		t.Fatalf("header inject: %q", msg)
+	}
+}
+
+func TestSMTPTransmitsMultipartMessage(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	captured := make(chan []byte, 1)
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		server := textproto.NewConn(conn)
+		if err := server.PrintfLine("220 localhost test SMTP"); err != nil {
+			serverErr <- err
+			return
+		}
+		for {
+			line, err := server.ReadLine()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			switch {
+			case line == "DATA":
+				if err := server.PrintfLine("354 send message"); err != nil {
+					serverErr <- err
+					return
+				}
+				body, err := server.ReadDotBytes()
+				if err != nil {
+					serverErr <- err
+					return
+				}
+				captured <- body
+			case line == "QUIT":
+				serverErr <- server.PrintfLine("221 goodbye")
+				return
+			}
+			if err := server.PrintfLine("250 accepted"); err != nil {
+				serverErr <- err
+				return
+			}
+		}
+	}()
+	cfg := Config{SMTPHost: "127.0.0.1", SMTPPort: listener.Addr().(*net.TCPAddr).Port, SMTPTo: "ops@example.test"}
+	if err := sendSMTP(context.Background(), cfg, "[stormwarden] test email", "SMTP test.\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	message := string(<-captured)
+	if !strings.Contains(message, "multipart/related") || !strings.Contains(message, "multipart/alternative") || !strings.Contains(message, "Content-ID: <stormwarden-logo>") || !strings.Contains(message, "From: ops@example.test") {
+		t.Fatal("SMTP did not transmit the branded multipart message")
 	}
 }
