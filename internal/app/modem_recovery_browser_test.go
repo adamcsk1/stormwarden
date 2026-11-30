@@ -6,9 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -52,17 +49,7 @@ func TestRecoverySettingsBrowser(t *testing.T) {
 	mux.Handle("/", a.Handler())
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	browserCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	command := exec.CommandContext(browserCtx, chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-extensions", "--user-data-dir="+filepath.Join(t.TempDir(), "chrome"), "--virtual-time-budget=15000", "--dump-dom", srv.URL+"/browser-test")
-	output, err := command.CombinedOutput()
-	if err != nil || !strings.Contains(string(output), `id="browser-result">PASS</p>`) {
-		text := string(output)
-		if len(text) > 3000 {
-			text = text[len(text)-3000:]
-		}
-		t.Fatalf("browser regression failed: %v\n%s", err, text)
-	}
+	runChromeTest(t, srv.URL+"/browser-test")
 	settings, err := loadRecoverySettings(ctx, a.db)
 	if err != nil || !settings.Enabled || settings.CooldownMinutes != 60 {
 		t.Fatalf("browser save did not persist: %+v %v", settings, err)
