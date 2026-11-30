@@ -79,6 +79,18 @@ The image is published to GitHub Container Registry after CI passes on `main`.
 
 For HTTPS behind reverse proxy, set `APP_COOKIE_SECURE=true`. Do not expose the UI to the internet.
 
+### Install as an app (PWA)
+
+Serve Stormwarden at the root of its own origin over **trusted HTTPS**. `localhost` is also allowed for development; ordinary `http://HOST-IP:8080` does not support service workers or PWA installation. A reverse proxy must forward `/sw.js`, `/manifest.webmanifest`, `/offline.html`, and `/static/` without caching authenticated responses. No new server-side configuration is required beyond the existing secure-cookie setting for HTTPS.
+
+- In Chrome or Edge, use **Install Stormwarden** when offered, or the browser's install menu. On iPhone/iPad, use Safari's **Share → Add to Home Screen**. Availability depends on the browser and device.
+- Installed windows use the app name, shield icon, and standalone display. Monitoring still runs on the Stormwarden server, not in the browser's background. This feature does not add web push notifications.
+- Only an explicit list of public static assets and the offline page is cached. Dashboard HTML, login responses, measurements, exports, and action requests are never saved by the service worker. Private HTTP responses use `Cache-Control: no-store`.
+- When Stormwarden cannot be reached, navigation shows a branded offline page, not old monitoring data. Connection errors in an already open page show a warning that displayed measurements may be outdated. Recovery actions are never queued for later replay.
+- New asset versions install in the background. **Reload to update** activates the waiting version and reloads the current window; save any drafts first. Old Stormwarden public caches are removed on activation, without touching other applications' caches. Returning from the browser's back/forward cache reloads the page to recheck authentication.
+
+The raster install/email icons are derived from the existing shield artwork. To regenerate them, run `python scripts/generate-icons.py` in a development environment with Pillow installed; production does not need Python or Pillow.
+
 Annotate a network change:
 
 ```sh
@@ -138,6 +150,8 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 ## Email alerts
 
 Optional. Set `SMTP_HOST` and `SMTP_TO` (same names as elprotector). Empty = no mail.
+
+Incident alerts, modem-recovery notifications, and SMTP test messages include a Stormwarden-styled HTML version with dark green cards, mint accents, and an embedded shield logo. A plain-text alternative preserves the original notification details. The logo is attached inside the message, so no external image fetch or tracking service is needed. HTML content is escaped; mail-client rendering can vary, especially in Outlook and forced light/dark modes. Delivery cadence and retry behavior are unchanged.
 
 Mail is sent for **error** and **critical** incidents in:
 
@@ -286,6 +300,8 @@ go run ./cmd/stormwarden
 `APP_PASSWORD` must be set for local execution.
 
 To run the optional real-browser recovery-settings regression, set `CHROME_BIN` to an installed Chrome executable and run `go test ./internal/app -run '^TestRecoverySettingsBrowser$' -count=1`. The test uses an isolated headless profile, bundled HTMX, and local fake router/storage failures; it does not contact a real router or send email.
+
+With `CHROME_BIN` set, `go test ./internal/app -run 'Browser$' -count=1` also checks branding, HTML email previews, and the PWA's service-worker installation, update consent, private-cache exclusion, logout, and offline navigation. Run `node --test scripts/pwa.test.mjs` for dependency-free service-worker policy tests. These local tests do not replace installation checks on real mobile devices or rendering checks in actual mail clients.
 
 ## Current Limits
 

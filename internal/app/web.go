@@ -145,6 +145,9 @@ func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
 	staticFS, _ := fs.Sub(webFiles, "web/static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	mux.HandleFunc("GET /manifest.webmanifest", servePWAFile("/manifest.webmanifest", "application/manifest+json"))
+	mux.HandleFunc("GET /offline.html", servePWAFile("/offline.html", "text/html; charset=utf-8"))
+	mux.HandleFunc("GET /sw.js", serviceWorker)
 	mux.HandleFunc("GET /healthz", a.health)
 	mux.HandleFunc("GET /login", a.loginPage)
 	mux.HandleFunc("POST /login", a.login)
@@ -183,6 +186,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:")
+		if !strings.HasPrefix(r.URL.Path, "/static/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
