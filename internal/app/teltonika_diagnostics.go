@@ -38,6 +38,21 @@ type teltonikaAttempt struct {
 	records  []teltonikaDiagnostic
 }
 
+// The outermost caller flushes after releasing client, modem and incident locks.
+func collectTeltonikaDiagnostics(ctx context.Context, trigger string, record func(teltonikaDiagnostic)) (context.Context, func()) {
+	if _, ok := ctx.Value(teltonikaAttemptKey{}).(*teltonikaAttempt); ok {
+		return ctx, func() {}
+	}
+	attempt := &teltonikaAttempt{trigger: trigger}
+	return context.WithValue(ctx, teltonikaAttemptKey{}, attempt), func() {
+		if record != nil {
+			for _, d := range attempt.records {
+				record(d)
+			}
+		}
+	}
+}
+
 func teltonikaErrorCategory(err error) string {
 	if err == nil {
 		return "ok"

@@ -346,7 +346,9 @@ func formatSMTPMessage(from, to, subject, body string) []byte {
 	return []byte(b.String())
 }
 
-func sendSMTP(cfg Config, subject, body string) error {
+func sendSMTP(ctx context.Context, cfg Config, subject, body string) error {
+	ctx, cancel := context.WithTimeout(ctx, mailSMTPTimeout)
+	defer cancel()
 	recipients := smtpRecipients(cfg.SMTPTo)
 	if cfg.SMTPHost == "" || len(recipients) == 0 {
 		return errors.New("SMTP_HOST and SMTP_TO required to send mail")
@@ -364,14 +366,17 @@ func sendSMTP(cfg Config, subject, body string) error {
 	var conn net.Conn
 	var err error
 	if cfg.SMTPSSL {
-		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+		conn, err = (&tls.Dialer{NetDialer: dialer, Config: tlsCfg}).DialContext(ctx, "tcp", addr)
 	} else {
-		conn, err = dialer.Dial("tcp", addr)
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return err
 	}
-	_ = conn.SetDeadline(time.Now().Add(mailSMTPTimeout))
+	deadline, _ := ctx.Deadline()
+	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	client, err := smtp.NewClient(conn, cfg.SMTPHost)
 	if err != nil {
 		_ = conn.Close()
@@ -435,10 +440,12 @@ func (a *App) sendTestMail() error {
 	}
 	a.mailMu.Lock()
 	defer a.mailMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), mailSMTPTimeout)
+	defer cancel()
 	body := fmt.Sprintf("stormwarden on %s\nSMTP test.\n", mailHost())
 	send := a.sendMail
 	if send == nil {
-		send = func(subject, body string) error { return sendSMTP(a.cfg, subject, body) }
+		send = func(subject, body string) error { return sendSMTP(ctx, a.cfg, subject, body) }
 	}
 	return send("[stormwarden] test email", body)
 }
@@ -467,6 +474,12 @@ func (a *App) sendDueMail(ctx context.Context, now time.Time) {
 	if !a.cfg.smtpEnabled() {
 		return
 	}
+	defer func() {
+		// Incident delivery must not consume the recovery message's execution budget.
+		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mailSMTPTimeout+5*time.Second)
+		defer cancel()
+		a.sendRecoveryMail(recoveryCtx, now)
+	}()
 	incidents, err := activeIncidents(ctx, a.db)
 	if err != nil {
 		a.logger.Error("mail incident lookup failed", "error", err)
@@ -496,14 +509,17 @@ func (a *App) sendDueMail(ctx context.Context, now time.Time) {
 	body := formatMail(host, now, next, due, delayed)
 	send := a.sendMail
 	if send == nil {
-		send = func(subject, body string) error { return sendSMTP(a.cfg, subject, body) }
+		send = func(subject, body string) error { return sendSMTP(ctx, a.cfg, subject, body) }
 	}
-	if err := send(subject, body); err != nil {
+	sendErr := send(subject, body)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if sendErr != nil {
 		markMailAttempt(&next, due, unix)
-		if saveErr := saveMailState(ctx, a.db, next); saveErr != nil {
+		if saveErr := saveMailState(saveCtx, a.db, next); saveErr != nil {
 			a.logger.Error("mail cadence save failed", "error", saveErr)
 		}
-		a.logger.Error("SMTP submission failed; alert counters unchanged", "error", redactSMTPErr(err, a.cfg.SMTPPassword))
+		a.logger.Error("SMTP submission failed; alert counters unchanged", "error", redactSMTPErr(sendErr, a.cfg.SMTPPassword))
 		return
 	}
 	markMailSent(&next, due, unix)
@@ -513,7 +529,7 @@ func (a *App) sendDueMail(ctx context.Context, now time.Time) {
 		}
 		delete(next.Issues, key)
 	}
-	if err := saveMailState(ctx, a.db, next); err != nil {
+	if err := saveMailState(saveCtx, a.db, next); err != nil {
 		a.logger.Error("mail cadence save failed", "error", err)
 	}
 	a.logger.Info("SMTP submission accepted", "issues", len(due))

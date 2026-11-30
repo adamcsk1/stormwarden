@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,108 @@ import (
 	"testing"
 	"time"
 )
+
+func queuedRecoveryMailApp(t *testing.T) (*App, time.Time) {
+	t.Helper()
+	a := newTestApp(t)
+	now := time.Now()
+	_, err := a.db.Exec(`INSERT INTO modem_recovery_attempts(created_at, reason, command_result, outcome, observed_at) VALUES (?, '5g_fallback', 'accepted', 'recovered', ?)`, dbTime(now.Add(-10*time.Minute)), dbTime(now.Add(-5*time.Minute)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.SMTPHost, a.cfg.SMTPTo = "smtp.example", "ops@example.test"
+	return a, now
+}
+
+func TestIncidentDeliveryDeadlineDoesNotConsumeRecoveryBudget(t *testing.T) {
+	a, now := queuedRecoveryMailApp(t)
+	if err := openIncident(context.Background(), a.db, Sample{ProbeType: "aggregate", Target: "local_dns", Severity: Error, Message: "test DNS failure"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	incidentSent, recoverySent := 0, 0
+	a.sendMail = func(subject, body string) error {
+		if strings.Contains(subject, "connection recovery") {
+			recoverySent++
+		} else {
+			incidentSent++
+			// Simulate a successful slow incident send exhausting its caller's deadline.
+			cancel()
+		}
+		return nil
+	}
+	a.sendDueMail(ctx, now)
+	state, err := loadMailState(context.Background(), a.db)
+	if err != nil || state.Issues["local_dns"].Sent != 1 {
+		t.Fatalf("incident delivery not acknowledged: %+v %v", state, err)
+	}
+	var mailed string
+	if err := a.db.QueryRow(`SELECT mailed_at FROM modem_recovery_attempts`).Scan(&mailed); err != nil || mailed == "" {
+		t.Fatalf("recovery mail not acknowledged: %q %v", mailed, err)
+	}
+	a.sendDueMail(context.Background(), now.Add(time.Minute))
+	if incidentSent != 1 || recoverySent != 1 {
+		t.Fatalf("incident sends=%d recovery sends=%d", incidentSent, recoverySent)
+	}
+}
+
+func TestRecoveryDeliveryAcknowledgedAfterCallerDeadline(t *testing.T) {
+	a, now := queuedRecoveryMailApp(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sent := 0
+	a.sendMail = func(subject, body string) error { sent++; cancel(); return nil }
+	a.sendRecoveryMail(ctx, now)
+	var mailed string
+	if err := a.db.QueryRow(`SELECT mailed_at FROM modem_recovery_attempts`).Scan(&mailed); err != nil || mailed == "" {
+		t.Fatalf("delivered email left queued: %q %v", mailed, err)
+	}
+	a.sendRecoveryMail(context.Background(), now.Add(16*time.Minute))
+	if sent != 1 {
+		t.Fatalf("delivered email retried: %d sends", sent)
+	}
+}
+
+func TestSMTPHonorsCancellationAndDeadline(t *testing.T) {
+	for _, mode := range []string{"cancel", "deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			accepted := make(chan net.Conn, 1)
+			go func() { conn, _ := listener.Accept(); accepted <- conn }()
+			result := make(chan error, 1)
+			go func() {
+				result <- sendSMTP(ctx, Config{SMTPHost: "127.0.0.1", SMTPPort: listener.Addr().(*net.TCPAddr).Port, SMTPTo: "ops@example.test"}, "test", "test")
+			}()
+			select {
+			case conn := <-accepted:
+				if conn == nil {
+					t.Fatal("SMTP connection failed")
+				}
+				defer conn.Close()
+			case <-time.After(time.Second):
+				t.Fatal("SMTP never connected")
+			}
+			if mode == "cancel" {
+				cancel()
+			}
+			select {
+			case err := <-result:
+				if err == nil {
+					t.Fatal("SMTP succeeded without a server greeting")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("SMTP ignored cancellation or deadline")
+			}
+		})
+	}
+}
 
 func TestSyncMailStateCadence(t *testing.T) {
 	current := map[string]mailIssue{"local_dns": {Summary: "Pi-hole failed"}}

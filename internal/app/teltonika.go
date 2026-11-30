@@ -91,6 +91,8 @@ func newTeltonikaClient(cfg Config) *teltonikaClient {
 }
 
 func (c *teltonikaClient) fetch(ctx context.Context) (ModemSample, error) {
+	ctx, flush := collectTeltonikaDiagnostics(ctx, "poll", c.recordDiagnostic)
+	defer flush()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.ensureSession(ctx); err != nil {
@@ -224,6 +226,8 @@ func (c *teltonikaClient) do(ctx context.Context, method, path string, body []by
 	operation := "stats"
 	if path == "/api/login" {
 		operation = "login"
+	} else if strings.HasSuffix(path, "/actions/restart_connection") {
+		operation = "restart_connection"
 	}
 	ctx, finish := traceTeltonika(ctx, operation)
 	status := 0
@@ -623,6 +627,12 @@ func (a *App) takeModemSample(ctx context.Context, force bool) (ModemSample, boo
 	if a.teltonika == nil {
 		return ModemSample{}, true, nil
 	}
+	trigger := "poll"
+	if force {
+		trigger = "manual"
+	}
+	ctx, flush := collectTeltonikaDiagnostics(ctx, trigger, a.recordTeltonikaDiagnostic)
+	defer flush()
 	lockStart := time.Now()
 	if force {
 		a.modemMu.Lock()
@@ -630,18 +640,8 @@ func (a *App) takeModemSample(ctx context.Context, force bool) (ModemSample, boo
 		return ModemSample{}, true, nil
 	}
 	defer a.modemMu.Unlock()
-	trigger := "poll"
-	if force {
-		trigger = "manual"
-	}
-	attempt := &teltonikaAttempt{trigger: trigger, lockWait: time.Since(lockStart)}
-	ctx = context.WithValue(ctx, teltonikaAttemptKey{}, attempt)
-	defer func() {
-		// Persist after fetch so SQLite writes cannot consume the API deadline.
-		for _, d := range attempt.records {
-			a.recordTeltonikaDiagnostic(d)
-		}
-	}()
+	attempt := ctx.Value(teltonikaAttemptKey{}).(*teltonikaAttempt)
+	attempt.lockWait = time.Since(lockStart)
 	if !force && !a.lastModemAttempt.IsZero() && time.Since(a.lastModemAttempt) < teltonikaPollInterval {
 		return ModemSample{}, true, nil
 	}

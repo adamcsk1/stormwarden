@@ -1,0 +1,114 @@
+package app
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Set CHROME_BIN to run the bundled HTMX against a real, isolated headless browser.
+func TestRecoverySettingsBrowser(t *testing.T) {
+	chrome := os.Getenv("CHROME_BIN")
+	if chrome == "" {
+		t.Skip("CHROME_BIN is not set")
+	}
+	a, router := recoveryTestApp(t)
+	ctx := context.Background()
+	if err := setSetting(ctx, a.db, recoverySettingsKey, `{"enabled":false,"cooldown_minutes":240}`); err != nil {
+		t.Fatal(err)
+	}
+	signal := -80.0
+	if err := insertModemSample(ctx, a.db, ModemSample{CreatedAt: time.Now(), RSRP: &signal}); err != nil {
+		t.Fatal(err)
+	}
+	router.status.Store(`{"success":false}`)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /browser-test", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, `<!doctype html><html><body><div id="root"></div><p id="browser-result">RUNNING</p><script src="/static/htmx.min.js"></script><script src="/browser-test.js"></script></body></html>`)
+	})
+	mux.HandleFunc("GET /browser-test.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		_, _ = io.WriteString(w, recoveryBrowserScript)
+	})
+	mux.HandleFunc("POST /browser-test/router-ok", func(w http.ResponseWriter, r *http.Request) {
+		router.status.Store(recoveryLTE)
+		if _, err := a.db.Exec(`CREATE TRIGGER reject_browser_save BEFORE UPDATE ON settings WHEN OLD.key='modem_recovery' BEGIN SELECT RAISE(ABORT,'test'); END`); err != nil {
+			http.Error(w, "test setup failed", 500)
+		}
+	})
+	mux.HandleFunc("POST /browser-test/storage-ok", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := a.db.Exec(`DROP TRIGGER reject_browser_save`); err != nil {
+			http.Error(w, "test cleanup failed", 500)
+		}
+	})
+	mux.Handle("/", a.Handler())
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	browserCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	command := exec.CommandContext(browserCtx, chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-extensions", "--user-data-dir="+filepath.Join(t.TempDir(), "chrome"), "--virtual-time-budget=15000", "--dump-dom", srv.URL+"/browser-test")
+	output, err := command.CombinedOutput()
+	if err != nil || !strings.Contains(string(output), `id="browser-result">PASS</p>`) {
+		text := string(output)
+		if len(text) > 3000 {
+			text = text[len(text)-3000:]
+		}
+		t.Fatalf("browser regression failed: %v\n%s", err, text)
+	}
+	settings, err := loadRecoverySettings(ctx, a.db)
+	if err != nil || !settings.Enabled || settings.CooldownMinutes != 60 {
+		t.Fatalf("browser save did not persist: %+v %v", settings, err)
+	}
+}
+
+const recoveryBrowserScript = `
+(async () => {
+  const assert = (condition, message) => { if (!condition) throw new Error(message); };
+  const send = async path => { const response = await fetch(path, {method: 'POST'}); assert(response.ok, 'Fixture setup failed'); };
+  const submit = () => new Promise(resolve => {
+    const listener = event => {
+      if (event.detail.target.id !== 'modem-recovery') return;
+      document.removeEventListener('htmx:afterSettle', listener);
+      resolve();
+    };
+    document.addEventListener('htmx:afterSettle', listener);
+    document.querySelector('#modem-recovery form').requestSubmit();
+  });
+  const checkFailure = expected => {
+    const card = document.querySelector('#modem-recovery');
+    assert(card.querySelector('[role="alert"]').textContent.includes(expected), 'Save error is not visible');
+    assert(card.querySelector('[name="enabled"]').checked, 'Draft checkbox was lost');
+    assert(card.querySelector('[name="cooldown_minutes"]').value === '60', 'Draft cooldown was lost');
+    assert(card.textContent.includes('Saved state: Disabled'), 'Draft was presented as saved');
+    assert(!card.textContent.includes('Recovery settings saved.'), 'Failure claimed success');
+  };
+  try {
+    const login = await fetch('/login', {method: 'POST', body: new URLSearchParams({password: 'correct-password'})});
+    assert(login.ok, 'Login failed');
+    const root = document.querySelector('#root');
+    root.innerHTML = await (await fetch('/ui/settings')).text();
+    htmx.process(root);
+    document.querySelector('#modem-recovery [name="enabled"]').checked = true;
+    document.querySelector('#modem-recovery [name="cooldown_minutes"]').value = '60';
+    await submit();
+    checkFailure('Could not verify');
+    await send('/browser-test/router-ok');
+    await submit();
+    checkFailure('Could not save');
+    await send('/browser-test/storage-ok');
+    await submit();
+    assert(document.querySelector('#modem-recovery').textContent.includes('Recovery settings saved.'), 'Success was not shown');
+    assert(document.querySelector('#modem-recovery').textContent.includes('Saved state: Enabled'), 'Saved state did not change');
+    document.querySelector('#browser-result').textContent = 'PASS';
+  } catch (error) {
+    document.querySelector('#browser-result').textContent = 'FAIL: ' + error.message;
+  }
+})();`

@@ -57,6 +57,10 @@ type App struct {
 	lastModemAttempt   time.Time
 	teltonikaHealthMu  sync.RWMutex
 	teltonikaHealth    piHoleHealthStatus
+	recoveryActionMu   sync.Mutex
+	recoveryMu         sync.Mutex
+	recovery           recoveryMonitor
+	recoveryProbe      func(context.Context) []Sample
 }
 
 type probeFunc struct {
@@ -273,6 +277,7 @@ func (a *App) Start(ctx context.Context) {
 	go a.exportWorker(ctx)
 	go a.discoverLoop(ctx)
 	go a.modemLoop(ctx)
+	go a.modemRecoveryLoop(ctx)
 }
 
 func (a *App) assetScheduler(ctx context.Context) {
@@ -477,6 +482,7 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 	if ctx.Err() != nil {
 		return
 	}
+	a.observeRecoveryNetwork(samples, time.Now())
 	profile, err := setting(ctx, a.db, "profile")
 	if err != nil {
 		profile = "low"
@@ -804,6 +810,8 @@ func (a *App) updateIncident(ctx context.Context, sample Sample) {
 }
 
 func (a *App) updateIncidents(ctx context.Context, issues []Sample, observed map[string]bool) {
+	ctx, flush := collectTeltonikaDiagnostics(ctx, "poll", a.recordTeltonikaDiagnostic)
+	defer flush()
 	a.incidentMu.Lock()
 	defer a.incidentMu.Unlock()
 	activeList, err := activeIncidents(ctx, a.db)

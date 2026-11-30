@@ -197,6 +197,20 @@ CREATE TABLE IF NOT EXISTS daily_rollups_v2 (
 			return err
 		}
 	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS modem_recovery_attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  modem_id TEXT NOT NULL DEFAULT '',
+  sim TEXT NOT NULL DEFAULT '',
+  command_result TEXT NOT NULL DEFAULT 'unknown',
+  outcome TEXT NOT NULL DEFAULT '',
+  observed_at TEXT NOT NULL DEFAULT '',
+  last_mail_attempt TEXT NOT NULL DEFAULT '',
+  mailed_at TEXT NOT NULL DEFAULT ''
+)`); err != nil {
+		return err
+	}
 	if value, _ := setting(context.Background(), db, "fixed_timestamps_v1"); value != "done" {
 		tx, err := db.Begin()
 		if err != nil {
@@ -825,6 +839,9 @@ avg_mbps=((avg_mbps*samples)+(excluded.avg_mbps*excluded.samples))/(samples+excl
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM modem_samples WHERE created_at < ?`, cutoff); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM modem_recovery_attempts WHERE created_at < ? AND mailed_at <> '' AND id <> (SELECT MAX(id) FROM modem_recovery_attempts)`, cutoff); err != nil {
 		return err
 	}
 	return tx.Commit()
