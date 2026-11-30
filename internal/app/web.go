@@ -535,14 +535,14 @@ func (a *App) layersFragment(w http.ResponseWriter, r *http.Request) {
 
 func radioText(v *float64, unit string, prec int) string {
 	if v == nil {
-		return "—"
+		return "-"
 	}
 	return strconv.FormatFloat(*v, 'f', prec, 64) + " " + unit
 }
 
 func nullRadio(n sql.NullFloat64, unit string, prec int) string {
 	if !n.Valid {
-		return "—"
+		return "-"
 	}
 	v := n.Float64
 	return radioText(&v, unit, prec)
