@@ -9,7 +9,7 @@
   <p class="muted">Restart the mobile connection after 10 minutes of confirmed fallback from 5G, even when 4G internet works, or after 2 minutes of independently confirmed internet loss. Missing radio readings alone never trigger a restart. No router reboot.</p>
   <form hx-post="/ui/modem-recovery" hx-target="#modem-recovery" hx-swap="outerHTML" hx-disabled-elt="find button">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <label><input type="checkbox" name="enabled" {{if .FormSettings.Enabled}}checked{{end}}> Enable automatic connection recovery (5G expected)</label>
+    <label class="checkbox-label"><input type="checkbox" name="enabled" {{if .FormSettings.Enabled}}checked{{end}}> Enable automatic connection recovery (5G expected)</label>
     <label>Minimum time between attempts
       <select name="cooldown_minutes">
         <option value="30" {{if eq .FormSettings.CooldownMinutes 30}}selected{{end}}>30 minutes</option>
