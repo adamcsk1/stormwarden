@@ -51,7 +51,12 @@ func runChromeWorkerTest(t *testing.T, url string) {
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = command.Process.Kill(); _ = command.Wait() }()
+	defer func() {
+		if command.ProcessState == nil {
+			_ = command.Process.Kill()
+			_ = command.Wait()
+		}
+	}()
 	endpoint := make(chan string, 1)
 	go func() {
 		scanner := bufio.NewScanner(stderr)
@@ -105,6 +110,13 @@ func runChromeWorkerTest(t *testing.T, url string) {
 			return reply.Result, nil
 		}
 	}
+	// Let Chrome stop its child processes before TempDir removes the profile.
+	defer func() {
+		_, _ = call("Browser.close", map[string]any{}, "")
+		if err := command.Wait(); err != nil {
+			t.Errorf("Chrome shutdown failed: %v", err)
+		}
+	}()
 	created, err := call("Target.createTarget", map[string]any{"url": url}, "")
 	if err != nil {
 		t.Fatal(err)
