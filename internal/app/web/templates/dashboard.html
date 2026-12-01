@@ -1,11 +1,34 @@
 {{define "dashboard.html"}}<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#081210"><title>Stormwarden</title><link rel="icon" href="{{base}}/static/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="{{base}}/static/app.css"><link rel="stylesheet" href="{{base}}/static/brand.css"><link rel="stylesheet" href="{{base}}/static/incidents.css"><link rel="stylesheet" href="{{base}}/static/dns-paths.css"><link rel="stylesheet" href="{{base}}/static/assets.css"><script src="{{base}}/static/htmx.min.js" defer></script>{{template "pwa-head.html" .}}</head>
-<body><header><div class="brand"><img src="{{base}}/static/stormwarden-logo.svg" alt="" width="48" height="48"><div><p class="eyebrow">LIVE NETWORK TELEMETRY</p><h1>Stormwarden</h1></div></div><form method="post" action="{{base}}/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out</button></form></header>
-{{template "pwa-tools.html" .}}
-<main>
-<section id="summary" class="panel hero" hx-get="{{base}}/ui/summary" hx-trigger="load, every 5s, refresh-probes from:body" hx-swap="innerHTML"><p class="loading">Loading status...</p></section>
-<div class="grid"><section class="panel full"><div class="section-title"><h2>Reachability layers</h2><span>ICMP on anomaly · TCP every 15s</span></div><div hx-get="{{base}}/ui/layers" hx-trigger="load, every 15s, refresh-probes from:body"><p class="loading">Loading layers...</p></div></section>{{if .Modem}}<section class="panel full"><div class="section-title"><h2>Mobile radio</h2><form hx-post="{{base}}/ui/modem/fetch" hx-target="#modem" hx-swap="innerHTML" hx-disabled-elt="find button"><input type="hidden" name="csrf" value="{{.CSRF}}"><span>Teltonika · 5m · on incident</span><button class="quiet" type="submit">Fetch</button></form></div><div id="modem" hx-get="{{base}}/ui/modem" hx-trigger="load, every 60s, refresh-probes from:body"><p class="loading">Loading modem...</p></div></section>{{end}}<section class="panel full"><div class="section-title"><h2>DNS paths</h2><span>uncached checks every 15s</span></div><div hx-get="{{base}}/ui/dns-paths" hx-trigger="load, every 15s, refresh-probes from:body"><p class="loading">Loading DNS paths...</p></div></section><section class="panel full"><div class="section-title"><h2>Asset probes</h2><span>fixed 30s · cache-busted 5m</span></div><div hx-get="{{base}}/ui/assets" hx-trigger="load, every 30s, refresh-probes from:body"><p class="loading">Loading asset probes...</p></div></section><section class="panel wide"><div class="section-title"><h2>Recent measurements</h2><span>degraded · 24h</span></div><div class="panel-body" hx-get="{{base}}/ui/metrics" hx-trigger="load, every 15s, refresh-probes from:body"><p class="loading">Loading measurements...</p></div></section>
-<section class="panel"><div class="section-title"><h2>Probe settings</h2></div><div hx-get="{{base}}/ui/settings" hx-trigger="load"><p class="loading">Loading settings...</p></div></section>
-<section class="panel wide"><div class="section-title"><h2>Problem log</h2><span>retained history</span></div><div id="incidents-list" class="panel-body" hx-get="{{base}}/ui/incidents" hx-trigger="load, every 30s, refresh-probes from:body"><p class="loading">Loading incidents...</p></div></section>
-<section class="panel"><div class="section-title"><h2>A/B compare</h2></div><div id="compare-panel" hx-get="{{base}}/ui/compare?range=24h" hx-trigger="load"><p class="loading">Loading comparison...</p></div></section><section class="panel"><div class="section-title"><h2>Diagnostic reports</h2></div><div hx-get="{{base}}/ui/exports" hx-trigger="load, every 30s"><p class="loading">Loading reports...</p></div></section></div>
-</main><footer>Measurements originate from this Docker host. Times use configured timezone.</footer></body></html>{{end}}
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#081210">
+  <title>{{.Title}} - Stormwarden</title>
+  <link rel="icon" href="{{base}}/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="{{base}}/static/app.css"><link rel="stylesheet" href="{{base}}/static/brand.css">
+  <link rel="stylesheet" href="{{base}}/static/incidents.css"><link rel="stylesheet" href="{{base}}/static/dns-paths.css"><link rel="stylesheet" href="{{base}}/static/assets.css">
+  <link rel="stylesheet" href="{{base}}/static/layout.css">
+  <script src="{{base}}/static/htmx.min.js" defer></script><script src="{{base}}/static/dashboard.js" defer></script>
+  {{template "pwa-head.html" .}}
+</head>
+<body class="app-layout">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header>
+    <div class="brand"><img src="{{base}}/static/stormwarden-logo.svg" alt="" width="48" height="48"><div><p class="eyebrow">LIVE NETWORK TELEMETRY</p><h1>Stormwarden</h1></div></div>
+    <form method="post" action="{{base}}/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>
+  </header>
+  <nav class="page-nav" aria-label="Main">
+    <a href="{{base}}/"{{if eq .Page "overview"}} aria-current="page"{{end}}>Overview</a>
+    <a href="{{base}}/diagnostics"{{if eq .Page "diagnostics"}} aria-current="page"{{end}}>Diagnostics</a>
+    <a href="{{base}}/history"{{if eq .Page "history"}} aria-current="page"{{end}}>History</a>
+    <a href="{{base}}/settings"{{if eq .Page "settings"}} aria-current="page"{{end}}>Settings</a>
+  </nav>
+  {{template "pwa-tools.html" .}}
+  <main id="main" tabindex="-1">
+    <div class="page-heading"><div><h2>{{.Title}}</h2><p>{{if eq .Page "overview"}}Current health and problems that need attention.{{else if eq .Page "diagnostics"}}Measurements and evidence, without changing your probes.{{else if eq .Page "history"}}Past incidents, comparisons, and downloadable reports.{{else}}Configuration and maintenance. Changes apply when saved.{{end}}</p></div>
+    {{if ne .Page "settings"}}<button type="button" class="quiet" id="refresh-view">Refresh view</button>{{end}}</div>
+    <p id="view-status" class="muted">{{if ne .Page "settings"}}Live data updates automatically while this tab is visible. Refresh view does not run probes.{{else}}Settings are not automatically reloaded while you edit.{{end}}</p>
+    {{if eq .Page "diagnostics"}}{{template "diagnostics-page.html" .}}{{else if eq .Page "history"}}{{template "history-page.html" .}}{{else if eq .Page "settings"}}{{template "settings-page.html" .}}{{else}}{{template "overview-page.html" .}}{{end}}
+  </main>
+  <footer>Measurements originate from this Docker host. Times use configured timezone.</footer>
+</body>
+</html>{{end}}

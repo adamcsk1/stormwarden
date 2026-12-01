@@ -1,7 +1,5 @@
 {{define "settings.html"}}
 <div class="settings-content">
-  {{if .Saved}}<p class="alert success">Settings updated.</p>{{end}}
-  {{if .Cleared}}<p class="alert success">Recorded data cleared. Collection starts again on the next probe cycle.</p>{{end}}
   {{template "pihole-api-health.html" .PiHoleHealth}}
   {{template "teltonika-api-health.html" .TeltonikaHealth}}
   {{template "smtp-health.html" .SMTPHealth}}
@@ -14,9 +12,17 @@
   </section>
   {{end}}
 
+  {{template "probe-settings.html" .}}
+  {{template "network-changes.html" .}}
+  {{template "maintenance-actions.html" .}}
+</div>
+{{end}}
+
+{{define "probe-settings.html"}}
   <section id="probe-settings" class="settings-card" aria-labelledby="probe-settings-heading">
     <strong id="probe-settings-heading">Probe settings</strong>
-    <form hx-post="{{base}}/ui/settings" hx-target="closest .settings-content" hx-swap="outerHTML">
+    {{if .Saved}}<p class="alert success" role="status">Settings updated.</p>{{end}}
+    <form hx-post="{{base}}/ui/settings" hx-target="#probe-settings" hx-swap="outerHTML">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <label>Traffic profile
         <select name="profile">
@@ -30,19 +36,25 @@
       <button type="submit">Save settings</button>
     </form>
   </section>
+{{end}}
 
+{{define "network-changes.html"}}
   <section id="network-changes" class="settings-card" aria-labelledby="network-changes-heading">
     <strong id="network-changes-heading">Network changes</strong>
-    <form hx-post="{{base}}/ui/annotations" hx-target="closest .settings-content" hx-swap="outerHTML">
+    {{if .Saved}}<p class="alert success" role="status">Network note saved.</p>{{end}}
+    <form hx-post="{{base}}/ui/annotations" hx-target="#network-changes" hx-swap="outerHTML">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <label>Network change note<input name="note" maxlength="500" placeholder="Disabled Omada IDS/IPS"></label>
       <button type="submit">Annotate</button>
     </form>
     {{if .Annotations}}<ul class="evidence">{{range .Annotations}}<li>{{localTime .CreatedAt}} · {{.Note}}</li>{{end}}</ul>{{end}}
   </section>
+{{end}}
 
+{{define "maintenance-actions.html"}}
   <section id="maintenance-actions" class="settings-card" aria-labelledby="maintenance-actions-heading">
     <strong id="maintenance-actions-heading">Maintenance</strong>
+    {{if .Cleared}}<p class="alert success" role="status">Recorded data cleared. Collection starts again on the next probe cycle.</p>{{end}}
     <div class="force-actions">
       <form hx-post="{{base}}/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run all probes now, ignoring timers?" hx-disabled-elt="find button">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -61,10 +73,9 @@
       </form>
     </div>
     <p id="force-status" role="status" aria-live="polite"></p>
-    <form hx-post="{{base}}/ui/clear-data" hx-target="closest .settings-content" hx-swap="outerHTML" hx-confirm="Delete all samples, incidents, and rollups? Settings stay.">
+    <form hx-post="{{base}}/ui/clear-data" hx-target="#maintenance-actions" hx-swap="outerHTML" hx-confirm="Delete all samples, incidents, and rollups? Settings stay.">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <button type="submit">Clear recorded data</button>
     </form>
   </section>
-</div>
 {{end}}

@@ -113,6 +113,20 @@ test('connection failures mark existing data as stale; restored connectivity sti
   assert.equal(c.reloads(), 1);
 });
 
+test('canceled HTMX failures do not show outages; current failures and offline events still do', () => {
+  for (const name of ['htmx:sendError', 'htmx:timeout', 'htmx:responseError']) {
+    const c = client({secure: false});
+    c.documentEvents[name]({defaultPrevented: true, detail: {xhr: {status: 503}}});
+    assert.equal(c.connection.hidden, true, name);
+    assert.equal(c.tools.hidden, true, name);
+    c.documentEvents[name]({defaultPrevented: false, detail: {xhr: {status: 503}}});
+    assert.equal(c.connection.hidden, false, name);
+  }
+  const c = client({secure: false});
+  c.events.offline({defaultPrevented: false});
+  assert.equal(c.connection.hidden, false);
+});
+
 test('prefixed installation preserves nested installation caches and keeps offline navigation inside its mount', async () => {
   for (const base of ['/', '/stormwarden/', '/apps/stormwarden/', '/stormwarden/-other/']) {
     const c = client({base});

@@ -85,7 +85,7 @@ func TestBaseHrefRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			links := regexp.MustCompile(`(?:href|src|action|hx-get|hx-post)="([^"]+)"`)
-			for _, path := range []string{"", "login", "ui/summary", "ui/settings", "ui/compare", "ui/exports", "ui/modem-recovery"} {
+			for _, path := range []string{"", "diagnostics", "history", "settings", "login", "ui/summary", "ui/settings", "ui/compare", "ui/exports", "ui/modem-recovery"} {
 				c := cookie
 				if path == "login" {
 					c = nil
@@ -95,7 +95,7 @@ func TestBaseHrefRoutes(t *testing.T) {
 					t.Fatalf("page %s: %d %s", path, w.Code, w.Body.String())
 				}
 				for _, match := range links.FindAllStringSubmatch(w.Body.String(), -1) {
-					if !strings.HasPrefix(match[1], base) {
+					if !strings.HasPrefix(match[1], base) && !strings.HasPrefix(match[1], "#") {
 						t.Errorf("page %s escaped base: %s", path, match[1])
 					}
 				}

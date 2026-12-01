@@ -155,7 +155,10 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", a.health)
 	mux.HandleFunc("GET /login", a.loginPage)
 	mux.HandleFunc("POST /login", a.login)
-	mux.Handle("GET /", a.requireAuth(http.HandlerFunc(a.dashboard)))
+	mux.Handle("GET /{$}", a.requireAuth(http.HandlerFunc(a.dashboard)))
+	mux.Handle("GET /diagnostics", a.requireAuth(http.HandlerFunc(a.dashboard)))
+	mux.Handle("GET /history", a.requireAuth(http.HandlerFunc(a.dashboard)))
+	mux.Handle("GET /settings", a.requireAuth(http.HandlerFunc(a.dashboard)))
 	mux.Handle("POST /logout", a.requireAuth(http.HandlerFunc(a.logout)))
 	mux.Handle("GET /ui/summary", a.requireAuth(http.HandlerFunc(a.summaryFragment)))
 	mux.Handle("GET /ui/metrics", a.requireAuth(http.HandlerFunc(a.metricsFragment)))
@@ -305,7 +308,16 @@ func (a *App) validCSRF(r *http.Request) bool {
 
 func (a *App) dashboard(w http.ResponseWriter, r *http.Request) {
 	s := r.Context().Value(sessionContextKey).(session)
-	a.render(w, "dashboard.html", map[string]any{"CSRF": s.CSRF, "Modem": a.cfg.teltonikaEnabled()})
+	page, title := "overview", "Overview"
+	switch r.URL.Path {
+	case "/diagnostics":
+		page, title = "diagnostics", "Diagnostics"
+	case "/history":
+		page, title = "history", "History"
+	case "/settings":
+		page, title = "settings", "Settings"
+	}
+	a.render(w, "dashboard.html", map[string]any{"CSRF": s.CSRF, "Modem": a.cfg.teltonikaEnabled(), "Page": page, "Title": title})
 }
 
 func (a *App) summaryFragment(w http.ResponseWriter, r *http.Request) {
@@ -416,16 +428,28 @@ func (a *App) incidentsFragment(w http.ResponseWriter, r *http.Request) {
 	if page < 0 {
 		page = 0
 	}
-	incidents, hasMore, err := incidentPage(r.Context(), a.db, 50, page*50)
+	active := r.URL.Query().Get("active") == "1"
+	var incidents []Incident
+	var hasMore bool
+	var err error
+	if active {
+		page = 0
+		incidents, err = activeIncidents(r.Context(), a.db)
+	} else {
+		incidents, hasMore, err = incidentPage(r.Context(), a.db, 50, page*50)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if active {
+		sort.SliceStable(incidents, func(i, j int) bool { return severityRank(incidents[i].Severity) > severityRank(incidents[j].Severity) })
 	}
 	views := make([]incidentView, 0, len(incidents))
 	for _, incident := range incidents {
 		views = append(views, a.toIncidentView(incident, false))
 	}
-	a.render(w, "incidents.html", map[string]any{"Incidents": views, "DisplayPage": page + 1, "Previous": page > 0, "PreviousPage": max(page-1, 0), "Next": hasMore, "NextPage": page + 1})
+	a.render(w, "incidents.html", map[string]any{"Incidents": views, "ActiveOnly": active, "Page": page, "DisplayPage": page + 1, "Previous": !active && page > 0, "PreviousPage": max(page-1, 0), "Next": hasMore, "NextPage": page + 1})
 }
 
 type incidentView struct {
@@ -611,8 +635,12 @@ func (a *App) forceProbes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) writeModem(w http.ResponseWriter, r *http.Request, fetchErr string) {
+	templateName := "modem.html"
+	if r.URL.Query().Get("compact") == "1" {
+		templateName = "modem-summary.html"
+	}
 	if !a.cfg.teltonikaEnabled() {
-		a.render(w, "modem.html", map[string]any{"Configured": false, "Error": fetchErr})
+		a.render(w, templateName, map[string]any{"Configured": false, "Error": fetchErr})
 		return
 	}
 	sample, err := latestModemSample(r.Context(), a.db)
@@ -648,7 +676,7 @@ func (a *App) writeModem(w http.ResponseWriter, r *http.Request, fetchErr string
 			view["GradeSeverity"] = "info"
 		}
 	}
-	a.render(w, "modem.html", view)
+	a.render(w, templateName, view)
 }
 
 func (a *App) compareFragment(w http.ResponseWriter, r *http.Request) {
@@ -682,10 +710,14 @@ func (a *App) createAnnotation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.URL.RawQuery = "saved=1"
-	a.settingsFragment(w, r)
+	a.renderSettings(w, r, "network-changes.html")
 }
 
 func (a *App) settingsFragment(w http.ResponseWriter, r *http.Request) {
+	a.renderSettings(w, r, "settings.html")
+}
+
+func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, templateName string) {
 	profile, _ := setting(r.Context(), a.db, "profile")
 	assetTargets, _ := setting(r.Context(), a.db, "asset_targets")
 	s := r.Context().Value(sessionContextKey).(session)
@@ -693,7 +725,7 @@ func (a *App) settingsFragment(w http.ResponseWriter, r *http.Request) {
 	info := a.netInfo
 	a.netMu.RUnlock()
 	notes, _ := recentAnnotations(r.Context(), a.db, 8)
-	a.render(w, "settings.html", map[string]any{"Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PiHoleHealth": a.piHoleHealthView(s.CSRF), "TeltonikaHealth": a.teltonikaHealthView(s.CSRF), "SMTPHealth": a.smtpHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
+	a.render(w, templateName, map[string]any{"Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PiHoleHealth": a.piHoleHealthView(s.CSRF), "TeltonikaHealth": a.teltonikaHealthView(s.CSRF), "SMTPHealth": a.smtpHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
 }
 
 func (a *App) clearData(w http.ResponseWriter, r *http.Request) {
@@ -707,7 +739,8 @@ func (a *App) clearData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.URL.RawQuery = "cleared=1"
-	a.settingsFragment(w, r)
+	w.Header().Set("HX-Trigger", "refresh-probes")
+	a.renderSettings(w, r, "maintenance-actions.html")
 }
 
 type piHoleHealthView struct {
@@ -981,12 +1014,13 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r.URL.RawQuery = "saved=1"
-	a.settingsFragment(w, r)
+	a.renderSettings(w, r, "probe-settings.html")
 }
 
 func (a *App) render(w http.ResponseWriter, name string, data any) {
 	funcs := template.FuncMap{
-		"base": func() string { return a.withBase("") },
+		"base":    func() string { return a.withBase("") },
+		"isoTime": func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
 		"localTime": func(t time.Time) string {
 			if t.IsZero() {
 				return "Waiting for first probe"

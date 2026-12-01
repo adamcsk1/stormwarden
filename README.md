@@ -296,6 +296,26 @@ For optional Pi-hole v6 incident correlation, create a dedicated application pas
 
 ## Development
 
+### Web layout
+
+The authenticated UI has four bookmarkable pages, all under `BASE_HREF`:
+
+- **Overview:** current health, active problems, reachability, and a compact radio summary.
+- **Diagnostics:** DNS paths, asset probes, full radio readings, and recent degraded measurements.
+- **History:** incident pages and timelines, A/B comparison, and downloadable reports.
+- **Settings:** probe configuration, integration checks, automatic recovery, and maintenance.
+
+Live data regions refresh only while the tab is visible. Open details, focused
+controls, and older incident pages pause their card's updates so reading and
+pagination remain stable. Close details and return to the newest incident page
+to resume. **Refresh view** reads stored data; it does not run probes or fetch
+the router. **Fetch radio now** and maintenance probe actions contact devices.
+Report-list refreshes never replace the date form, and settings are not
+automatically reloaded over unsaved edits. Saving one settings section keeps other
+sections' drafts. Failed initial section loads show a Retry button. Sample ages
+describe when measurements were collected, not when the view last refreshed. Failed refreshes keep the last
+displayed values with a stale-data warning.
+
 HTMX is committed as a local static asset so the UI remains functional during internet outages. Refresh the pinned asset after dependency changes:
 
 ```sh

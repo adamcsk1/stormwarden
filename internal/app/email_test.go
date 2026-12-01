@@ -69,6 +69,9 @@ func TestBrandedEmailAlternativesAndInlineLogo(t *testing.T) {
 					if strings.Contains(text, "<script>") {
 						t.Error("unescaped HTML")
 					}
+					if strings.Contains(text, "border-radius") {
+						t.Error("email contains nested card styling")
+					}
 					for _, line := range strings.Split(strings.TrimSpace(body), "\n") {
 						if !strings.Contains(html.UnescapeString(text), line) {
 							t.Errorf("HTML lost %q", line)

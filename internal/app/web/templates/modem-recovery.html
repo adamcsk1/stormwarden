@@ -23,7 +23,7 @@
     <small class="muted">Failure-triggered, not scheduled. Every attempt consumes the cooldown, including failed requests. A reconnect briefly interrupts working internet and may not restore 5G. Requires API write permission only for the restart-connection action.</small>
     <button type="submit">Save recovery settings</button>
   </form>
-  <div hx-get="{{base}}/ui/modem-recovery?status=1" hx-trigger="every 30s" hx-swap="innerHTML" role="status" aria-live="polite">{{template "modem-recovery-status.html" .}}</div>
+  <div data-live hx-get="{{base}}/ui/modem-recovery?status=1" hx-trigger="every 30s, refresh-view from:body" hx-swap="innerHTML" role="status" aria-live="polite">{{template "modem-recovery-status.html" .}}</div>
   {{if .SMTPEnabled}}<p class="muted">Each attempt is emailed after the 5-minute observation. Failed email stays queued for retry.</p>{{else}}<p class="alert warning">Email is not configured. Configure SMTP to receive recovery notifications.</p>{{end}}
 </section>
 {{end}}
