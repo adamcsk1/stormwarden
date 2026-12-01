@@ -83,9 +83,9 @@ const clientSource = readFileSync(new URL('../internal/app/web/static/pwa.js', i
 function client({online = true, secure = true, base = '/'} = {}) {
   const events = {}, documentEvents = {}, workerEvents = {};
   const element = () => ({hidden: true, textContent: '', handlers: {}, addEventListener(name, handler) { this.handlers[name] = handler; }});
-  const connection = element(), message = element(), update = element(), install = element(), button = element();
-  const tools = {...element(), children: [connection, update, install]};
-  const elements = {'connection-status': connection, 'connection-message': message, 'pwa-update': update, 'pwa-install': install, 'pwa-update-button': button};
+  const connection = element(), message = element(), update = element(), button = element();
+  const tools = {...element(), children: [connection, update]};
+  const elements = {'connection-status': connection, 'connection-message': message, 'pwa-update': update, 'pwa-update-button': button};
   const messages = [];
   const registrations = [];
   let reloads = 0;
@@ -96,7 +96,7 @@ function client({online = true, secure = true, base = '/'} = {}) {
     navigator: {onLine: online, serviceWorker: {controller: {}, addEventListener: (name, handler) => workerEvents[name] = handler, register: async (url, options) => { registrations.push({url, scope: options.scope}); return registration; }}},
     location: {reload: () => reloads++}, Array
   });
-  return {events, documentEvents, workerEvents, connection, message, update, install, button, tools, messages, registrations, reloads: () => reloads};
+  return {events, documentEvents, workerEvents, connection, message, update, button, tools, messages, registrations, reloads: () => reloads};
 }
 
 test('connection failures mark existing data as stale; restored connectivity still requires refresh', () => {
@@ -145,20 +145,14 @@ test('HTMX server errors warn about stale data without treating client errors as
   }
 });
 
-test('install prompt is user-triggered and update activation requires explicit consent', async () => {
+test('browser installation stays native and update activation requires explicit consent', async () => {
   const c = client();
+  assert.equal(c.events.beforeinstallprompt, undefined);
+  assert.equal(c.events.appinstalled, undefined);
   await Promise.resolve();
   assert.equal(c.update.hidden, false);
   assert.equal(c.reloads(), 0);
   assert.equal(c.messages.length, 0);
-  let prompted = 0, prevented = 0;
-  c.events.beforeinstallprompt({preventDefault: () => prevented++, prompt: async () => prompted++});
-  assert.equal(c.install.hidden, false);
-  assert.equal(prompted, 0);
-  await c.install.handlers.click();
-  assert.equal(prompted, 1);
-  assert.equal(prevented, 1);
-  assert.equal(c.install.hidden, true);
   c.button.handlers.click();
   assert.equal(c.messages[0].type, 'ACTIVATE_UPDATE');
   c.workerEvents.controllerchange();
