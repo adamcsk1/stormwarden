@@ -88,9 +88,9 @@ For HTTPS behind reverse proxy, set `APP_COOKIE_SECURE=true`. Do not expose the 
 
 ### Install as an app (PWA)
 
-Serve Stormwarden at the root of its own origin over **trusted HTTPS**. `localhost` is also allowed for development; ordinary `http://HOST-IP:8080` does not support service workers or PWA installation. A reverse proxy must forward `/sw.js`, `/manifest.webmanifest`, `/offline.html`, and `/static/` without caching authenticated responses. No new server-side configuration is required beyond the existing secure-cookie setting for HTTPS.
+Serve Stormwarden over **trusted HTTPS**, at the root or under the configured `BASE_HREF`. `localhost` is also allowed for development; ordinary `http://HOST-IP:8080` does not support service workers or PWA installation. A reverse proxy must preserve the configured prefix for all requests, including the service worker, manifest, offline page, and static assets, without caching authenticated responses. Set secure cookies for HTTPS.
 
-- In Chrome or Edge, use **Install Stormwarden** when offered, or the browser's install menu. On iPhone/iPad, use Safari's **Share → Add to Home Screen**. Availability depends on the browser and device.
+- In Chrome or Edge, use the browser's install menu. On iPhone/iPad, use Safari's **Share → Add to Home Screen**. Stormwarden has no custom install button. Availability depends on the browser and device.
 - Installed windows use the app name, shield icon, and standalone display. Monitoring still runs on the Stormwarden server, not in the browser's background. This feature does not add web push notifications.
 - Only an explicit list of public static assets and the offline page is cached. Dashboard HTML, login responses, measurements, exports, and action requests are never saved by the service worker. Private HTTP responses use `Cache-Control: no-store`.
 - When Stormwarden cannot be reached, navigation shows a branded offline page, not old monitoring data. Connection errors in an already open page show a warning that displayed measurements may be outdated. Recovery actions are never queued for later replay.

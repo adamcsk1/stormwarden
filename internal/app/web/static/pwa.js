@@ -5,7 +5,6 @@
   const connection = document.getElementById('connection-status');
   const message = document.getElementById('connection-message');
   const update = document.getElementById('pwa-update');
-  const install = document.getElementById('pwa-install');
   const syncTools = () => { tools.hidden = Array.from(tools.children).every(element => element.hidden); };
   const showOffline = () => {
     message.textContent = 'Connection unavailable. Displayed measurements may be outdated. Reload to check live data.';
@@ -24,22 +23,6 @@
     if (event.detail.xhr.status >= 500) showOffline();
   });
   document.querySelectorAll('[data-pwa-reload]').forEach(button => button.addEventListener('click', () => location.reload()));
-
-  let prompt;
-  window.addEventListener('beforeinstallprompt', event => {
-    event.preventDefault();
-    prompt = event;
-    install.hidden = false;
-    syncTools();
-  });
-  install.addEventListener('click', async () => {
-    if (!prompt) return;
-    await prompt.prompt();
-    prompt = null;
-    install.hidden = true;
-    syncTools();
-  });
-  window.addEventListener('appinstalled', () => { install.hidden = true; prompt = null; syncTools(); });
 
   if (!window.isSecureContext || !('serviceWorker' in navigator)) return;
   let requestedUpdate = false;

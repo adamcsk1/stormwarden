@@ -40,11 +40,17 @@ func TestPWAPublicAssetsAndPrivateCacheHeaders(t *testing.T) {
 		if path == "/" && (!strings.Contains(w.Body.String(), `rel="manifest"`) || !strings.Contains(w.Body.String(), `rel="apple-touch-icon"`)) {
 			t.Error("dashboard lacks install metadata")
 		}
+		if strings.Contains(w.Body.String(), `id="pwa-install"`) {
+			t.Errorf("custom install button remains: %s", path)
+		}
 	}
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/login", nil))
 	if !strings.Contains(w.Body.String(), `rel="manifest"`) || !strings.Contains(w.Body.String(), `rel="apple-touch-icon"`) || !strings.Contains(w.Body.String(), `class="pwa-tools" hidden`) {
 		t.Error("login install metadata or hidden notices missing")
+	}
+	if strings.Contains(w.Body.String(), `id="pwa-install"`) {
+		t.Error("login still has custom install button")
 	}
 }
 
