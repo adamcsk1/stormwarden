@@ -27,7 +27,7 @@ func TestPWABrowser(t *testing.T) {
 		}
 		source := result.Body.String()
 		if version.Load() == 2 {
-			source = strings.Replace(source, "stormwarden-public-", "stormwarden-public-browser-v2-", 1)
+			source = strings.Replace(source, "const CACHE = CACHE_PREFIX + '", "const CACHE = CACHE_PREFIX + 'browser-v2-", 1)
 		}
 		_, _ = io.WriteString(w, source)
 	})
