@@ -1,6 +1,7 @@
 {{define "modem-summary.html"}}
 {{if not .Configured}}<p class="muted">Teltonika not configured.</p>{{else if not .Sample}}<p class="muted">Waiting for first modem poll.</p>{{else}}
-<p class="radio-summary"><strong>{{.Sample.NetworkType}}</strong>{{if .Grade}} <span class="badge {{.GradeSeverity}}">{{.Grade}}</span>{{end}}</p>
+<p class="radio-summary"><strong>Observed carriers: {{.Sample.CarrierNetwork}}</strong>{{if .Grade}} <span class="badge {{.GradeSeverity}}">{{.Grade}}</span>{{end}}</p>
+{{if .Sample.NetworkType}}<p class="muted">Router-reported mode: {{.Sample.NetworkType}}</p>{{end}}
 <p>{{.Sample.Operator}}{{if .Sample.Band}} / {{.Sample.Band}}{{end}}</p>
 <dl class="radio-values"><div><dt>RSRP</dt><dd>{{.RSRP}}</dd></div><div><dt>SINR</dt><dd>{{.SINR}}</dd></div></dl>
 <p>{{template "sample-time.html" .Sample.CreatedAt}}</p>

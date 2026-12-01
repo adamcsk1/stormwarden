@@ -25,7 +25,7 @@ func TestResponsivePagesBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	a.recovery = recoveryMonitor{ModemSafe: true, LastCheck: now, LastModem: now, LastNetwork: now, Network: "healthy", FallbackSince: now.Add(-4 * time.Minute)}
+	a.recovery = recoveryMonitor{ModemSafe: true, CarrierKnown: true, LastCheck: now, LastModem: now, LastNetwork: now, Network: "healthy", FallbackSince: now.Add(-4 * time.Minute)}
 	for _, s := range []Sample{
 		{CreatedAt: time.Now().Add(-2 * time.Minute), ProbeType: "aggregate", Target: "internet", Success: true, Severity: Info},
 		{CreatedAt: time.Now(), ProbeType: "http", Target: strings.Repeat("long-target-", 35), Severity: Warning},
@@ -35,7 +35,7 @@ func TestResponsivePagesBrowser(t *testing.T) {
 		}
 	}
 	signal := -80.0
-	if err := insertModemSample(ctx, a.db, ModemSample{CreatedAt: time.Now(), RSRP: &signal, NetworkType: "5G", CellID: strings.Repeat("12345", 20)}); err != nil {
+	if err := insertModemSample(ctx, a.db, ModemSample{CreatedAt: time.Now(), RSRP: &signal, NetworkType: "5G (NSA)", Band: "LTE B3", CellID: strings.Repeat("12345", 20)}); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 52 {
@@ -66,6 +66,23 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	mux.HandleFunc("POST /layout-control/recover", func(w http.ResponseWriter, r *http.Request) { failSummary.Store(false) })
 	mux.HandleFunc("POST /layout-control/recovery/{state}", func(w http.ResponseWriter, r *http.Request) {
 		failRecovery.Store(r.PathValue("state") == "fail")
+	})
+	mux.HandleFunc("POST /layout-control/carriers/{state}", func(w http.ResponseWriter, r *http.Request) {
+		raw := strings.Replace(recoveryLTE, "4G (LTE)", "5G (NSA)", 1)
+		switch r.PathValue("state") {
+		case "nr":
+			raw = recovery5G
+		case "unknown":
+			raw = strings.Replace(raw, `"band":"LTE B3",`, "", 1)
+		}
+		status, err := parseRecoveryModemStatus([]byte(raw))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		now := time.Now()
+		a.observeRecoveryNetwork(recoverySamples(true), now)
+		a.observeRecoveryModem(status, nil, now)
 	})
 	mux.HandleFunc("POST /layout-control/initial/{kind}/{state}", func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("kind") == "settings" {
@@ -211,6 +228,9 @@ const layoutBrowserScript = `
             assert(countdown.textContent === text, 'Recovery countdown incorrect: ' + seconds);
           }
         }
+        if (path === '' || path === 'diagnostics') {
+          assert(d.body.textContent.includes('Observed carriers: LTE') && d.body.textContent.includes('Router-reported mode: 5G (NSA)'), 'Reported NSA mode hid LTE-only carrier evidence');
+        }
         if (path === 'settings') assert(d.querySelector('#modem-recovery [data-recovery-countdown]'), 'Settings recovery timing missing');
         if (path === 'diagnostics' && width === 360) {
           assert(getComputedStyle(d.querySelector('.measurements tr')).display === 'grid', 'Mobile measurements not stacked');
@@ -341,6 +361,26 @@ const layoutBrowserScript = `
       const recovered = panel.querySelector('[data-recovery-countdown]');
       assert(!panel.classList.contains('live-stale') && recovered !== countdown, 'Recovery refresh did not replace stale timing');
       assert(recovered.textContent.includes('minutes remaining'), 'Successful refresh did not immediately restore countdown');
+    }
+    for (const page of ['', 'settings']) {
+      d = await open(page);
+      stage('carrier return resets recovery: ' + page);
+      await until(() => !d.querySelector('.htmx-settling'), 'Recovery status did not finish loading');
+      const panel = d.querySelector('[data-recovery-countdown]').closest('[data-live]');
+      panel.id = 'recovery-carrier-test';
+      for (const state of ['nr', 'lte', 'unknown', 'lte']) {
+        await fetch('/layout-control/carriers/' + state, {method: 'POST'});
+        await refreshed(d, '#recovery-carrier-test');
+        const countdown = panel.querySelector('[data-recovery-countdown]');
+        if (state === 'lte') {
+          assert(countdown && countdown.textContent.includes('minutes remaining'), 'New LTE fallback countdown missing');
+          const remaining = Date.parse(countdown.dataset.recoveryCountdown) - Date.now();
+          assert(remaining > 9 * 60000 && remaining <= 10 * 60000, 'LTE resumed old timer instead of starting fresh');
+        } else {
+          assert(!countdown && !panel.textContent.includes('Earliest restart:'), 'Carrier return or unknown evidence kept pending restart');
+          assert(panel.textContent.includes(state === 'nr' ? 'No active degradation' : 'Waiting for carrier evidence'), 'Cleared countdown has wrong explanation');
+        }
+      }
     }
     d = await open('');
     stage('visibility and outage');

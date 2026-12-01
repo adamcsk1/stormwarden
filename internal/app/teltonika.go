@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -271,6 +272,35 @@ func (s ModemSample) hasRadio() bool {
 	return s.RSSI != nil || s.RSRP != nil || s.RSRQ != nil || s.SINR != nil || s.RSCP != nil
 }
 
+var (
+	nrCarrierBand  = regexp.MustCompile(`(?i)^(?:5G\s+)?(?:NR\s+)?N[1-9][0-9]{0,2}$`)
+	lteCarrierBand = regexp.MustCompile(`(?i)^(?:4G\s+)?(?:LTE\s+)?B[1-9][0-9]{0,2}$`)
+)
+
+// CarrierNetwork uses radio evidence, not the router's advertised connection mode.
+func (s ModemSample) CarrierNetwork() string {
+	if validRadioChannel(s.NRARFCN, 1, 3279165) {
+		return "5G NR"
+	}
+	hasLTE := validRadioChannel(s.EARFCN, 0, 262143)
+	for _, band := range strings.FieldsFunc(s.Band+"+"+s.CABands, func(r rune) bool { return r == '+' || r == ',' }) {
+		band = strings.TrimSpace(band)
+		if nrCarrierBand.MatchString(band) {
+			return "5G NR"
+		}
+		hasLTE = hasLTE || lteCarrierBand.MatchString(band)
+	}
+	if hasLTE {
+		return "LTE"
+	}
+	return "Unknown"
+}
+
+func validRadioChannel(value string, min, max uint64) bool {
+	n, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
+	return err == nil && n >= min && n <= max
+}
+
 func (s ModemSample) evidenceLine() string {
 	if !s.hasRadio() && s.Operator == "" && s.NetworkType == "" {
 		return ""
@@ -397,7 +427,7 @@ func parseModemStats(v any) ModemSample {
 		EcIo:        findFloat(v, "ecio", "ec/io", "ec_io"),
 		Operator:    findString(v, "operator", "oper", "opern"),
 		NetworkType: findString(v, "conntype", "conn_type", "nettype", "network", "mode", "nw"),
-		Band:        findString(v, "band", "lte_band", "nr_band"),
+		Band:        cellField(v, "band", "lte_band", "nr_band"),
 		CellID:      cellField(v, "cell_id", "cellid", "cid"),
 		TAC:         cellField(v, "tac"),
 		MCC:         cellField(v, "mcc"),
@@ -412,10 +442,10 @@ func parseModemStats(v any) ModemSample {
 			return true
 		}
 		for _, cell := range cells {
-			if earfcn := cellField(cell, "earfcn"); earfcn != "" && s.EARFCN == "" {
+			if earfcn := cellField(cell, "earfcn"); validRadioChannel(earfcn, 0, 262143) && s.EARFCN == "" {
 				s.EARFCN, s.LTEPCI = earfcn, cellField(cell, "pcid", "pci")
 			}
-			if nrARFCN := cellField(cell, "nr-arfcn", "nr_arfcn"); nrARFCN != "" && s.NRARFCN == "" {
+			if nrARFCN := cellField(cell, "nr-arfcn", "nr_arfcn"); validRadioChannel(nrARFCN, 1, 3279165) && s.NRARFCN == "" {
 				s.NRARFCN, s.NRPCI = nrARFCN, cellField(cell, "pcid", "pci")
 			}
 			if s.CellID == "" {
@@ -433,6 +463,12 @@ func parseModemStats(v any) ModemSample {
 		}
 		return false
 	})
+	if s.EARFCN == "" {
+		s.EARFCN = cellField(v, "earfcn")
+	}
+	if s.NRARFCN == "" {
+		s.NRARFCN = cellField(v, "nr-arfcn", "nr_arfcn")
+	}
 	if s.LTEPCI == "" && s.NRPCI == "" && s.NRARFCN == "" {
 		s.LTEPCI = cellField(v, "pcid", "pci")
 	}
@@ -440,9 +476,6 @@ func parseModemStats(v any) ModemSample {
 		s.CACount = int(*n)
 	}
 	s.CABands = joinCABands(v)
-	if s.Band != "" && s.CABands != "" && !hasCABand(s.CABands, s.Band) {
-		s.CABands = s.Band + "+" + s.CABands
-	}
 	if s.CACount == 0 && s.CABands != "" {
 		s.CACount = 1 + strings.Count(s.CABands, "+")
 	}
@@ -459,13 +492,18 @@ func cellField(v any, names ...string) string {
 }
 
 func joinCABands(v any) string {
+	bands := []string{cellField(v, "band", "lte_band", "nr_band")}
 	if s := findString(v, "ca_bands", "scc_bands"); s != "" {
-		return strings.ReplaceAll(s, ",", "+")
+		bands = append(bands, strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == '+' })...)
 	}
-	var bands []string
 	walkJSON(v, 0, func(key string, val any, depth int) bool {
 		lk := strings.ToLower(key)
-		if lk != "scc" && lk != "ca" && lk != "carriers" && lk != "ca_signal" {
+		if lk == "nr_band" || lk == "lte_band" {
+			if band, ok := val.(string); ok && band != "" {
+				bands = append(bands, band)
+			}
+		}
+		if lk != "scc" && lk != "ca" && lk != "carriers" && lk != "ca_signal" && lk != "cell_info" {
 			return true
 		}
 		switch items := val.(type) {
@@ -478,16 +516,14 @@ func joinCABands(v any) string {
 		}
 		return true
 	})
-	return strings.Join(uniqueStrings(bands), "+")
-}
-
-func hasCABand(list, band string) bool {
-	for _, b := range strings.Split(list, "+") {
-		if b == band {
-			return true
+	available := bands[:0]
+	for _, band := range bands {
+		band = strings.TrimSpace(band)
+		if band != "" && !strings.EqualFold(band, "N/A") {
+			available = append(available, band)
 		}
 	}
-	return false
+	return strings.Join(uniqueStrings(available), "+")
 }
 
 func uniqueStrings(in []string) []string {
