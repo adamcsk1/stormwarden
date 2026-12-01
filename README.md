@@ -67,6 +67,13 @@ docker compose up -d --build
 
 Open `http://HOST-IP:8080`.
 
+To serve under a subpath, set `BASE_HREF=/stormwarden/` in `.env`, recreate the
+container, and open `http://HOST-IP:8080/stormwarden/`. The reverse proxy must
+forward the full path unchanged (do not strip `/stormwarden`). Empty or `/`
+keeps root hosting. Leading and trailing slashes are normalized; nested paths
+are supported. Path segments may contain letters, digits, hyphens and underscores.
+The Docker healthcheck continues to use `/healthz`.
+
 Update on the NAS after pulling:
 
 ```sh
@@ -103,6 +110,7 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 | --- | --- | --- |
 | `APP_PASSWORD` | required | UI password |
 | `APP_PORT` | `8080` | Host port published for the UI |
+| `BASE_HREF` | `/` | UI base path, e.g. `/stormwarden/`; also scopes cookies and PWA installation |
 | `PIHOLE_DNS_ADDR` | `127.0.0.1:53` | Pi-hole DNS endpoint |
 | `PIHOLE_API_URL` | disabled | Pi-hole v6 API base URL |
 | `PIHOLE_API_PASSWORD` | disabled | Pi-hole v6 application password |

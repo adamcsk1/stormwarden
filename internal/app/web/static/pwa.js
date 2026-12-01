@@ -1,5 +1,6 @@
 'use strict';
 (() => {
+  const baseHref = document.currentScript.dataset.baseHref;
   const tools = document.querySelector('.pwa-tools');
   const connection = document.getElementById('connection-status');
   const message = document.getElementById('connection-message');
@@ -45,7 +46,7 @@
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (requestedUpdate) location.reload();
   });
-  navigator.serviceWorker.register('/sw.js', {scope: '/', updateViaCache: 'none'}).then(registration => {
+  navigator.serviceWorker.register(baseHref + 'sw.js', {scope: baseHref, updateViaCache: 'none'}).then(registration => {
     const showUpdate = () => { if (registration.waiting) { update.hidden = false; syncTools(); } };
     showUpdate();
     registration.addEventListener('updatefound', () => {

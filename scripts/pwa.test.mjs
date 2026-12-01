@@ -3,20 +3,19 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../internal/app/web/static/sw.js', import.meta.url), 'utf8')
-  .replaceAll('__CACHE_VERSION__', 'test').replaceAll('__PRECACHE_ASSETS__', JSON.stringify(['/offline.html', '/static/app.css']));
+const source = readFileSync(new URL('../internal/app/web/static/sw.js', import.meta.url), 'utf8');
 
-function worker({status = 200} = {}) {
+function worker({status = 200, base = '/'} = {}) {
   const handlers = {};
   const writes = [], deleted = [], network = [];
-  const entries = new Map([['/offline.html', new Response('offline')], ['/static/app.css', new Response('style')]]);
+  const entries = new Map([[base + 'offline.html', new Response('offline')], [base + 'static/app.css', new Response('style')]]);
   const cache = {addAll: async urls => writes.push(...urls), match: async key => entries.get(key)};
   let fail = false, claimed = false, skipped = false;
-  vm.runInNewContext(source, {
+  vm.runInNewContext(source.replaceAll('__CACHE_VERSION__', 'test').replaceAll('__PRECACHE_ASSETS__', JSON.stringify([...entries.keys()])), {
     URL,
-    self: {location: {origin: 'https://example.test'}, addEventListener: (name, handler) => handlers[name] = handler,
+    self: {registration: {scope: 'https://example.test' + base}, location: {origin: 'https://example.test'}, addEventListener: (name, handler) => handlers[name] = handler,
       clients: {claim: async () => { claimed = true; }}, skipWaiting: async () => { skipped = true; }},
-    caches: {open: async () => cache, keys: async () => ['stormwarden-public-old', 'stormwarden-public-test', 'another-app'], delete: async name => deleted.push(name)},
+    caches: {open: async () => cache, keys: async () => ['stormwarden-public-' + base + '|old', 'stormwarden-public-' + base + '|test', 'stormwarden-public-' + base + '-other/|test', 'stormwarden-public-/other/|old', 'another-app'], delete: async name => deleted.push(name)},
     fetch: async request => { network.push(request.url); if (fail) throw new Error('offline'); return new Response('network', {status}); }
   });
   return {handlers, writes, deleted, network, fail: () => { fail = true; }, claimed: () => claimed, skipped: () => skipped};
@@ -30,7 +29,7 @@ test('installation caches only allowlisted public files; activation preserves ot
   assert.deepEqual(w.writes, ['/offline.html', '/static/app.css']);
   w.handlers.activate({waitUntil: promise => pending = promise});
   await pending;
-  assert.deepEqual(w.deleted, ['stormwarden-public-old']);
+  assert.deepEqual(w.deleted, ['stormwarden-public-/|old']);
   assert.equal(w.claimed(), true);
   assert.equal(w.skipped(), false);
   w.handlers.message({data: {type: 'ACTIVATE_UPDATE'}, waitUntil: promise => pending = promise});
@@ -81,22 +80,23 @@ test('static files work offline without adding runtime responses to cache', asyn
 });
 
 const clientSource = readFileSync(new URL('../internal/app/web/static/pwa.js', import.meta.url), 'utf8');
-function client({online = true, secure = true} = {}) {
+function client({online = true, secure = true, base = '/'} = {}) {
   const events = {}, documentEvents = {}, workerEvents = {};
   const element = () => ({hidden: true, textContent: '', handlers: {}, addEventListener(name, handler) { this.handlers[name] = handler; }});
   const connection = element(), message = element(), update = element(), install = element(), button = element();
   const tools = {...element(), children: [connection, update, install]};
   const elements = {'connection-status': connection, 'connection-message': message, 'pwa-update': update, 'pwa-install': install, 'pwa-update-button': button};
   const messages = [];
+  const registrations = [];
   let reloads = 0;
   const registration = {waiting: {postMessage: message => messages.push(message)}, addEventListener() {}};
   vm.runInNewContext(clientSource, {
     window: {isSecureContext: secure, addEventListener: (name, handler) => events[name] = handler},
-    document: {querySelector: () => tools, getElementById: id => elements[id], querySelectorAll: () => [], addEventListener: (name, handler) => documentEvents[name] = handler},
-    navigator: {onLine: online, serviceWorker: {controller: {}, addEventListener: (name, handler) => workerEvents[name] = handler, register: async () => registration}},
+    document: {currentScript: {dataset: {baseHref: base}}, querySelector: () => tools, getElementById: id => elements[id], querySelectorAll: () => [], addEventListener: (name, handler) => documentEvents[name] = handler},
+    navigator: {onLine: online, serviceWorker: {controller: {}, addEventListener: (name, handler) => workerEvents[name] = handler, register: async (url, options) => { registrations.push({url, scope: options.scope}); return registration; }}},
     location: {reload: () => reloads++}, Array
   });
-  return {events, documentEvents, workerEvents, connection, message, update, install, button, tools, messages, reloads: () => reloads};
+  return {events, documentEvents, workerEvents, connection, message, update, install, button, tools, messages, registrations, reloads: () => reloads};
 }
 
 test('connection failures mark existing data as stale; restored connectivity still requires refresh', () => {
@@ -111,6 +111,27 @@ test('connection failures mark existing data as stale; restored connectivity sti
   assert.match(c.message.textContent, /Reload/);
   c.events.pageshow({persisted: true});
   assert.equal(c.reloads(), 1);
+});
+
+test('prefixed installation preserves nested installation caches and keeps offline navigation inside its mount', async () => {
+  for (const base of ['/', '/stormwarden/', '/apps/stormwarden/', '/stormwarden/-other/']) {
+    const c = client({base});
+    assert.deepEqual(c.registrations, [{url: base + 'sw.js', scope: base}]);
+    const w = worker({base});
+    let pending;
+    w.handlers.install({waitUntil: promise => pending = promise});
+    await pending;
+    assert.deepEqual(w.writes, [base + 'offline.html', base + 'static/app.css']);
+    w.handlers.activate({waitUntil: promise => pending = promise});
+    await pending;
+    assert.deepEqual(w.deleted, ['stormwarden-public-' + base + '|old']);
+    w.fail();
+    w.handlers.fetch({request: {url: 'https://example.test' + base + 'ui/settings', method: 'GET', mode: 'navigate'}, respondWith: promise => pending = promise});
+    assert.equal(await (await pending).text(), 'offline');
+    if (base !== '/') {
+      w.handlers.fetch({request: {url: 'https://example.test/other/', method: 'GET', mode: 'navigate'}, respondWith: () => assert.fail('navigation outside scope intercepted')});
+    }
+  }
 });
 
 test('HTMX server errors warn about stale data without treating client errors as outages', () => {
