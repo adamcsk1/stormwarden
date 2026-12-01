@@ -58,6 +58,7 @@ type recoveryMonitor struct {
 	FallbackSince, LastModem, LastCheck time.Time
 	ModemID, SIM, Message               string
 	ModemSafe                           bool
+	CarrierKnown                        bool
 }
 
 // Only independent public IP failures count. DNS, ICMP and one bad site cannot trigger a restart.
@@ -129,6 +130,7 @@ func (a *App) observeRecoveryModem(s recoveryModemStatus, err error, now time.Ti
 	m := &a.recovery
 	m.LastCheck = now
 	m.ModemSafe = err == nil && s.Safe
+	m.CarrierKnown = err == nil && (s.FiveG || s.Fallback)
 	if err != nil {
 		m.FallbackSince = time.Time{}
 		m.OutageSince = time.Time{}
@@ -150,11 +152,11 @@ func (a *App) observeRecoveryModem(s recoveryModemStatus, err error, now time.Ti
 	case !s.Safe:
 		m.Message = "Waiting: modem busy, disabled, or connection state unknown."
 	case s.FiveG:
-		m.Message = "5G present."
+		m.Message = "5G NR carrier observed; fallback timer cleared."
 	case s.Fallback:
-		m.Message = "5G fallback detected; waiting for sustained degradation."
+		m.Message = "LTE only observed; waiting for sustained 5G fallback."
 	default:
-		m.Message = "Waiting: network generation unknown or contradictory."
+		m.Message = "Waiting: carrier evidence unavailable; fallback timer cleared."
 	}
 }
 
@@ -254,7 +256,7 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 			m := a.recovery
 			a.recoveryMu.Unlock()
 			outcome := "not_recovered"
-			if statusErr != nil || !status.Safe || status.ID != last.ModemID || status.SIM != last.SIM || now.Sub(m.LastNetwork) > recoveryNetworkFreshness || m.Network == "unknown" {
+			if statusErr != nil || !status.Safe || status.ID != last.ModemID || status.SIM != last.SIM || now.Sub(m.LastNetwork) > recoveryNetworkFreshness || m.Network == "unknown" || (last.Reason == "5g_fallback" && !status.FiveG && !status.Fallback) {
 				outcome = "unverified"
 			} else if m.Network == "healthy" && status.Connected && (last.Reason != "5g_fallback" || status.FiveG) {
 				outcome = "recovered"
@@ -431,6 +433,9 @@ func (v *recoveryView) setRecoveryTiming(m recoveryMonitor, configured bool, now
 		}
 		if v.RestartAt.IsZero() {
 			v.RestartStatus = "No active degradation; no restart is pending."
+			if !m.CarrierKnown {
+				v.RestartStatus = "Waiting for carrier evidence; fallback timer cleared."
+			}
 			return
 		}
 		v.RestartStatus = "The condition must persist and final checks must pass. Recovery checks run about once a minute."

@@ -38,6 +38,13 @@ func TestRecoveryTiming(t *testing.T) {
 		{"cleared", func(v *recoveryView, m *recoveryMonitor, configured *bool) {
 			m.FallbackSince = time.Time{}
 		}, "", 0, "No active degradation"},
+		{"unknown carrier clears estimate", func(v *recoveryView, m *recoveryMonitor, configured *bool) {
+			m.CarrierKnown, m.FallbackSince = false, time.Time{}
+		}, "", 0, "Waiting for carrier evidence"},
+		{"outage with unknown carrier", func(v *recoveryView, m *recoveryMonitor, configured *bool) {
+			m.CarrierKnown, m.FallbackSince = false, time.Time{}
+			m.Network, m.OutageSince = "outage", now.Add(-time.Minute)
+		}, "Internet loss", time.Minute, "final checks must pass"},
 		{"disabled", func(v *recoveryView, m *recoveryMonitor, configured *bool) {
 			v.Settings.Enabled = false
 		}, "", 0, "disabled"},
@@ -71,7 +78,7 @@ func TestRecoveryTiming(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := recoveryView{SettingsKnown: true, Settings: recoverySettings{Enabled: true, CooldownMinutes: 30}}
-			m := recoveryMonitor{ModemSafe: true, LastModem: now, LastCheck: now, LastNetwork: now, Network: "healthy", FallbackSince: now.Add(-4 * time.Minute)}
+			m := recoveryMonitor{ModemSafe: true, CarrierKnown: true, LastModem: now, LastCheck: now, LastNetwork: now, Network: "healthy", FallbackSince: now.Add(-4 * time.Minute)}
 			configured := true
 			if tc.change != nil {
 				tc.change(&v, &m, &configured)

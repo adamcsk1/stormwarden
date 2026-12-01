@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 )
 
 type recoveryModemStatus struct {
@@ -71,18 +70,8 @@ func parseRecoveryModemStatus(raw []byte) (recoveryModemStatus, error) {
 	if sim, ok := asFloat(m["active_sim"]); ok && (sim == 1 || sim == 2) {
 		s.SIM = strconv.Itoa(int(sim))
 	}
-	connectionType, _ := m["conntype"].(string)
-	network := strings.ToUpper(strings.TrimSpace(connectionType))
-	s.FiveG = strings.HasPrefix(network, "5G")
-	for _, prefix := range []string{"4G", "LTE", "3G", "UMTS", "WCDMA", "HSPA", "2G", "GSM", "EDGE", "GPRS"} {
-		if strings.HasPrefix(network, prefix) {
-			s.Fallback = true
-		}
-	}
-	// Missing NR readings during NSA idle are not proof of a downgrade.
-	if s.Fallback && parseModemStats(m).NRARFCN != "" {
-		s.Fallback = false
-	}
+	network := parseModemStats(m).CarrierNetwork()
+	s.FiveG, s.Fallback = network == "5G NR", network == "LTE"
 	state, _ := m["data_conn_state"].(string)
 	s.Connected = state == "Connected"
 	s.Safe = s.SIM != "" && (state == "Connected" || state == "Disconnected")

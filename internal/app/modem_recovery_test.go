@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-const recoveryLTE = `{"success":true,"data":[{"id":"1-1.4","active_sim":1,"conntype":"4G (LTE)","data_conn_state":"Connected","is_busy":0,"mobile_stage":19}]}`
-const recovery5G = `{"success":true,"data":[{"id":"1-1.4","active_sim":1,"conntype":"5G (NSA)","data_conn_state":"Connected","is_busy":0,"mobile_stage":19}]}`
+const recoveryLTE = `{"success":true,"data":[{"id":"1-1.4","active_sim":1,"conntype":"4G (LTE)","band":"LTE B3","data_conn_state":"Connected","is_busy":0,"mobile_stage":19}]}`
+const recovery5G = `{"success":true,"data":[{"id":"1-1.4","active_sim":1,"conntype":"5G (NSA)","band":"LTE B3","cell_info":[{"earfcn":1850},{"nr-arfcn":427010}],"data_conn_state":"Connected","is_busy":0,"mobile_stage":19}]}`
 
 type recoveryRouter struct {
 	status        atomic.Value
@@ -109,9 +109,10 @@ func TestRecoveryModemStatusSafety(t *testing.T) {
 		safe, fiveG, fallback, wantError bool
 	}{
 		{"lte", recoveryLTE, true, false, true, false},
-		{"NSA idle without NR", recovery5G, true, true, false, false},
-		{"bulk", `{"success":true,"data":[{"success":true,"data":[{"id":"1-1.4","active_sim":1,"conntype":"4G","data_conn_state":"Connected"}]},{"success":true,"data":[{"sim":"2"}]}]}`, true, false, true, false},
-		{"no radio during outage", strings.Replace(recoveryLTE, `"4G (LTE)"`, `""`, 1), true, false, false, false},
+		{"NSA with NR", recovery5G, true, true, false, false},
+		{"NSA with LTE only", strings.Replace(recoveryLTE, `4G (LTE)`, `5G (NSA)`, 1), true, false, true, false},
+		{"bulk", `{"success":true,"data":[{"success":true,"data":[{"id":"1-1.4","active_sim":1,"conntype":"4G","band":"B3","data_conn_state":"Connected"}]},{"success":true,"data":[{"sim":"2"}]}]}`, true, false, true, false},
+		{"no radio during outage", strings.Replace(recoveryLTE, `"band":"LTE B3",`, ``, 1), true, false, false, false},
 		{"busy", strings.Replace(recoveryLTE, `"is_busy":0`, `"is_busy":1`, 1), false, false, true, false},
 		{"SIM switching", strings.Replace(recoveryLTE, `"mobile_stage":19`, `"mobile_stage":13`, 1), false, false, true, false},
 		{"SIM unknown", strings.Replace(recoveryLTE, `"active_sim":1`, `"active_sim":0`, 1), false, false, true, false},
@@ -124,7 +125,7 @@ func TestRecoveryModemStatusSafety(t *testing.T) {
 		{"API rejected", `{"success":false,"data":[{"id":"1-1"}]}`, false, false, false, true},
 		{"unknown envelope", `{"data":[{"id":"1-1"}]}`, false, false, false, true},
 		{"unsafe id", strings.Replace(recoveryLTE, `1-1.4`, `../reboot`, 1), false, false, false, true},
-		{"contradictory NR", strings.Replace(recoveryLTE, `"is_busy":0`, `"cell_info":[{"nr-arfcn":427010}],"is_busy":0`, 1), true, false, false, false},
+		{"NR overrides mode", strings.Replace(recoveryLTE, `"is_busy":0`, `"cell_info":[{"nr-arfcn":427010}],"is_busy":0`, 1), true, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, err := parseRecoveryModemStatus([]byte(tc.raw))
