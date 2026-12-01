@@ -12,6 +12,7 @@ import (
 var pwaAssets = []string{
 	"/offline.html", "/manifest.webmanifest",
 	"/static/app.css", "/static/brand.css", "/static/pwa.css", "/static/pwa.js",
+	"/static/layout.css", "/static/dashboard.js",
 	"/static/incidents.css", "/static/dns-paths.css", "/static/assets.css", "/static/htmx.min.js",
 	"/static/favicon.svg", "/static/stormwarden-logo.svg",
 	"/static/icon-192.png", "/static/icon-512.png", "/static/icon-maskable-512.png", "/static/apple-touch-icon.png",

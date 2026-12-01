@@ -969,21 +969,22 @@ func TestIncidentPagination(t *testing.T) {
 	}
 }
 
-func TestIncidentPaginationShowsOnlyDirectionalControls(t *testing.T) {
+func TestIncidentPaginationShowsPageAndDirectionalControls(t *testing.T) {
 	a := newTestApp(t)
 	result := httptest.NewRecorder()
 	a.render(result, "incidents.html", map[string]any{
-		"Incidents": []incidentView{{Incident: Incident{StartedAt: time.Now(), Severity: Warning, Category: "tcp_connect", Summary: "slow"}}},
-		"Next":      true,
-		"NextPage":  1,
+		"Incidents":   []incidentView{{Incident: Incident{StartedAt: time.Now(), Severity: Warning, Category: "tcp_connect", Summary: "slow"}}},
+		"Next":        true,
+		"NextPage":    1,
+		"DisplayPage": 1,
 	})
 	body := result.Body.String()
-	if !strings.Contains(body, ">Older<") || strings.Contains(body, "Page ") {
+	if !strings.Contains(body, ">Older<") || !strings.Contains(body, "Page 1") || strings.Contains(body, ">Newer<") {
 		t.Fatalf("unexpected pagination: %s", body)
 	}
 	result = httptest.NewRecorder()
 	a.render(result, "incidents.html", map[string]any{"Incidents": []incidentView{{Incident: Incident{StartedAt: time.Now(), Severity: Warning, Category: "tcp_connect", Summary: "slow"}}}})
-	if strings.Contains(result.Body.String(), `<nav class="pagination">`) {
+	if strings.Contains(result.Body.String(), `<nav class="pagination"`) {
 		t.Fatalf("empty pagination rendered: %s", result.Body.String())
 	}
 }
@@ -1014,17 +1015,14 @@ func TestDNSPathFragmentMarksStaleSamples(t *testing.T) {
 	}
 }
 
-func TestWidePanelScrollDoesNotCollapseOnMobile(t *testing.T) {
+func TestPageCardsDoNotUseLegacyFixedHeight(t *testing.T) {
 	css, err := webFiles.ReadFile("web/static/incidents.css")
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(css)
-	if !strings.Contains(text, "@media (min-width: 851px)") || !strings.Contains(text, "height: 0") {
-		t.Fatal("wide panel stretch is not desktop-only")
-	}
-	if !strings.Contains(text, "@media (max-width: 850px)") || !strings.Contains(text, "max-height: min(70vh, 720px)") {
-		t.Fatal("mobile panel-body lacks a scroll cap")
+	if strings.Contains(text, "height: 0") || strings.Contains(text, ".panel-body") {
+		t.Fatal("legacy fixed-height panel layout remains")
 	}
 }
 

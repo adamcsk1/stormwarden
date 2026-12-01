@@ -49,6 +49,10 @@ func (a *App) exportWorker(ctx context.Context) {
 }
 
 func (a *App) exportsFragment(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("list") == "1" {
+		a.renderExports(w, r, "export-list")
+		return
+	}
 	a.renderExports(w, r, "exports.html")
 }
 

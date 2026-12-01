@@ -6,7 +6,8 @@
   const message = document.getElementById('connection-message');
   const update = document.getElementById('pwa-update');
   const syncTools = () => { tools.hidden = Array.from(tools.children).every(element => element.hidden); };
-  const showOffline = () => {
+  const showOffline = event => {
+    if (event?.defaultPrevented) return;
     message.textContent = 'Connection unavailable. Displayed measurements may be outdated. Reload to check live data.';
     connection.hidden = false;
     syncTools();
@@ -20,7 +21,7 @@
   document.addEventListener('htmx:sendError', showOffline);
   document.addEventListener('htmx:timeout', showOffline);
   document.addEventListener('htmx:responseError', event => {
-    if (event.detail.xhr.status >= 500) showOffline();
+    if (event.detail.xhr.status >= 500) showOffline(event);
   });
   document.querySelectorAll('[data-pwa-reload]').forEach(button => button.addEventListener('click', () => location.reload()));
 

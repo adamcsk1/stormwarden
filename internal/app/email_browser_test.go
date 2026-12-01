@@ -16,7 +16,14 @@ func TestBrandedEmailBrowser(t *testing.T) {
 	a := newTestApp(t)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /email-preview/{kind}", func(w http.ResponseWriter, r *http.Request) {
-		html, err := renderMailHTML("[stormwarden] "+r.PathValue("kind"), "Stormwarden on test-host\n2026-11-30 10:00:00 UTC\n\nReason: 5g_fallback\nRequest: accepted\nObserved outcome: recovered\n\nOriginal notification details remain available in plain text.")
+		body := "Stormwarden on test-host\nSent: 2026-12-01 10:00:00 UTC\n\nProblem time was 2026-12-01 09:45:00 UTC.\n\nISSUES:\n- internet_outage: Independent DNS and TCP checks failed.\n- local_dns: Pi-hole did not respond.\nLong diagnostic identifier: " + strings.Repeat("1234567890", 24)
+		switch r.PathValue("kind") {
+		case "Teltonika connection recovery":
+			body = "Stormwarden on test-host\nSent: 2026-12-01 10:00:00 UTC\n\nOriginal attempt: 2026-12-01 09:45:00 UTC\nReason: 5g_fallback\nRequest: accepted\nObserved outcome: recovered"
+		case "SMTP test":
+			body = "Stormwarden on test-host\nSent: 2026-12-01 10:00:00 UTC\n\nSMTP test message. No network incident was triggered."
+		}
+		html, err := renderMailHTML("[stormwarden] "+r.PathValue("kind"), body)
 		if err != nil {
 			http.Error(w, "render failed", 500)
 			return
@@ -30,7 +37,7 @@ func TestBrandedEmailBrowser(t *testing.T) {
 (async () => {
   try {
     for (const kind of ['Network alert', 'Teltonika connection recovery', 'SMTP test']) {
-      for (const width of [390, 960]) {
+      for (const width of [360, 960]) {
         const frame = document.createElement('iframe');
         frame.width = width;
         frame.height = 900;
@@ -41,6 +48,10 @@ func TestBrandedEmailBrowser(t *testing.T) {
         const doc = frame.contentDocument;
         if (doc.documentElement.scrollWidth > frame.contentWindow.innerWidth + 1) throw new Error('Email overflows at width ' + width);
         if (!doc.querySelector('img').naturalWidth || !doc.querySelector('h1').textContent.includes(kind)) throw new Error('Missing email branding');
+        const borderedCells = [...doc.querySelectorAll('td')].filter(cell => parseFloat(getComputedStyle(cell).borderLeftWidth) > 0);
+        if (borderedCells.length) throw new Error('Email still has nested bordered cards');
+        if (![...doc.querySelectorAll('table')].some(table => getComputedStyle(table).borderTopWidth === '3px')) throw new Error('Missing single accent border');
+        if (kind === 'Network alert' && !doc.body.textContent.includes('2026-12-01 09:45:00 UTC')) throw new Error('Original problem time missing');
         frame.remove();
       }
     }
