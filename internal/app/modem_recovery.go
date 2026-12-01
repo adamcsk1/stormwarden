@@ -57,6 +57,7 @@ type recoveryMonitor struct {
 	Network                             string
 	FallbackSince, LastModem, LastCheck time.Time
 	ModemID, SIM, Message               string
+	ModemSafe                           bool
 }
 
 // Only independent public IP failures count. DNS, ICMP and one bad site cannot trigger a restart.
@@ -127,6 +128,7 @@ func (a *App) observeRecoveryModem(s recoveryModemStatus, err error, now time.Ti
 	defer a.recoveryMu.Unlock()
 	m := &a.recovery
 	m.LastCheck = now
+	m.ModemSafe = err == nil && s.Safe
 	if err != nil {
 		m.FallbackSince = time.Time{}
 		m.OutageSince = time.Time{}
@@ -385,16 +387,60 @@ func (a *App) sendRecoveryMail(ctx context.Context, now time.Time) {
 }
 
 type recoveryView struct {
-	Visible              bool
-	Settings             recoverySettings
-	SettingsKnown        bool
-	FormSettings         recoverySettings
-	Last                 recoveryAttempt
-	NextAllowed          time.Time
-	Message, Error, CSRF string
-	SaveError            string
-	Saved                bool
-	SMTPEnabled          bool
+	Visible               bool
+	Settings              recoverySettings
+	SettingsKnown         bool
+	FormSettings          recoverySettings
+	Last                  recoveryAttempt
+	NextAllowed           time.Time
+	Message, Error, CSRF  string
+	SaveError             string
+	Saved                 bool
+	SMTPEnabled           bool
+	Degradation           string
+	DetectedAt, RestartAt time.Time
+	RestartStatus         string
+}
+
+func (v *recoveryView) setRecoveryTiming(m recoveryMonitor, configured bool, now time.Time) {
+	switch {
+	case v.Error != "":
+		v.RestartStatus = v.Error
+	case !v.Settings.Enabled:
+		v.RestartStatus = "Automatic recovery is disabled; no restart is pending."
+	case !configured:
+		v.RestartStatus = "Teltonika is not configured; automatic restart is blocked."
+	case v.Last.ID != 0 && v.Last.Outcome == "":
+		v.RestartStatus = "Observing the previous restart; no new restart is pending."
+	case m.LastCheck.IsZero():
+		v.RestartStatus = "Waiting for the first recovery check."
+	case !m.ModemSafe || m.LastModem.IsZero() || now.Sub(m.LastCheck) > 2*recoveryStatusInterval || now.Sub(m.LastModem) > 2*recoveryStatusInterval:
+		v.RestartStatus = "Modem status unavailable, stale, or unsafe; automatic restart is blocked."
+	case m.LastNetwork.IsZero() || now.Sub(m.LastNetwork) > recoveryNetworkFreshness:
+		v.RestartStatus = "Waiting for fresh network checks; automatic restart is blocked."
+	default:
+		if !m.FallbackSince.IsZero() {
+			v.Degradation, v.DetectedAt = "5G fallback", m.FallbackSince
+			v.RestartAt = m.FallbackSince.Add(recoveryFallbackDelay)
+		}
+		if m.Network == "outage" && !m.OutageSince.IsZero() {
+			outageAt := m.OutageSince.Add(recoveryOutageDelay)
+			if v.RestartAt.IsZero() || outageAt.Before(v.RestartAt) || !now.Before(outageAt) {
+				v.Degradation, v.DetectedAt, v.RestartAt = "Internet loss", m.OutageSince, outageAt
+			}
+		}
+		if v.RestartAt.IsZero() {
+			v.RestartStatus = "No active degradation; no restart is pending."
+			return
+		}
+		v.RestartStatus = "The condition must persist and final checks must pass. Recovery checks run about once a minute."
+		if now.Before(v.NextAllowed) {
+			v.RestartStatus = "Cooldown active. " + v.RestartStatus
+		}
+		if v.NextAllowed.After(v.RestartAt) {
+			v.RestartAt = v.NextAllowed
+		}
+	}
 }
 
 func (a *App) modemRecoveryView(ctx context.Context) recoveryView {
@@ -414,14 +460,15 @@ func (a *App) modemRecoveryView(ctx context.Context) recoveryView {
 		v.Error = "Recovery state unavailable; automatic restart is blocked."
 	}
 	a.recoveryMu.Lock()
-	v.Message = a.recovery.Message
-	connected := !a.recovery.LastModem.IsZero()
+	m := a.recovery
 	a.recoveryMu.Unlock()
+	v.Message = m.Message
 	sample, _ := latestModemSample(ctx, a.db)
-	v.Visible = a.teltonika != nil && (connected || sample != nil || v.Settings.Enabled || v.Last.ID != 0)
-	if v.Last.ID != 0 {
+	v.Visible = a.teltonika != nil && (!m.LastModem.IsZero() || sample != nil || v.Settings.Enabled || v.Last.ID != 0)
+	if v.SettingsKnown && v.Last.ID != 0 {
 		v.NextAllowed = v.Last.CreatedAt.Add(time.Duration(v.Settings.CooldownMinutes) * time.Minute)
 	}
+	v.setRecoveryTiming(m, a.teltonika != nil, time.Now())
 	return v
 }
 

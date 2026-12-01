@@ -316,6 +316,12 @@ sections' drafts. Failed initial section loads show a Retry button. Sample ages
 describe when measurements were collected, not when the view last refreshed. Failed refreshes keep the last
 displayed values with a stale-data warning.
 
+The Overview radio card and Settings recovery status show when degradation was
+detected and the earliest possible restart, including the cooldown. The countdown
+is an estimate, not a scheduled action: conditions must persist and final checks
+must pass. Disabled recovery, stale readings, and observation periods show why
+no restart estimate is available.
+
 HTMX is committed as a local static asset so the UI remains functional during internet outages. Refresh the pinned asset after dependency changes:
 
 ```sh

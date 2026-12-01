@@ -31,5 +31,6 @@
 {{end}}
 {{define "modem-recovery-status.html"}}
 <p>Saved state: {{if not .SettingsKnown}}Unavailable{{else if .Settings.Enabled}}Enabled{{else}}Disabled{{end}}{{if .Message}} · {{.Message}}{{end}}</p>
-{{if .Last.ID}}<p>Last attempt: {{localTime .Last.CreatedAt}} · {{.Last.Reason}} · request: {{.Last.CommandResult}} · {{if .Last.Outcome}}{{.Last.Outcome}} (observed {{localTime .Last.ObservedAt}}){{else}}observing for 5 minutes{{end}}. Next eligible: {{localTime .NextAllowed}}.</p>{{end}}
+{{template "recovery-timing.html" .}}
+{{if .Last.ID}}<p>Last attempt: {{localTime .Last.CreatedAt}} · {{.Last.Reason}} · request: {{.Last.CommandResult}} · {{if .Last.Outcome}}{{.Last.Outcome}} (observed {{localTime .Last.ObservedAt}}){{else}}observing for 5 minutes{{end}}. {{if .SettingsKnown}}Cooldown ends: {{localTime .NextAllowed}} (not a scheduled restart).{{end}}</p>{{end}}
 {{end}}
