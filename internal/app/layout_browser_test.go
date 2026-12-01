@@ -19,7 +19,13 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	a := newTestApp(t)
 	a.cfg.BaseHref = "/stormwarden/"
 	a.cfg.TeltonikaURL, a.cfg.TeltonikaPassword = "https://example.test", "test-password"
+	a.teltonika = newTeltonikaClient(a.cfg)
 	ctx := context.Background()
+	if err := setSetting(ctx, a.db, recoverySettingsKey, `{"enabled":true,"cooldown_minutes":30}`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	a.recovery = recoveryMonitor{ModemSafe: true, LastCheck: now, LastModem: now, LastNetwork: now, Network: "healthy", FallbackSince: now.Add(-4 * time.Minute)}
 	for _, s := range []Sample{
 		{CreatedAt: time.Now().Add(-2 * time.Minute), ProbeType: "aggregate", Target: "internet", Success: true, Severity: Info},
 		{CreatedAt: time.Now(), ProbeType: "http", Target: strings.Repeat("long-target-", 35), Severity: Warning},
@@ -43,6 +49,7 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	}
 	var failSummary atomic.Bool
 	var failSettings, failReports atomic.Bool
+	var failRecovery atomic.Bool
 	var summaries atomic.Int32
 	comparisonHolds := make(chan string, 1)
 	comparisonGates := map[string]struct{ started, release chan struct{} }{}
@@ -57,6 +64,9 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	})
 	mux.HandleFunc("POST /layout-control/fail", func(w http.ResponseWriter, r *http.Request) { failSummary.Store(true) })
 	mux.HandleFunc("POST /layout-control/recover", func(w http.ResponseWriter, r *http.Request) { failSummary.Store(false) })
+	mux.HandleFunc("POST /layout-control/recovery/{state}", func(w http.ResponseWriter, r *http.Request) {
+		failRecovery.Store(r.PathValue("state") == "fail")
+	})
 	mux.HandleFunc("POST /layout-control/initial/{kind}/{state}", func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("kind") == "settings" {
 			failSettings.Store(r.PathValue("state") == "fail")
@@ -80,6 +90,10 @@ func TestResponsivePagesBrowser(t *testing.T) {
 		close(comparisonGates[r.PathValue("name")].release)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if failRecovery.Load() && (r.URL.Path == "/stormwarden/ui/modem" || r.URL.Path == "/stormwarden/ui/modem-recovery") {
+			http.Error(w, "test recovery status outage", http.StatusServiceUnavailable)
+			return
+		}
 		if r.URL.Path == "/stormwarden/ui/compare" {
 			select {
 			case name := <-comparisonHolds:
@@ -189,7 +203,15 @@ const layoutBrowserScript = `
           assert(d.querySelector('#incidents-list').textContent.includes('Active test problem') && !d.querySelector('#incidents-list').textContent.includes('Recovered problem'), 'Overview includes recovered incidents');
           assert(!d.querySelector('[data-stale-badge]').hidden, 'Old sample presented as fresh');
           assert(!d.querySelector('#probe-settings'), 'Overview still contains settings');
+          const countdown = d.querySelector('[data-recovery-countdown]');
+          assert(countdown && countdown.textContent.includes('minutes remaining') && d.body.textContent.includes('5G fallback detected:'), 'Overview recovery timing missing');
+          for (const [seconds, text] of [[90, 'about 2 minutes remaining'], [30, 'less than 1 minute remaining'], [-1, 'Threshold reached; waiting for final checks.']]) {
+            countdown.dataset.recoveryCountdown = new Date(Date.now() + seconds * 1000).toISOString();
+            d.dispatchEvent(new frame.contentWindow.CustomEvent('htmx:afterSwap'));
+            assert(countdown.textContent === text, 'Recovery countdown incorrect: ' + seconds);
+          }
         }
+        if (path === 'settings') assert(d.querySelector('#modem-recovery [data-recovery-countdown]'), 'Settings recovery timing missing');
         if (path === 'diagnostics' && width === 360) {
           assert(getComputedStyle(d.querySelector('.measurements tr')).display === 'grid', 'Mobile measurements not stacked');
         }
@@ -298,6 +320,28 @@ const layoutBrowserScript = `
     assert(note === d.querySelector('[name="note"]') && note.value === 'unsaved note', 'In-flight GET overwrote settings draft');
     await frame.contentWindow.htmx.ajax('GET', '/stormwarden/ui/settings', {target: '.settings-content', swap: 'outerHTML'});
     assert(note === d.querySelector('[name="note"]') && note.value === 'unsaved note', 'GET overwrote settings draft');
+    for (const page of ['', 'settings']) {
+      d = await open(page);
+      stage('recovery countdown outage: ' + page);
+      await until(() => !d.querySelector('.htmx-settling'), 'Recovery status did not finish loading');
+      const countdown = d.querySelector('[data-recovery-countdown]');
+      assert(countdown, 'Recovery countdown missing before outage');
+      const panel = countdown.closest('[data-live]');
+      panel.id = 'recovery-timing-test';
+      await fetch('/layout-control/recovery/fail', {method: 'POST'});
+      await refreshed(d, '#recovery-timing-test');
+      const unavailable = 'Recovery status unavailable; refresh required.';
+      assert(panel.classList.contains('live-stale') && countdown === panel.querySelector('[data-recovery-countdown]'), 'Failed recovery refresh did not retain stale data');
+      assert(countdown.textContent === unavailable, 'Failed recovery refresh kept an active countdown');
+      countdown.dataset.recoveryCountdown = new Date(Date.now() - 60000).toISOString();
+      d.dispatchEvent(new frame.contentWindow.CustomEvent('htmx:afterSwap'));
+      assert(countdown.textContent === unavailable, 'Stale recovery countdown advanced to final checks');
+      await fetch('/layout-control/recovery/recover', {method: 'POST'});
+      await refreshed(d, '#recovery-timing-test');
+      const recovered = panel.querySelector('[data-recovery-countdown]');
+      assert(!panel.classList.contains('live-stale') && recovered !== countdown, 'Recovery refresh did not replace stale timing');
+      assert(recovered.textContent.includes('minutes remaining'), 'Successful refresh did not immediately restore countdown');
+    }
     d = await open('');
     stage('visibility and outage');
     const count = async () => (await (await fetch('/layout-control/count')).text()).length;

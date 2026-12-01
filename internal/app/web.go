@@ -654,6 +654,9 @@ func (a *App) writeModem(w http.ResponseWriter, r *http.Request, fetchErr string
 		return
 	}
 	view := map[string]any{"Configured": true, "Samples24": stats.Samples, "Error": fetchErr}
+	if templateName == "modem-summary.html" {
+		view["Recovery"] = a.modemRecoveryView(r.Context())
+	}
 	if sample != nil {
 		view["Sample"] = sample
 		view["RSSI"] = radioText(sample.RSSI, "dBm", 0)

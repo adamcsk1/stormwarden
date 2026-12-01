@@ -1,0 +1,7 @@
+{{define "recovery-timing.html"}}
+<div class="recovery-timing">
+  {{if not .DetectedAt.IsZero}}<p>{{.Degradation}} detected: <time datetime="{{isoTime .DetectedAt}}">{{localTime .DetectedAt}}</time></p>{{end}}
+  {{if not .RestartAt.IsZero}}<p>Earliest restart: <time datetime="{{isoTime .RestartAt}}">{{localTime .RestartAt}}</time> · <span data-recovery-countdown="{{isoTime .RestartAt}}">subject to final checks</span></p>{{end}}
+  <p class="muted">{{.RestartStatus}}</p>
+</div>
+{{end}}

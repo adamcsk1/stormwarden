@@ -5,4 +5,6 @@
 <dl class="radio-values"><div><dt>RSRP</dt><dd>{{.RSRP}}</dd></div><div><dt>SINR</dt><dd>{{.SINR}}</dd></div></dl>
 <p>{{template "sample-time.html" .Sample.CreatedAt}}</p>
 {{if .Stale}}<p class="badge warning">Radio sample stale</p>{{end}}
-{{end}}{{end}}
+{{end}}
+{{if .Configured}}{{with .Recovery}}{{template "recovery-timing.html" .}}{{end}}{{end}}
+{{end}}
