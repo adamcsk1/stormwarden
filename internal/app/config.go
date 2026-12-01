@@ -16,6 +16,7 @@ type TCPControl struct {
 }
 
 type Config struct {
+	BaseHref                    string
 	ListenAddr                  string
 	Password                    string
 	DataPath                    string
@@ -69,6 +70,10 @@ var defaultTCPControls = []TCPControl{
 }
 
 func LoadConfig() (Config, error) {
+	baseHref, err := normalizeBaseHref(os.Getenv("BASE_HREF"))
+	if err != nil {
+		return Config{}, err
+	}
 	password := os.Getenv("APP_PASSWORD")
 	if password == "" {
 		return Config{}, errors.New("APP_PASSWORD is required")
@@ -199,6 +204,7 @@ func LoadConfig() (Config, error) {
 		}
 	}
 	return Config{
+		BaseHref:                    baseHref,
 		ListenAddr:                  env("APP_LISTEN_ADDR", ":8080"),
 		Password:                    password,
 		DataPath:                    env("DATA_PATH", "data/stormwarden.db"),
@@ -251,6 +257,24 @@ func (c Config) tcpControls() []TCPControl {
 		return c.TCPControls
 	}
 	return defaultTCPControls
+}
+
+func normalizeBaseHref(value string) (string, error) {
+	if value == "" || value == "/" {
+		return "/", nil
+	}
+	value = strings.Trim(value, "/")
+	for _, segment := range strings.Split(value, "/") {
+		if segment == "" {
+			return "", errors.New("BASE_HREF must contain nonempty path segments")
+		}
+		for _, c := range segment {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return "", errors.New("BASE_HREF must contain only letters, digits, hyphens, underscores and path separators")
+			}
+		}
+	}
+	return "/" + value + "/", nil
 }
 
 func parseTCPControls(value string) ([]TCPControl, error) {

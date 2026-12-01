@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"html/template"
 	"net/http"
 	"strings"
 )
@@ -23,7 +24,7 @@ func pwaFile(path string) string {
 	return "web/static" + path
 }
 
-func servePWAFile(path, contentType string) http.HandlerFunc {
+func (a *App) servePWAFile(path, contentType string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		data, err := webFiles.ReadFile(pwaFile(path))
 		if err != nil {
@@ -32,11 +33,19 @@ func servePWAFile(path, contentType string) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-cache")
+		if path == "/offline.html" {
+			// Navigation keeps the requested URL, including deep paths, while offline.
+			t := template.Must(template.New("offline").Parse(string(data)))
+			if err := t.Execute(w, a.withBase("/")); err != nil {
+				a.logger.Error("offline page rendering failed", "error", err)
+			}
+			return
+		}
 		_, _ = w.Write(data)
 	}
 }
 
-func serviceWorker(w http.ResponseWriter, r *http.Request) {
+func (a *App) serviceWorker(w http.ResponseWriter, r *http.Request) {
 	source, err := webFiles.ReadFile("web/static/sw.js")
 	if err != nil {
 		http.Error(w, "service worker unavailable", http.StatusInternalServerError)
@@ -53,11 +62,15 @@ func serviceWorker(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(hash, asset)
 		_, _ = hash.Write(data)
 	}
-	assets, _ := json.Marshal(pwaAssets)
+	paths := make([]string, len(pwaAssets))
+	for i, path := range pwaAssets {
+		paths[i] = a.withBase(path)
+	}
+	assets, _ := json.Marshal(paths)
 	script := strings.ReplaceAll(string(source), "__CACHE_VERSION__", fmt.Sprintf("%x", hash.Sum(nil)))
 	script = strings.ReplaceAll(script, "__PRECACHE_ASSETS__", string(assets))
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Service-Worker-Allowed", "/")
+	w.Header().Set("Service-Worker-Allowed", a.withBase("/"))
 	_, _ = w.Write([]byte(script))
 }

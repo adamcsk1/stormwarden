@@ -1,5 +1,7 @@
 'use strict';
-const CACHE = 'stormwarden-public-__CACHE_VERSION__';
+const BASE = new URL(self.registration.scope).pathname;
+const CACHE_PREFIX = 'stormwarden-public-' + BASE + '|';
+const CACHE = CACHE_PREFIX + '__CACHE_VERSION__';
 const ASSETS = __PRECACHE_ASSETS__;
 
 self.addEventListener('install', event => {
@@ -9,7 +11,7 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     for (const name of await caches.keys()) {
-      if (name.startsWith('stormwarden-public-') && name !== CACHE) await caches.delete(name);
+      if (name.startsWith(CACHE_PREFIX) && name !== CACHE) await caches.delete(name);
     }
     await self.clients.claim();
   })());
@@ -22,7 +24,7 @@ self.addEventListener('message', event => {
 self.addEventListener('fetch', event => {
   const request = event.request;
   const url = new URL(request.url);
-  if (request.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (request.method !== 'GET' || url.origin !== self.location.origin || !url.pathname.startsWith(BASE)) return;
   if (request.mode === 'navigate') {
     // Never save authenticated HTML or use old telemetry as an offline dashboard.
     event.respondWith(fetch(request).then(response => {
@@ -30,7 +32,7 @@ self.addEventListener('fetch', event => {
       return response;
     }).catch(async () => {
       const cache = await caches.open(CACHE);
-      return cache.match('/offline.html');
+      return cache.match(BASE + 'offline.html');
     }));
     return;
   }

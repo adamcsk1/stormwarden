@@ -16,7 +16,7 @@
 
   <section id="probe-settings" class="settings-card" aria-labelledby="probe-settings-heading">
     <strong id="probe-settings-heading">Probe settings</strong>
-    <form hx-post="/ui/settings" hx-target="closest .settings-content" hx-swap="outerHTML">
+    <form hx-post="{{base}}/ui/settings" hx-target="closest .settings-content" hx-swap="outerHTML">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <label>Traffic profile
         <select name="profile">
@@ -33,7 +33,7 @@
 
   <section id="network-changes" class="settings-card" aria-labelledby="network-changes-heading">
     <strong id="network-changes-heading">Network changes</strong>
-    <form hx-post="/ui/annotations" hx-target="closest .settings-content" hx-swap="outerHTML">
+    <form hx-post="{{base}}/ui/annotations" hx-target="closest .settings-content" hx-swap="outerHTML">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <label>Network change note<input name="note" maxlength="500" placeholder="Disabled Omada IDS/IPS"></label>
       <button type="submit">Annotate</button>
@@ -44,24 +44,24 @@
   <section id="maintenance-actions" class="settings-card" aria-labelledby="maintenance-actions-heading">
     <strong id="maintenance-actions-heading">Maintenance</strong>
     <div class="force-actions">
-      <form hx-post="/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run all probes now, ignoring timers?" hx-disabled-elt="find button">
+      <form hx-post="{{base}}/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run all probes now, ignoring timers?" hx-disabled-elt="find button">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <input type="hidden" name="mode" value="all">
         <button class="quiet" type="submit">Force all probes</button>
       </form>
-      <form hx-post="/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run gated probes now (transfer, cache-bust, ICMP, traceroute)?" hx-disabled-elt="find button">
+      <form hx-post="{{base}}/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run gated probes now (transfer, cache-bust, ICMP, traceroute)?" hx-disabled-elt="find button">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <input type="hidden" name="mode" value="gated">
         <button class="quiet" type="submit">Force gated</button>
       </form>
-      <form hx-post="/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run ICMP bursts and traceroute now?" hx-disabled-elt="find button">
+      <form hx-post="{{base}}/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run ICMP bursts and traceroute now?" hx-disabled-elt="find button">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <input type="hidden" name="mode" value="icmp">
         <button class="quiet" type="submit">Force ICMP + trace</button>
       </form>
     </div>
     <p id="force-status" role="status" aria-live="polite"></p>
-    <form hx-post="/ui/clear-data" hx-target="closest .settings-content" hx-swap="outerHTML" hx-confirm="Delete all samples, incidents, and rollups? Settings stay.">
+    <form hx-post="{{base}}/ui/clear-data" hx-target="closest .settings-content" hx-swap="outerHTML" hx-confirm="Delete all samples, incidents, and rollups? Settings stay.">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <button type="submit">Clear recorded data</button>
     </form>

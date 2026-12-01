@@ -61,14 +61,14 @@ func TestPWAManifestAndIcons(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	if manifest.ID != "/" || manifest.StartURL != "/" || manifest.Scope != "/" || manifest.Display != "standalone" || manifest.Name != "Stormwarden" {
+	if manifest.ID != "" || manifest.StartURL != "./" || manifest.Scope != "./" || manifest.Display != "standalone" || manifest.Name != "Stormwarden" {
 		t.Fatalf("invalid manifest: %+v", manifest)
 	}
 	if len(manifest.Icons) != 3 {
 		t.Fatal("missing install icons")
 	}
 	for _, icon := range manifest.Icons {
-		file, err := webFiles.Open(pwaFile(icon.Src))
+		file, err := webFiles.Open(pwaFile("/" + icon.Src))
 		if err != nil {
 			t.Fatal(err)
 		}

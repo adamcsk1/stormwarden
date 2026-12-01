@@ -141,13 +141,17 @@ type contextKey string
 
 const sessionContextKey contextKey = "session"
 
+func (a *App) withBase(path string) string {
+	return strings.TrimRight(a.cfg.BaseHref, "/") + path
+}
+
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
 	staticFS, _ := fs.Sub(webFiles, "web/static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
-	mux.HandleFunc("GET /manifest.webmanifest", servePWAFile("/manifest.webmanifest", "application/manifest+json"))
-	mux.HandleFunc("GET /offline.html", servePWAFile("/offline.html", "text/html; charset=utf-8"))
-	mux.HandleFunc("GET /sw.js", serviceWorker)
+	mux.HandleFunc("GET /manifest.webmanifest", a.servePWAFile("/manifest.webmanifest", "application/manifest+json"))
+	mux.HandleFunc("GET /offline.html", a.servePWAFile("/offline.html", "text/html; charset=utf-8"))
+	mux.HandleFunc("GET /sw.js", a.serviceWorker)
 	mux.HandleFunc("GET /healthz", a.health)
 	mux.HandleFunc("GET /login", a.loginPage)
 	mux.HandleFunc("POST /login", a.login)
@@ -177,16 +181,22 @@ func (a *App) routes() http.Handler {
 	mux.Handle("POST /ui/exports", a.requireAuth(http.HandlerFunc(a.createExport)))
 	mux.Handle("POST /ui/exports/{id}/delete", a.requireAuth(http.HandlerFunc(a.deleteExport)))
 	mux.Handle("GET /exports/{id}/download", a.requireAuth(http.HandlerFunc(a.downloadExport)))
-	return securityHeaders(mux)
+	if prefix := a.withBase(""); prefix != "" {
+		root := http.NewServeMux()
+		root.HandleFunc("GET /healthz", a.health)
+		root.Handle(prefix+"/", http.StripPrefix(prefix, mux))
+		return a.securityHeaders(root)
+	}
+	return a.securityHeaders(mux)
 }
 
-func securityHeaders(next http.Handler) http.Handler {
+func (a *App) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:")
-		if !strings.HasPrefix(r.URL.Path, "/static/") {
+		if !strings.HasPrefix(r.URL.Path, a.withBase("/static/")) {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		next.ServeHTTP(w, r)
@@ -215,7 +225,7 @@ func (a *App) health(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) loginPage(w http.ResponseWriter, r *http.Request) {
 	if _, ok := a.requestSession(r); ok {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		http.Redirect(w, r, a.withBase("/"), http.StatusSeeOther)
 		return
 	}
 	a.render(w, "login.html", map[string]any{"Error": r.URL.Query().Get("error") != ""})
@@ -236,7 +246,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	want, got := sha256.Sum256([]byte(a.cfg.Password)), sha256.Sum256([]byte(r.FormValue("password")))
 	if subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
 		a.loginLimiter.failure(ip)
-		http.Redirect(w, r, "/login?error=1", http.StatusSeeOther)
+		http.Redirect(w, r, a.withBase("/login?error=1"), http.StatusSeeOther)
 		return
 	}
 	token, _, err := a.sessions.create()
@@ -245,8 +255,8 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.loginLimiter.success(ip)
-	http.SetCookie(w, &http.Cookie{Name: "ia_session", Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: a.cfg.CookieSecure, MaxAge: 86400})
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.SetCookie(w, &http.Cookie{Name: "ia_session", Value: token, Path: a.withBase("/"), HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: a.cfg.CookieSecure, MaxAge: 86400})
+	http.Redirect(w, r, a.withBase("/"), http.StatusSeeOther)
 }
 
 func (a *App) logout(w http.ResponseWriter, r *http.Request) {
@@ -257,8 +267,8 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("ia_session"); err == nil {
 		a.sessions.delete(cookie.Value)
 	}
-	http.SetCookie(w, &http.Cookie{Name: "ia_session", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: a.cfg.CookieSecure})
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+	http.SetCookie(w, &http.Cookie{Name: "ia_session", Path: a.withBase("/"), MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: a.cfg.CookieSecure})
+	http.Redirect(w, r, a.withBase("/login"), http.StatusSeeOther)
 }
 
 func (a *App) requireAuth(next http.Handler) http.Handler {
@@ -268,7 +278,7 @@ func (a *App) requireAuth(next http.Handler) http.Handler {
 			if strings.HasPrefix(r.URL.Path, "/ui/") {
 				http.Error(w, "session expired", http.StatusUnauthorized)
 			} else {
-				http.Redirect(w, r, "/login", http.StatusSeeOther)
+				http.Redirect(w, r, a.withBase("/login"), http.StatusSeeOther)
 			}
 			return
 		}
@@ -976,6 +986,7 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) render(w http.ResponseWriter, name string, data any) {
 	funcs := template.FuncMap{
+		"base": func() string { return a.withBase("") },
 		"localTime": func(t time.Time) string {
 			if t.IsZero() {
 				return "Waiting for first probe"
