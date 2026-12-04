@@ -12,6 +12,7 @@ import (
 type recoveryModemStatus struct {
 	ID, SIM                          string
 	Safe, Connected, FiveG, Fallback bool
+	SwitchSafe                       bool
 }
 
 // Status may be a bulk envelope. Never pick an arbitrary modem to restart.
@@ -75,15 +76,21 @@ func parseRecoveryModemStatus(raw []byte) (recoveryModemStatus, error) {
 	state, _ := m["data_conn_state"].(string)
 	s.Connected = state == "Connected"
 	s.Safe = s.SIM != "" && (state == "Connected" || state == "Disconnected")
-	for _, key := range []string{"is_busy", "data_off", "offline", "disabled", "blocked"} {
-		if value, exists := m[key]; exists && !recoveryFalse(value) {
-			s.Safe = false
-		}
-	}
+	s.SwitchSafe = s.Safe
 	if stage, exists := m["mobile_stage"]; exists {
 		n, ok := asFloat(stage)
 		if !ok || (n != 3 && n != 19) {
 			s.Safe = false
+			s.SwitchSafe = false
+		}
+		// A failed, absent, or locked SIM can be switched away from, but not restarted.
+		if ok && (n == 1 || n == 2 || n == 5 || n == 6 || n == 7) {
+			s.SwitchSafe = s.SIM != "" && (state == "Connected" || state == "Disconnected" || state == "Unknown")
+		}
+	}
+	for _, key := range []string{"is_busy", "data_off", "offline", "disabled", "blocked"} {
+		if value, exists := m[key]; exists && !recoveryFalse(value) {
+			s.Safe, s.SwitchSafe = false, false
 		}
 	}
 	return s, nil

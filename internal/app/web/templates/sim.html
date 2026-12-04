@@ -1,0 +1,20 @@
+{{define "sim-panel.html"}}
+<div id="sim-control" data-live hx-get="{{base}}/ui/modem/sim" hx-trigger="load, every 5s, refresh-view from:body" hx-sync="this:drop"><p class="loading">Loading SIM status...</p></div>
+{{end}}
+{{define "sim.html"}}
+{{if not .Configured}}<p class="muted">Teltonika not configured.</p>{{else}}
+<div data-stale-after="60">
+  <p><strong>{{if .Fresh}}Active SIM: {{if .State.Status.SIM}}SIM {{.State.Status.SIM}}{{else}}Unknown{{end}}{{else}}Active SIM: Unknown{{if .State.Status.SIM}} (last observed: SIM {{.State.Status.SIM}}){{end}}{{end}}</strong>
+  {{if .Fresh}}<span class="badge info">{{if .State.Status.Connected}}Connected{{else if .State.Status.Safe}}Not connected{{else}}Connection state unavailable or modem busy{{end}}</span>{{end}}
+  <span class="badge warning" data-stale-badge {{if .Fresh}}hidden{{end}}>stale</span></p>
+  {{if not .State.CheckedAt.IsZero}}<p class="muted"><time datetime="{{isoTime .State.CheckedAt}}" data-sampled-at>Last checked {{localTime .State.CheckedAt}}</time></p>{{end}}
+</div>
+<div role="status" aria-live="polite" aria-atomic="true">{{if .State.Message}}<p>{{.State.Message}}</p>{{end}}{{if .State.Error}}<p class="alert error">{{.State.Error}}</p>{{end}}{{if .ActionError}}<p class="alert error">{{.ActionError}}</p>{{end}}</div>
+<form method="post" action="{{base}}/ui/modem/sim" hx-post="{{base}}/ui/modem/sim" hx-target="#sim-control" hx-sync="#sim-control:replace" hx-disabled-elt="find button">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button type="submit" name="slot" value="1" {{if not .CanSwitch}}disabled{{end}}>{{if eq .State.Status.SIM "1"}}Set SIM 1 as default{{else}}Switch to SIM 1{{end}}</button>
+  <button type="submit" name="slot" value="2" {{if not .CanSwitch}}disabled{{end}}>{{if eq .State.Status.SIM "2"}}Set SIM 2 as default{{else}}Switch to SIM 2{{end}}</button>
+  <span class="sim-request-status" role="status">Sending switch request...</span>
+</form>
+<p class="muted">Switching also sets the default SIM and briefly interrupts mobile connectivity. Router automatic SIM-switch rules still apply. Read-only router accounts can view status; switching requires write access.</p>
+{{end}}{{end}}
