@@ -229,6 +229,10 @@ func (c *teltonikaClient) do(ctx context.Context, method, path string, body []by
 		operation = "login"
 	} else if strings.HasSuffix(path, "/actions/restart_connection") {
 		operation = "restart_connection"
+	} else if strings.HasSuffix(path, "/actions/switch_sim") {
+		operation = "switch_sim"
+	} else if strings.HasPrefix(path, "/api/sim_cards/config") {
+		operation = "sim_config"
 	}
 	ctx, finish := traceTeltonika(ctx, operation)
 	status := 0

@@ -58,6 +58,8 @@ type App struct {
 	teltonikaHealthMu  sync.RWMutex
 	teltonikaHealth    piHoleHealthStatus
 	recoveryActionMu   sync.Mutex
+	simMu              sync.Mutex
+	sim                simSwitchState
 	recoveryMu         sync.Mutex
 	recovery           recoveryMonitor
 	recoveryProbe      func(context.Context) []Sample
@@ -278,6 +280,7 @@ func (a *App) Start(ctx context.Context) {
 	go a.discoverLoop(ctx)
 	go a.modemLoop(ctx)
 	go a.modemRecoveryLoop(ctx)
+	go a.simStatusLoop(ctx)
 }
 
 func (a *App) assetScheduler(ctx context.Context) {

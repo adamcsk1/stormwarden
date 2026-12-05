@@ -169,6 +169,8 @@ func (a *App) routes() http.Handler {
 	mux.Handle("GET /ui/layers", a.requireAuth(http.HandlerFunc(a.layersFragment)))
 	mux.Handle("GET /ui/modem", a.requireAuth(http.HandlerFunc(a.modemFragment)))
 	mux.Handle("POST /ui/modem/fetch", a.requireAuth(http.HandlerFunc(a.fetchModem)))
+	mux.Handle("GET /ui/modem/sim", a.requireAuth(http.HandlerFunc(a.simFragment)))
+	mux.Handle("POST /ui/modem/sim", a.requireAuth(http.HandlerFunc(a.switchSIM)))
 	mux.Handle("POST /ui/force-probes", a.requireAuth(http.HandlerFunc(a.forceProbes)))
 	mux.Handle("GET /ui/compare", a.requireAuth(http.HandlerFunc(a.compareFragment)))
 	mux.Handle("POST /ui/annotations", a.requireAuth(http.HandlerFunc(a.createAnnotation)))

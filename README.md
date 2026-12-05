@@ -198,6 +198,20 @@ TELTONIKA_PASSWORD=...
 TELTONIKA_INSECURESKIPVERIFY=true
 ```
 
+### Manual SIM switching (RUTX50)
+
+The Mobile radio card on Overview and Diagnostics shows the router-reported active SIM, connection status, and observation time. SIM status is read every 30 seconds, independently of radio metrics and automatic recovery. During a manual switch it is checked every 5 seconds for up to 3 minutes. A connected modem does not by itself prove internet access.
+
+**Switch to SIM 1/2** activates that physical slot and then makes it the default SIM, which also affects selection after a router reboot. **Set SIM 1/2 as default** can update the already-active slot without switching it. Changing SIM briefly interrupts mobile connectivity. Existing router automatic SIM-switch rules can subsequently select another SIM.
+
+Stormwarden requires exactly one identifiable modem with two unambiguous physical SIM configurations. It rechecks active state before sending a switch, coordinates with automatic modem recovery, and never automatically repeats a write after an error or timeout. If activation succeeds but saving the default fails, the UI reports that separately; check permissions and use **Set SIM as default** after verification ends. Restarting Stormwarden discards the in-progress UI operation and resumes status reads; it never replays the switch.
+
+Manual switching allows leaving a missing, failed, or PIN/PUK-locked SIM when the active slot and modem are identifiable. Busy, initializing, disabled, and unknown modem states remain blocked. Automatic connection recovery retains its stricter eligibility rules. If saving the default fails, the specific failure remains visible after verification times out.
+
+API contract checked against the official [RutOS 07.26.3 / API v1.18.2 schema](https://developers.teltonika-networks.com/docs/7.26.3_v1.18.2.json). Activation uses `POST /api/modems/{id}/actions/switch_sim` (next SIM); default selection uses `PUT /api/sim_cards/config/{id}` with `{"data":{"primary":"1"}}`. Both active slot and default configuration must be observed before success is reported. Concurrent changes made directly on the router cannot be locked by Stormwarden.
+
+For switching, use a dedicated router account with API read access to `/modems/status` and `/sim_cards/config`, write access to `/sim_cards/config/*`, and permission for `/modems/*/actions/switch_sim`. Keep other permissions restricted. A read-only account can still display active SIM status; denied writes are reported in the card. SIM configuration response bodies (which can contain PINs) are never logged or exported.
+
 ### Read-only WebUI user
 
 Do not use `admin` / `root`. On the router:

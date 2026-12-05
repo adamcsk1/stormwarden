@@ -220,6 +220,12 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 		return
 	}
 	defer a.recoveryActionMu.Unlock()
+	a.simMu.Lock()
+	switching := a.sim.Target != ""
+	a.simMu.Unlock()
+	if switching {
+		return
+	}
 	last, err := latestRecoveryAttempt(ctx, a.db)
 	if err != nil {
 		a.logger.Error("modem recovery state unavailable")
