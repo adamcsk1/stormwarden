@@ -18,6 +18,18 @@ var pwaAssets = []string{
 	"/static/icon-192.png", "/static/icon-512.png", "/static/icon-maskable-512.png", "/static/apple-touch-icon.png",
 }
 
+var dashboardAssetURLs = func() map[string]string {
+	urls := make(map[string]string)
+	for _, path := range []string{"/static/dashboard.js", "/static/layout.css"} {
+		data, err := webFiles.ReadFile(pwaFile(path))
+		if err != nil {
+			panic(err)
+		}
+		urls[path] = fmt.Sprintf("%s?v=%x", path, sha256.Sum256(data))
+	}
+	return urls
+}()
+
 func pwaFile(path string) string {
 	if strings.HasPrefix(path, "/static/") {
 		return "web" + path
@@ -65,6 +77,9 @@ func (a *App) serviceWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	paths := make([]string, len(pwaAssets))
 	for i, path := range pwaAssets {
+		if versioned, ok := dashboardAssetURLs[path]; ok {
+			path = versioned
+		}
 		paths[i] = a.withBase(path)
 	}
 	assets, _ := json.Marshal(paths)

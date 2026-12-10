@@ -1024,8 +1024,9 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) render(w http.ResponseWriter, name string, data any) {
 	funcs := template.FuncMap{
-		"base":    func() string { return a.withBase("") },
-		"isoTime": func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
+		"dashboardAsset": func(path string) string { return a.withBase(dashboardAssetURLs[path]) },
+		"base":           func() string { return a.withBase("") },
+		"isoTime":        func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
 		"localTime": func(t time.Time) string {
 			if t.IsZero() {
 				return "Waiting for first probe"

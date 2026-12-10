@@ -100,6 +100,8 @@ func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
 	a.simMu.Unlock()
 }
 
+var errSIMNotReady = errors.New("Modem is busy or its SIM state is unknown. Retry when ready.")
+
 func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	if target != "1" && target != "2" {
 		return errors.New("Choose SIM 1 or SIM 2.")
@@ -136,7 +138,7 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	a.sim.Status, a.sim.CheckedAt, a.sim.AttemptedAt, a.sim.Error = status, time.Now(), time.Now(), ""
 	a.simMu.Unlock()
 	if !status.SwitchSafe {
-		return errors.New("Modem is busy or its SIM state is unknown. Retry when ready.")
+		return errSIMNotReady
 	}
 	cards, err := a.teltonika.simCards(ctx, status.ID)
 	if err != nil {
@@ -190,7 +192,7 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 }
 
 func (a *App) simFragment(w http.ResponseWriter, r *http.Request) {
-	a.writeSIM(w, r, "")
+	a.writeSIM(w, r, nil)
 }
 
 func (a *App) switchSIM(w http.ResponseWriter, r *http.Request) {
@@ -200,29 +202,26 @@ func (a *App) switchSIM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := a.startSIMSwitch(r.Context(), r.FormValue("slot"))
-	message := ""
-	if err != nil {
-		message = err.Error()
-	}
 	if r.Header.Get("HX-Request") != "true" {
 		if err != nil {
-			http.Error(w, message, http.StatusBadRequest)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		http.Redirect(w, r, a.withBase("/diagnostics#mobile-radio"), http.StatusSeeOther)
 		return
 	}
-	a.writeSIM(w, r, message)
+	a.writeSIM(w, r, err)
 }
 
-func (a *App) writeSIM(w http.ResponseWriter, r *http.Request, actionError string) {
+func (a *App) writeSIM(w http.ResponseWriter, r *http.Request, actionError error) {
 	a.simMu.Lock()
 	s := a.sim
 	a.simMu.Unlock()
-	session, _ := a.requestSession(r)
 	fresh := s.Error == "" && !s.CheckedAt.IsZero() && time.Since(s.CheckedAt) <= time.Minute
 	a.render(w, "sim.html", map[string]any{
-		"Configured": a.teltonika != nil, "State": s, "CSRF": session.CSRF,
+		"Configured": a.teltonika != nil, "State": s, "Compact": r.URL.Query().Get("compact") == "1",
 		"Fresh": fresh, "CanSwitch": fresh && s.Status.SwitchSafe && s.Target == "", "ActionError": actionError,
+		"ClearWhenReady": errors.Is(actionError, errSIMNotReady),
+		"LegacyPanel":    r.Header.Get("HX-Target") == "sim-control",
 	})
 }

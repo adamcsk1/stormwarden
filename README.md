@@ -202,7 +202,7 @@ TELTONIKA_INSECURESKIPVERIFY=true
 
 The Mobile radio card on Overview and Diagnostics shows the router-reported active SIM, connection status, and observation time. SIM status is read every 30 seconds, independently of radio metrics and automatic recovery. During a manual switch it is checked every 5 seconds for up to 3 minutes. A connected modem does not by itself prove internet access.
 
-**Switch to SIM 1/2** activates that physical slot and then makes it the default SIM, which also affects selection after a router reboot. **Set SIM 1/2 as default** can update the already-active slot without switching it. Changing SIM briefly interrupts mobile connectivity. Existing router automatic SIM-switch rules can subsequently select another SIM.
+On Overview, follow **Radio details** to **Diagnostics → Mobile radio** to switch SIMs. **Switch to SIM 1/2** activates that physical slot and then makes it the default SIM, which also affects selection after a router reboot. **Set SIM 1/2 as default** can update the already-active slot without switching it. Changing SIM briefly interrupts mobile connectivity. Existing router automatic SIM-switch rules can subsequently select another SIM.
 
 Stormwarden requires exactly one identifiable modem with two unambiguous physical SIM configurations. It rechecks active state before sending a switch, coordinates with automatic modem recovery, and never automatically repeats a write after an error or timeout. If activation succeeds but saving the default fails, the UI reports that separately; check permissions and use **Set SIM as default** after verification ends. Restarting Stormwarden discards the in-progress UI operation and resumes status reads; it never replays the switch.
 

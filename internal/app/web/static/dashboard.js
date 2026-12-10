@@ -3,6 +3,13 @@
   const status = document.getElementById('view-status');
   const refresh = document.getElementById('refresh-view');
   const requests = new WeakMap();
+  const abortedSIMPolls = new WeakSet();
+  // HTMX aborts the poll synchronously when a switch takes priority.
+  document.addEventListener('htmx:abort', event => {
+    if (event.target.id === 'sim-status' && event.target.hasAttribute('aria-busy')) {
+      abortedSIMPolls.add(event.target);
+    }
+  }, true);
   const comparisonRequests = new WeakMap();
   const supersededComparison = ({target, xhr}) => target?.id === 'compare-panel' && comparisonRequests.get(target) !== xhr;
   const feedback = (panel, message, failed) => {
@@ -108,6 +115,28 @@
   document.addEventListener('htmx:beforeSwap', event => {
     const source = requests.get(event.detail.xhr);
     const target = event.detail.target;
+    if (target.id === 'sim-status' && event.detail.shouldSwap) {
+      const fragment = new DOMParser().parseFromString(event.detail.serverResponse, 'text/html');
+      const state = fragment.querySelector('[data-sim-slot]');
+      if (!state) return;
+      event.detail.shouldSwap = false;
+      const fields = ['[data-sim-reading]', '[data-sim-time]', '[data-sim-message]'];
+      const recovered = state.dataset.canSwitch === 'true' && target.parentElement.querySelector('[data-sim-action-error] [data-clear-when-ready]');
+      if (event.detail.requestConfig.verb === 'post' || recovered) fields.push('[data-sim-action-error]');
+      for (const selector of fields) {
+        const current = target.parentElement.querySelector(selector);
+        const next = fragment.querySelector(selector);
+        if (current.innerHTML !== next.innerHTML) current.replaceChildren(...next.childNodes);
+      }
+      for (const button of target.parentElement.querySelectorAll('button[name="slot"]')) {
+        const slot = button.value;
+        const label = slot === state.dataset.simSlot ? `Set SIM ${slot} as default` : `Switch to SIM ${slot}`;
+        if (button.textContent !== label) button.textContent = label;
+        const disabled = state.dataset.canSwitch !== 'true';
+        if (button.disabled !== disabled) button.disabled = disabled;
+      }
+      return;
+    }
     // Period buttons and live refreshes can finish out of order.
     if (supersededComparison(event.detail)) {
       event.detail.shouldSwap = false;
@@ -129,6 +158,7 @@
     if (!source.matches('[data-live], [data-initial]')) return;
     if (supersededComparison(event.detail)) return;
     source.removeAttribute('aria-busy');
+    if (abortedSIMPolls.delete(source)) return;
     if (event.detail.successful) {
       if (source.matches('[data-initial]') && source.nextElementSibling?.contains(document.activeElement)) {
         source.tabIndex = -1;

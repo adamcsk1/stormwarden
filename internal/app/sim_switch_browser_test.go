@@ -18,18 +18,32 @@ func TestManualSIMBrowser(t *testing.T) {
 	a.cfg.BaseHref = "/storm/"
 	a.pollSIMStatus(context.Background(), time.Now())
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /sim-test/state/{state}", func(w http.ResponseWriter, r *http.Request) {
+		router.mu.Lock()
+		defer router.mu.Unlock()
+		router.stage = 19
+		if r.PathValue("state") == "busy" {
+			router.stage = 4
+		}
+		router.configFailed = r.PathValue("state") == "denied"
+	})
 	mux.HandleFunc("GET /sim-test", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		io.WriteString(w, `<!doctype html><html><body><p id="browser-result">RUNNING</p><script>`+simBrowserScript+`</script></body></html>`)
 	})
 	mux.HandleFunc("POST /sim-test/tick", func(w http.ResponseWriter, r *http.Request) {
-		a.pollSIMStatus(r.Context(), time.Now())
-		a.pollSIMStatus(r.Context(), time.Now())
+		now := time.Now().Add(30 * time.Second)
+		a.pollSIMStatus(r.Context(), now)
+		a.pollSIMStatus(r.Context(), now)
 	})
 	app := a.Handler()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		result := httptest.NewRecorder()
 		app.ServeHTTP(result, r)
+		if r.URL.Path == "/storm/ui/modem/sim" {
+			// Exercise overlapping status reads and submissions.
+			time.Sleep(100 * time.Millisecond)
+		}
 		for name, values := range result.Header() {
 			if name != "X-Frame-Options" { // Only this test embeds the real dashboard.
 				w.Header()[name] = values
@@ -59,25 +73,83 @@ const simBrowserScript = `
   try {
     const login = await fetch('/storm/login', {method:'POST', body:new URLSearchParams({password:'correct-password'})});
     assert(login.ok, 'Login failed');
+    const legacy = await fetch('/storm/ui/modem/sim', {headers:{'HX-Request':'true', 'HX-Target':'sim-control'}});
+    const legacyPanel = new DOMParser().parseFromString(await legacy.text(), 'text/html');
+    assert(legacyPanel.querySelector('a[href="/storm/diagnostics"]')?.textContent === 'Reload Diagnostics', 'Old panel missing reload link');
     const frame = document.createElement('iframe');
     frame.style.width = '360px';
-    const loaded = new Promise(resolve => frame.onload = resolve);
-    frame.src = '/storm/diagnostics';
+    const open = async path => {
+      const loaded = new Promise(resolve => frame.onload = resolve);
+      frame.src = '/storm/' + path;
+      await loaded;
+      await wait(() => frame.contentDocument.querySelector('#sim-status')?.textContent.includes('Active SIM: SIM 1'));
+    };
     document.body.append(frame);
-    await loaded;
-    await wait(() => frame.contentDocument?.querySelector('#sim-control [name="slot"]') && !frame.contentDocument.querySelector('#sim-control').classList.contains('htmx-settling'));
+    await open('');
+    assert(!frame.contentDocument.querySelector('#sim-control form'), 'Overview exposes switch controls');
+    assert(frame.contentDocument.querySelector('a[href="/storm/diagnostics#mobile-radio"]'), 'Overview missing diagnostics link');
+    await open('diagnostics');
     const doc = frame.contentDocument;
     const panel = () => doc.querySelector('#sim-control');
     assert(panel().textContent.includes('Active SIM: SIM 1'), 'Active slot missing without radio metrics');
     assert(frame.contentWindow.getComputedStyle(panel().querySelector('.sim-request-status')).display === 'none', 'Idle UI claims a request is running');
     assert(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth + 1, 'Mobile layout overflows');
+    const reading = panel().querySelector('[data-sim-reading] strong');
+    const idleButton = panel().querySelector('[value="2"]');
+    const position = idleButton.getBoundingClientRect().top;
+    idleButton.focus({preventScroll:true});
+    const indicator = panel().querySelector('.sim-request-status');
+    const visible = () => frame.contentWindow.getComputedStyle(indicator).display !== 'none';
+    let indicatorDuringPoll, indicatorDuringPost;
+    let switchPosts = 0;
+    doc.addEventListener('htmx:beforeSend', event => {
+      if (event.detail.target.id !== 'sim-status') return;
+      if (event.detail.requestConfig.verb === 'post') {
+        switchPosts++;
+        indicatorDuringPost = visible();
+      } else indicatorDuringPoll = visible();
+    });
+    for (let i = 0; i < 2; i++) {
+      const polled = new Promise(resolve => {
+        panel().querySelector('#sim-status').addEventListener('htmx:afterRequest', resolve, {once:true});
+      });
+      frame.contentWindow.htmx.trigger(doc.body, 'refresh-view');
+      await polled;
+      assert(indicatorDuringPoll === false, 'Status refresh shows switch progress');
+      assert(doc.activeElement === idleButton && panel().contains(reading), 'Idle refresh replaced controls or reading');
+      assert(Math.abs(idleButton.getBoundingClientRect().top - position) < 1, 'Idle refresh shifted controls');
+    }
+    const actionError = panel().querySelector('[data-sim-action-error]');
+    for (const state of ['busy', 'denied']) {
+      await fetch('/sim-test/state/' + state, {method:'POST'});
+      idleButton.click();
+      await wait(() => actionError.textContent.includes(state === 'busy' ? 'Modem is busy' : 'permissions'));
+      await fetch('/sim-test/state/ready', {method:'POST'});
+      await fetch('/sim-test/tick', {method:'POST'});
+      const refreshed = new Promise(resolve => doc.querySelector('#sim-status').addEventListener('htmx:afterRequest', resolve, {once:true}));
+      frame.contentWindow.htmx.trigger(doc.body, 'refresh-view');
+      await refreshed;
+      assert(!idleButton.disabled, 'Recovered modem still disabled');
+      assert(state === 'busy' ? !actionError.textContent : actionError.textContent.includes('permissions'), 'Wrong error lifetime for ' + state);
+    }
     for (const slot of ['2', '1']) {
       stage = 'requesting SIM ' + slot;
       const button = panel().querySelector('[name="slot"][value="' + slot + '"]');
       assert(!button.disabled, 'Switch unavailable');
       button.focus();
+      const postsBefore = switchPosts;
+      const simStatus = doc.querySelector('#sim-status');
+      let canceled = false;
+      simStatus.addEventListener('htmx:sendAbort', () => { canceled = true; }, {once:true});
+      frame.contentWindow.htmx.trigger(doc.body, 'refresh-view');
       button.click();
+      assert(canceled && !simStatus.hasAttribute('aria-busy'), 'Switch did not interrupt the active poll');
+      assert(!simStatus.classList.contains('live-stale') && !panel().textContent.includes('Refresh failed'), 'Canceled poll reported a failure');
+      button.click();
+      frame.contentWindow.htmx.trigger(doc.body, 'refresh-view');
       await wait(() => panel().textContent.includes('Switching to SIM ' + slot));
+      assert(switchPosts === postsBefore + 1 && !actionError.textContent, 'Second click replaced the switch request');
+      assert(indicatorDuringPost === true, 'Switch request missing progress indicator');
       assert([...panel().querySelectorAll('button')].every(button => button.disabled), 'Pending switch allows duplicate action');
       assert(panel().querySelector('[role="status"]'), 'Missing accessible status');
       assert((await fetch('/sim-test/tick', {method:'POST'})).ok, 'Observation failed');
