@@ -54,7 +54,7 @@
 .live-feedback { color: var(--warn); font-size: .8rem; margin: 8px 0 0; }
 .live-stale { border-left: 3px solid var(--warn); padding-left: 10px; }
 .sim-request-status { display: none; }
-.htmx-request .sim-request-status { display: inline; }
+form.htmx-request > .sim-request-status { display: inline; }
 .skip-link, .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .skip-link:focus { position: fixed; top: 8px; left: 8px; z-index: 10; width: auto; height: auto; padding: 12px; clip-path: none; background: var(--panel); }
 [hidden] { display: none !important; }

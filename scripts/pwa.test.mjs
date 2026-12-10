@@ -8,8 +8,11 @@ const source = readFileSync(new URL('../internal/app/web/static/sw.js', import.m
 function worker({status = 200, base = '/'} = {}) {
   const handlers = {};
   const writes = [], deleted = [], network = [];
-  const entries = new Map([[base + 'offline.html', new Response('offline')], [base + 'static/app.css', new Response('style')]]);
-  const cache = {addAll: async urls => writes.push(...urls), match: async key => entries.get(key)};
+  const entries = new Map([[base + 'offline.html', new Response('offline')], [base + 'static/app.css', new Response('style')], [base + 'static/dashboard.js?v=test', new Response('script')]]);
+  const cache = {addAll: async urls => writes.push(...urls), match: async key => {
+    const url = new URL(key.url ?? key, 'https://example.test' + base);
+    return entries.get(url.pathname + url.search);
+  }};
   let fail = false, claimed = false, skipped = false;
   vm.runInNewContext(source.replaceAll('__CACHE_VERSION__', 'test').replaceAll('__PRECACHE_ASSETS__', JSON.stringify([...entries.keys()])), {
     URL,
@@ -26,7 +29,7 @@ test('installation caches only allowlisted public files; activation preserves ot
   let pending;
   w.handlers.install({waitUntil: promise => pending = promise});
   await pending;
-  assert.deepEqual(w.writes, ['/offline.html', '/static/app.css']);
+  assert.deepEqual(w.writes, ['/offline.html', '/static/app.css', '/static/dashboard.js?v=test']);
   w.handlers.activate({waitUntil: promise => pending = promise});
   await pending;
   assert.deepEqual(w.deleted, ['stormwarden-public-/|old']);
@@ -72,9 +75,11 @@ test('navigation server errors use unavailable page while client errors pass thr
 test('static files work offline without adding runtime responses to cache', async () => {
   const w = worker();
   w.fail();
-  let response;
-  w.handlers.fetch({request: {url: 'https://example.test/static/app.css', method: 'GET', mode: 'cors'}, respondWith: promise => response = promise});
-  assert.equal(await (await response).text(), 'style');
+  for (const [asset, body] of [['app.css', 'style'], ['dashboard.js?v=test', 'script']]) {
+    let response;
+    w.handlers.fetch({request: new Request('https://example.test/static/' + asset), respondWith: promise => response = promise});
+    assert.equal(await (await response).text(), body);
+  }
   assert.deepEqual(w.network, []);
   assert.deepEqual(w.writes, []);
 });
@@ -135,7 +140,7 @@ test('prefixed installation preserves nested installation caches and keeps offli
     let pending;
     w.handlers.install({waitUntil: promise => pending = promise});
     await pending;
-    assert.deepEqual(w.writes, [base + 'offline.html', base + 'static/app.css']);
+    assert.deepEqual(w.writes, [base + 'offline.html', base + 'static/app.css', base + 'static/dashboard.js?v=test']);
     w.handlers.activate({waitUntil: promise => pending = promise});
     await pending;
     assert.deepEqual(w.deleted, ['stormwarden-public-' + base + '|old']);

@@ -28,6 +28,11 @@ func TestPWABrowser(t *testing.T) {
 		source := result.Body.String()
 		if version.Load() == 2 {
 			source = strings.Replace(source, "const CACHE = CACHE_PREFIX + '", "const CACHE = CACHE_PREFIX + 'browser-v2-", 1)
+		} else {
+			// The installed release precached these assets under unversioned URLs.
+			for path, versioned := range dashboardAssetURLs {
+				source = strings.ReplaceAll(source, versioned, path)
+			}
 		}
 		_, _ = io.WriteString(w, source)
 	})
@@ -68,7 +73,7 @@ func TestPWABrowser(t *testing.T) {
     await fetch('/login', {method: 'POST', body: new URLSearchParams({password: 'correct-password'})});
     const settings = await (await fetch('/ui/settings')).text();
     const csrf = new DOMParser().parseFromString(settings, 'text/html').querySelector('[name="csrf"]').value;
-    await fetch('/');
+    const dashboard = new DOMParser().parseFromString(await (await fetch('/')).text(), 'text/html');
     await fetch('/logout', {method: 'POST', body: new URLSearchParams({csrf})});
     assert((await fetch('/ui/settings')).status === 401, 'Logout did not revoke session');
     const before = (await caches.keys()).filter(name => name.startsWith('stormwarden-public-'));
@@ -95,6 +100,16 @@ func TestPWABrowser(t *testing.T) {
       });
     }
     assert(registration.waiting && (await caches.keys()).includes(before[0]), 'Update activated without consent');
+    const oldCache = await caches.open(before[0]);
+    for (const [path, url] of [
+      ['/static/dashboard.js', dashboard.querySelector('script[src*="dashboard.js"]').src],
+      ['/static/layout.css', dashboard.querySelector('link[href*="layout.css"]').href],
+    ]) {
+      await oldCache.put(path, new Response('old asset'));
+      assert(await (await fetch(path)).text() === 'old asset', 'Previous cache is not controlling the page');
+      const current = await fetch(url);
+      assert(current.ok && await current.text() !== 'old asset', 'Dashboard received stale ' + path);
+    }
     const changed = new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, {once: true}));
     const waiting = registration.waiting;
     const activated = new Promise(resolve => waiting.addEventListener('statechange', () => { if (waiting.state === 'activated') resolve(); }));

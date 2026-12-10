@@ -36,8 +36,8 @@ self.addEventListener('fetch', event => {
     }));
     return;
   }
-  if (!url.search && ASSETS.includes(url.pathname)) {
-    event.respondWith(caches.open(CACHE).then(async cache => (await cache.match(url.pathname)) || fetch(request)));
+  if (ASSETS.includes(url.pathname + url.search)) {
+    event.respondWith(caches.open(CACHE).then(async cache => (await cache.match(request)) || fetch(request)));
   }
   // API, export and action requests remain network-only and are never queued.
 });
