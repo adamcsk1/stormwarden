@@ -112,7 +112,7 @@ func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
 			a.recoveryMu.Unlock()
 		}
 	} else if a.canFailover() {
-		if autoErr := a.automaticSIM(readCtx, now, status, err == nil, pending); autoErr != nil {
+		if autoErr := a.automaticSIM(readCtx, time.Now(), status, err == nil, pending); autoErr != nil {
 			a.logger.Warn("SIM failover observation or command unavailable")
 		}
 	}

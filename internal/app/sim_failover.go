@@ -87,11 +87,11 @@ func (a *App) simPolicy(ctx context.Context) (simPolicy, error) {
 }
 
 type simNetworkEvidence struct {
-	State       string
-	Since, Last time.Time
+	State                     string
+	Since, Last, BatchStarted time.Time
 }
 
-func (a *App) observeSIMNetwork(samples []Sample, now time.Time) {
+func (a *App) observeSIMNetwork(samples []Sample, batchStarted, now time.Time) {
 	if !a.canFailover() {
 		return
 	}
@@ -99,7 +99,15 @@ func (a *App) observeSIMNetwork(samples []Sample, now time.Time) {
 	if state == "healthy" {
 		// Independent public TCP controls, not DNS lookup or application latency.
 		bad, good := map[string]bool{}, map[string]bool{}
-		for _, c := range a.cfg.tcpControls() {
+		controls := a.cfg.tcpControls()
+		names := make(map[string]int, len(controls))
+		for _, c := range controls {
+			names[c.Name]++
+		}
+		for _, c := range controls {
+			if names[c.Name] != 1 {
+				continue // Samples identify the control by name, not address.
+			}
 			ip := net.ParseIP(hostOnly(c.Address))
 			if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
 				continue
@@ -127,7 +135,7 @@ func (a *App) observeSIMNetwork(samples []Sample, now time.Time) {
 	if e.State != state || now.Sub(e.Last) > recoveryNetworkFreshness {
 		e.Since = now
 	}
-	e.State, e.Last = state, now
+	e.State, e.Last, e.BatchStarted = state, now, batchStarted
 }
 
 type simEvent struct {
@@ -229,39 +237,55 @@ func (a *App) automaticSIM(ctx context.Context, now time.Time, status recoveryMo
 	var kind, reason, target string
 	var parent int64
 	if pending.ID != 0 {
-		expired := now.Sub(time.Unix(pending.Started, 0)) >= simSwitchTimeout
+		elapsed := now.Sub(time.Unix(pending.Started, 0))
+		expired := elapsed >= simSwitchTimeout
+		canRollback := pending.Kind == "Return trial" && p.Enabled && !p.Paused && p.SwitchBack
 		observed := known && sameModem && status.ID == pending.Modem && status.SIM == pending.Target
-		if observed && pending.ActiveSince == 0 {
-			_, err = a.db.ExecContext(ctx, `UPDATE sim_switches SET active_since=? WHERE id=?`, now.Unix(), pending.ID)
-			return err
+		if observed && pending.ActiveSince == 0 && elapsed < 2*simSwitchTimeout {
+			// Stored in whole seconds. Round up so an earlier probe in the same second cannot count.
+			pending.ActiveSince = now.Add(time.Second - time.Nanosecond).Unix()
+			if _, err := a.db.ExecContext(ctx, `UPDATE sim_switches SET active_since=? WHERE id=?`, pending.ActiveSince, pending.ID); err != nil {
+				return err
+			}
 		}
-		if !observed && pending.ActiveSince != 0 && !expired {
-			_, err = a.db.ExecContext(ctx, `UPDATE sim_switches SET active_since=0 WHERE id=?`, pending.ID)
-			return err
+		if !observed && pending.ActiveSince != 0 {
+			if _, err := a.db.ExecContext(ctx, `UPDATE sim_switches SET active_since=0 WHERE id=?`, pending.ID); err != nil {
+				return err
+			}
 		}
 		if observed {
 			// Require new healthy observations after reconnection, not pre-switch cached readings.
 			good := fresh && (e.State == "healthy" || (e.State == "reachable" || e.State == "degraded") && !p.Quality)
-			if good && e.Last.Unix()-pending.ActiveSince >= 30 && e.Last.Sub(e.Since) >= 30*time.Second {
+			if good && pending.ActiveSince != 0 && e.BatchStarted.Unix()-pending.ActiveSince >= 30 && e.Last.Sub(e.Since) >= 30*time.Second {
 				return a.finishSIM(ctx, pending.ID, simInternetConfirmed, now)
 			}
-			if now.Unix()-pending.ActiveSince < 30 && now.Unix()-pending.Started < 2*int64(simSwitchTimeout/time.Second) {
-				return nil
+			if elapsed < 2*simSwitchTimeout {
+				if canRollback {
+					bad := e.State == "outage" || p.Quality && e.State == "degraded"
+					if !fresh || !bad || e.BatchStarted.Unix() < pending.ActiveSince {
+						return nil
+					}
+				} else if now.Unix()-pending.ActiveSince < 30 {
+					return nil
+				}
 			}
 		}
 		if !expired {
 			return nil
 		}
+		if canRollback && elapsed >= 2*simSwitchTimeout {
+			return a.finishSIM(ctx, pending.ID, "Trial expired; automatic rollback not issued. Check active SIM.", now)
+		}
+		if canRollback && (!active || !sameModem) {
+			return nil // Wait for a safe, identified reading within the rollback window.
+		}
 		if !observed {
 			return a.finishSIM(ctx, pending.ID, "Unconfirmed: requested SIM not observed active", now)
 		}
-		if pending.Kind != "Return trial" || !p.Enabled || p.Paused || !p.SwitchBack || !active {
+		if !canRollback {
 			return a.finishSIM(ctx, pending.ID, "Confirmed active; internet recovery not verified", now)
 		}
 		kind, reason, target, parent = "Rollback", "Main SIM did not pass internet verification", pending.Previous, pending.ID
-		if now.Sub(time.Unix(pending.Started, 0)) > 2*simSwitchTimeout {
-			return a.finishSIM(ctx, pending.ID, "Trial expired; automatic rollback not issued. Check active SIM.", now)
-		}
 	} else {
 		if !active || !fresh || !p.Enabled || !sameModem || now.Unix() < p.Next {
 			return nil
@@ -290,6 +314,13 @@ func (a *App) automaticSIM(ctx context.Context, now time.Time, status recoveryMo
 			return nil
 		}
 	}
+	var rollbackDeadline time.Time
+	if parent != 0 {
+		rollbackDeadline = time.Unix(pending.Started, 0).Add(2 * simSwitchTimeout)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, rollbackDeadline)
+		defer cancel()
+	}
 	last, err := latestRecoveryAttempt(ctx, a.db, a.deviceID())
 	if err != nil || last.ID != 0 && last.Outcome == "" {
 		return err
@@ -299,15 +330,39 @@ func (a *App) automaticSIM(ctx context.Context, now time.Time, status recoveryMo
 		return err
 	}
 	current, err := a.device.recoveryStatus(ctx)
-	if err != nil || !current.SwitchSafe || current.ID != status.ID || current.HardwareID != status.HardwareID || current.SIM != status.SIM {
+	if err != nil || current.ID != status.ID || current.HardwareID != status.HardwareID || current.SIM != status.SIM {
+		if parent != 0 {
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deviceTimeout)
+			defer cancel()
+			_, resetErr := a.db.ExecContext(saveCtx, `UPDATE sim_switches SET active_since=0 WHERE id=?`, parent)
+			return errors.Join(err, resetErr)
+		}
 		return err
 	}
-	_, err = a.beginSIM(ctx, status, target, kind, reason, parent, now)
+	if !current.SwitchSafe {
+		return nil
+	}
+	if parent != 0 && !time.Now().Before(rollbackDeadline) {
+		return context.DeadlineExceeded
+	}
+	id, err := a.beginSIM(ctx, status, target, kind, reason, parent, now)
 	if err != nil {
 		return err
 	}
 	a.failoverMu.Lock()
 	a.failoverEvidence = simNetworkEvidence{}
 	a.failoverMu.Unlock()
-	return a.device.selectSIM(ctx, cards[int(target[0]-'1')], true)
+	if parent != 0 && !time.Now().Before(rollbackDeadline) {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deviceTimeout)
+		defer cancel()
+		return a.finishSIM(saveCtx, id, "Rollback deadline expired before command; check active SIM.", time.Now())
+	}
+	err = a.device.selectSIM(ctx, cards[int(target[0]-'1')], true)
+	var httpErr deviceHTTPError
+	if errors.As(err, &httpErr) && (httpErr == 401 || httpErr == 403) {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deviceTimeout)
+		defer cancel()
+		return a.finishSIM(saveCtx, id, fmt.Sprintf("Switch denied (HTTP %d). Check router credentials and SIM switch permissions.", httpErr), now)
+	}
+	return err
 }

@@ -539,12 +539,14 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 			return probeTCP(probeCtx, tcpSampleTarget(control.Name), control.Address)
 		}})
 	}
+	batchStarted := time.Now()
 	samples := runConcurrentProbes(ctx, 10*time.Second, probes)
+	batchFinished := time.Now()
 	if ctx.Err() != nil {
 		return
 	}
-	a.observeRecoveryNetwork(samples, time.Now())
-	a.observeSIMNetwork(samples, time.Now())
+	a.observeRecoveryNetwork(samples, batchFinished)
+	a.observeSIMNetwork(samples, batchStarted, batchFinished)
 	profile, err := setting(ctx, a.db, "profile")
 	if err != nil {
 		profile = "low"
