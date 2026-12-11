@@ -199,11 +199,27 @@ const layoutBrowserScript = `
     await sleep(50);
   };
   try {
-    await fetch('/stormwarden/login', {method: 'POST', body: new URLSearchParams({password: 'correct-password'})});
+    let login = await open('login');
+    for (const password of ['wrong-password', 'correct-password']) {
+      const input = login.querySelector('input[autocomplete="current-password"]');
+      input.value = password;
+      const loaded = new Promise(resolve => frame.onload = resolve);
+      input.form.requestSubmit();
+      await loaded;
+      login = frame.contentDocument;
+      if (password === 'wrong-password') {
+        const invalid = login.querySelector('input[aria-invalid="true"]');
+        assert(invalid && login.getElementById(invalid.getAttribute('aria-describedby'))?.textContent === 'Incorrect password.', 'Missing password error description');
+      }
+    }
+    assert(login.querySelector('.overview-page'), 'Sign in did not open Overview');
     for (const width of [360, 768, 1280]) {
       for (const path of ['', 'diagnostics', 'history', 'settings']) {
         const d = await open(path, width);
         assert(d.documentElement.scrollWidth <= d.documentElement.clientWidth + 1, 'Horizontal page overflow: ' + path + ' at ' + width);
+        for (const button of d.querySelectorAll('button')) {
+          if (button.getClientRects().length) assert(button.getBoundingClientRect().height >= 44, 'Button touch target too short: ' + button.textContent);
+        }
         for (const card of d.querySelectorAll('.panel')) {
           assert(card.getBoundingClientRect().height > 50 && card.scrollHeight <= card.clientHeight + 1, 'Card collapsed or clipped: ' + path + ' at ' + width);
         }

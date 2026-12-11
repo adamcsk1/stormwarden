@@ -2,23 +2,22 @@
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{.Title}} - Stormwarden</title></head>
 <body style="margin:0;padding:0;background-color:#081210;color:#e9f4ef;font-family:Arial,Helvetica,sans-serif">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#081210"><tr><td align="center" style="padding:24px 12px">
-    <table role="presentation" width="640" cellpadding="0" cellspacing="0" bgcolor="#0b1714" style="width:100%;max-width:640px;table-layout:fixed;border:1px solid #27443b;border-top:3px solid #6ee7b7">
-      <tr><td style="padding:24px 20px 20px">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#081210"><tr><td align="center" style="padding:24px 16px">
+    <table role="presentation" width="600" align="center" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;table-layout:fixed;text-align:left">
+      <tr><td style="padding-bottom:16px;border-bottom:1px solid #27443b">
         <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="table-layout:fixed">
-          <tr><td width="40" valign="middle"><img src="cid:stormwarden-logo" width="40" height="40" alt="" style="display:block;border:0"></td><td valign="middle" style="padding-left:12px">
-            <p style="margin:0 0 4px;color:#6ee7b7;font-family:Consolas,monospace;font-size:20px;line-height:1.3;font-weight:bold">STORMWARDEN</p>
-            <p style="margin:0;color:#90aaa0;font-size:11px;line-height:1.5;letter-spacing:1px">NETWORK MONITORING</p>
+          <tr><td width="26" valign="middle"><img src="cid:stormwarden-logo" width="26" height="26" alt="" style="display:block;border:0"></td><td valign="middle" style="padding-left:8px;color:#e9f4ef;font-size:16px;font-weight:bold">
+            Stormwarden
           </td></tr>
         </table>
-        <h1 style="margin:24px 0 0;font-size:24px;line-height:1.35;color:#e9f4ef;overflow-wrap:anywhere;word-break:break-word">{{.Title}}</h1>
       </td></tr>
+      <tr><td style="padding-top:20px"><h1 style="margin:0;font-size:21px;line-height:1.35;color:#e9f4ef;overflow-wrap:anywhere;word-break:break-word">{{.Title}}</h1></td></tr>
       {{range $index, $section := .Sections}}
-      <tr><td style="padding:18px 20px;{{if $index}}border-top:1px solid #27443b;{{end}}overflow-wrap:anywhere;word-break:break-word">
-        <p style="margin:0;font-size:{{if $index}}15{{else}}13{{end}}px;line-height:1.65;color:{{if $index}}#e9f4ef{{else}}#90aaa0{{end}}">{{range $section}}{{.}}<br>{{end}}</p>
+      <tr><td style="padding:12px 0;{{if $index}}border-top:1px solid #27443b;{{end}}overflow-wrap:anywhere;word-break:break-word">
+        <p style="margin:0;font-size:{{if $index}}15{{else}}13{{end}}px;line-height:1.5;color:{{if $index}}#e9f4ef{{else}}#90aaa0{{end}}">{{range $section}}{{.}}<br>{{end}}</p>
       </td></tr>
       {{end}}
-      <tr><td style="padding:18px 20px;border-top:1px solid #27443b;color:#90aaa0;font-size:12px;line-height:1.6">Sent by your Stormwarden instance. Measurements describe observed conditions, not proof of their cause.</td></tr>
+      <tr><td style="padding-top:12px;border-top:1px solid #27443b;color:#90aaa0;font-size:12px;line-height:1.5">Sent by your Stormwarden instance. Measurements describe observed conditions, not proof of their cause.</td></tr>
     </table>
   </td></tr></table>
 </body>

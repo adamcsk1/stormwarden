@@ -50,7 +50,9 @@ func TestBrandedEmailBrowser(t *testing.T) {
         if (!doc.querySelector('img').naturalWidth || !doc.querySelector('h1').textContent.includes(kind)) throw new Error('Missing email branding');
         const borderedCells = [...doc.querySelectorAll('td')].filter(cell => parseFloat(getComputedStyle(cell).borderLeftWidth) > 0);
         if (borderedCells.length) throw new Error('Email still has nested bordered cards');
-        if (![...doc.querySelectorAll('table')].some(table => getComputedStyle(table).borderTopWidth === '3px')) throw new Error('Missing single accent border');
+        const logo = doc.querySelector('img');
+        if (logo.width !== 26 || logo.closest('td').nextElementSibling.textContent.trim() !== 'Stormwarden') throw new Error('Missing compact wordmark');
+        if (Math.abs(logo.getBoundingClientRect().left - doc.querySelector('h1').getBoundingClientRect().left) > 1) throw new Error('Wordmark and subject are not aligned');
         if (kind === 'Network alert' && !doc.body.textContent.includes('2026-12-01 09:45:00 UTC')) throw new Error('Original problem time missing');
         frame.remove();
       }

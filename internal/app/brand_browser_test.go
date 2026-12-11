@@ -33,7 +33,7 @@ func TestBrandAlignmentBrowser(t *testing.T) {
 (async () => {
   try {
     for (const page of ['login', 'dashboard']) {
-      for (const width of [390, 1280]) {
+      for (const width of [360, 1280]) {
         const frame = document.createElement('iframe');
         frame.width = width;
         frame.height = 300;
@@ -41,15 +41,20 @@ func TestBrandAlignmentBrowser(t *testing.T) {
         frame.src = '/brand-test/' + page;
         document.body.append(frame);
         await loaded;
-        const brand = frame.contentDocument.querySelector(page === 'login' ? '.brand' : '.wordmark');
+        const doc = frame.contentDocument;
+        const brand = doc.querySelector('.wordmark');
         const icon = brand.querySelector('img').getBoundingClientRect();
-        const title = brand.querySelector(page === 'login' ? 'h1' : 'span').getBoundingClientRect();
-        const tagline = brand.querySelector('.eyebrow')?.getBoundingClientRect();
+        const title = brand.querySelector('span').getBoundingClientRect();
         if (Math.abs(icon.top + icon.height / 2 - title.top - title.height / 2) > 1) {
           throw new Error(page + ' logo is not centered on its title at width ' + width);
         }
-        if ((tagline && tagline.bottom > title.top) || icon.right > title.left) {
+        if (icon.right > title.left) {
           throw new Error(page + ' brand rows overlap at width ' + width);
+        }
+        if (page === 'login' && (doc.querySelector('h1').textContent !== 'Sign in' ||
+            doc.documentElement.scrollWidth > doc.documentElement.clientWidth ||
+            doc.querySelector('button.primary').getBoundingClientRect().height < 44)) {
+          throw new Error('Sign-in layout failed at width ' + width);
         }
         frame.remove();
       }
