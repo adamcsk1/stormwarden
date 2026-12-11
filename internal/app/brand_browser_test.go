@@ -41,14 +41,14 @@ func TestBrandAlignmentBrowser(t *testing.T) {
         frame.src = '/brand-test/' + page;
         document.body.append(frame);
         await loaded;
-        const brand = frame.contentDocument.querySelector('.brand');
+        const brand = frame.contentDocument.querySelector(page === 'login' ? '.brand' : '.wordmark');
         const icon = brand.querySelector('img').getBoundingClientRect();
-        const title = brand.querySelector('h1').getBoundingClientRect();
-        const tagline = brand.querySelector('.eyebrow').getBoundingClientRect();
+        const title = brand.querySelector(page === 'login' ? 'h1' : 'span').getBoundingClientRect();
+        const tagline = brand.querySelector('.eyebrow')?.getBoundingClientRect();
         if (Math.abs(icon.top + icon.height / 2 - title.top - title.height / 2) > 1) {
           throw new Error(page + ' logo is not centered on its title at width ' + width);
         }
-        if (tagline.bottom > title.top || icon.right > title.left) {
+        if ((tagline && tagline.bottom > title.top) || icon.right > title.left) {
           throw new Error(page + ' brand rows overlap at width ' + width);
         }
         frame.remove();

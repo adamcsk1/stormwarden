@@ -3,8 +3,9 @@
 {{if .Incidents}}<div class="incident-list">
 {{range .Incidents}}
 <article class="incident">
+  {{if not $.ActiveOnly}}<time class="incident-start" datetime="{{isoTime .StartedAt}}">{{localTime .StartedAt}}</time>{{end}}
   <span class="badge {{.Severity}}">{{.Severity}}</span>
-  <div class="incident-content"><strong>{{.Summary}}</strong><p>{{localTime .StartedAt}} / {{.Category}}{{if .Confidence}} / {{.Confidence}}{{end}} / {{if .EndedAt}}recovered{{else}}active{{end}}</p>
+  <div class="incident-content"><strong>{{.Summary}}</strong><p>{{if $.ActiveOnly}}{{localTime .StartedAt}} / {{end}}{{.Category}}{{if .Confidence}} / {{.Confidence}}{{end}} / {{if .EndedAt}}recovered{{else}}active{{end}}</p>
     <details id="incident-{{.ID}}"><summary>Evidence and timeline</summary>
       {{if .EvidenceItems}}<ul class="evidence">{{range .EvidenceItems}}<li>{{.}}</li>{{end}}</ul>{{end}}
       {{if .ContradictionItems}}<p class="muted">Contradictions</p><ul class="contradictions">{{range .ContradictionItems}}<li>{{.}}</li>{{end}}</ul>{{end}}

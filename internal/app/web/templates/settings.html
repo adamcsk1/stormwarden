@@ -1,9 +1,10 @@
 {{define "settings.html"}}
 <div class="settings-content">
+  <section class="settings-group" aria-labelledby="connections-title">
+  <h2 id="connections-title">Connections</h2>
   {{template "pihole-api-health.html" .PiHoleHealth}}
   {{template "teltonika-api-health.html" .TeltonikaHealth}}
   {{template "smtp-health.html" .SMTPHealth}}
-  {{template "modem-recovery.html" .Recovery}}
 
   {{if .Net}}
   <section id="network-info" class="settings-card" aria-labelledby="network-info-heading">
@@ -11,10 +12,17 @@
     <p class="muted">Network: LAN gateway {{.Net.LANGateway}} ({{.Net.LANGatewaySource}}) · Docker gw {{.Net.DockerGateway}} · host-net {{.Net.HostNetwork}} · {{.Net.Note}}</p>
   </section>
   {{end}}
-
+  </section>
+  <section class="settings-group" aria-labelledby="collection-title">
+  <h2 id="collection-title">Collection</h2>
   {{template "probe-settings.html" .}}
   {{template "network-changes.html" .}}
+  </section>
+  <section class="settings-group" aria-labelledby="operations-title">
+  <h2 id="operations-title">Recovery and maintenance</h2>
+  {{template "modem-recovery.html" .Recovery}}
   {{template "maintenance-actions.html" .}}
+  </section>
 </div>
 {{end}}
 
