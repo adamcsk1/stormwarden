@@ -15,7 +15,7 @@ func TestManualSIMBrowser(t *testing.T) {
 		t.Skip("CHROME_BIN is not set")
 	}
 	a, router := simTestApp(t)
-	installTestDevice(t, a, a.cfg.TeltonikaURL)
+	installTestDevice(t, a, a.device.(*teltonikaClient).baseURL)
 	a.cfg.BaseHref = "/storm/"
 	a.pollSIMStatus(context.Background(), time.Now())
 	mux := http.NewServeMux()

@@ -83,8 +83,7 @@ func simTestApp(t *testing.T) (*App, *simTestRouter) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	a.cfg.TeltonikaURL, a.cfg.TeltonikaPassword = srv.URL, "test-password"
-	a.device = newTeltonikaClient(a.cfg)
+	a.device = newTeltonikaClient(fixtureRouterConfig{URL: srv.URL, Password: "test-password"})
 	a.device.(*teltonikaClient).recordDiagnostic = a.recordDeviceDiagnostic
 	return a, router
 }

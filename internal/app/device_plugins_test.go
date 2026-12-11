@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,7 +21,15 @@ import (
 
 func installTestDevice(t *testing.T, a *App, url string) *devicePlugin {
 	t.Helper()
-	p := legacyPlugin(url, "operator", "test", false, true)
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_URL", url)
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_USERNAME", "operator")
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_PASSWORD", "test")
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP", "1")
+	plugins, err := loadDevicePlugins(bundledManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := plugins[0]
 	p.state = t.TempDir()
 	if err := p.prepareBundledScripts(); err != nil {
 		t.Fatal(err)
@@ -34,7 +43,7 @@ func installTestDevice(t *testing.T, a *App, url string) *devicePlugin {
 
 func TestDevicePluginSIMSwitch(t *testing.T) {
 	a, router := simTestApp(t)
-	installTestDevice(t, a, a.cfg.TeltonikaURL)
+	installTestDevice(t, a, a.device.(*teltonikaClient).baseURL)
 	ctx := context.Background()
 	if err := a.startSIMSwitch(ctx, "2"); err != nil {
 		t.Fatal(err)
@@ -312,16 +321,128 @@ func TestDevicePluginUpgradeIsolation(t *testing.T) {
 	}
 }
 
-func TestLegacyConfigRunsBundledScripts(t *testing.T) {
+func TestBundledProfileValidatesTargetSettings(t *testing.T) {
+	const prefix = "STORMWARDEN_PLUGIN_TARGET_"
+	for _, key := range []string{"URL", "TOKEN", "USERNAME", "PASSWORD", "ALLOW_INSECURE_HTTP", "INSECURE_SKIP_VERIFY"} {
+		t.Setenv(prefix+key, "")
+		if err := os.Unsetenv(prefix + key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		settings  map[string]string
+		wantError string
+	}{
+		{"missing URL", map[string]string{"TOKEN": "test"}, "TARGET_URL"},
+		{"empty URL", map[string]string{"URL": "", "TOKEN": "test"}, "TARGET_URL"},
+		{"missing scheme", map[string]string{"URL": "192.168.1.1", "TOKEN": "test"}, "TARGET_URL"},
+		{"missing host", map[string]string{"URL": "https:///api", "TOKEN": "test"}, "TARGET_URL"},
+		{"credentials in URL", map[string]string{"URL": "https://operator:private-value@router", "TOKEN": "test"}, "TARGET_URL"},
+		{"unsupported scheme", map[string]string{"URL": "ftp://router", "TOKEN": "test"}, "TARGET_URL"},
+		{"invalid port", map[string]string{"URL": "https://router:65536", "TOKEN": "test"}, "TARGET_URL"},
+		{"query", map[string]string{"URL": "https://router?token=private-value", "TOKEN": "test"}, "TARGET_URL"},
+		{"HTTP without opt-in", map[string]string{"URL": "http://router", "TOKEN": "test"}, "ALLOW_INSECURE_HTTP"},
+		{"HTTP opted in", map[string]string{"URL": "http://router", "TOKEN": "test", "ALLOW_INSECURE_HTTP": "1"}, ""},
+		{"missing credentials", map[string]string{"URL": "https://router"}, "TARGET_TOKEN"},
+		{"empty credentials", map[string]string{"URL": "https://router", "TOKEN": "", "USERNAME": "", "PASSWORD": ""}, "TARGET_TOKEN"},
+		{"missing password", map[string]string{"URL": "https://router", "USERNAME": "operator"}, "TARGET_PASSWORD"},
+		{"missing username", map[string]string{"URL": "https://router", "PASSWORD": "test"}, "TARGET_USERNAME"},
+		{"token alone", map[string]string{"URL": "https://router", "TOKEN": "test"}, ""},
+		{"password login", map[string]string{"URL": "https://router", "USERNAME": "operator", "PASSWORD": "test"}, ""},
+		{"invalid HTTP flag", map[string]string{"URL": "https://router", "TOKEN": "test", "ALLOW_INSECURE_HTTP": "typo"}, "ALLOW_INSECURE_HTTP"},
+		{"invalid TLS flag", map[string]string{"URL": "https://router", "TOKEN": "test", "INSECURE_SKIP_VERIFY": "typo"}, "INSECURE_SKIP_VERIFY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for key, value := range tc.settings {
+				t.Setenv(prefix+key, value)
+			}
+			_, err := loadDevicePlugins(bundledManifest)
+			if err != nil && strings.Contains(err.Error(), "private-value") {
+				t.Fatal("validation error exposed the configured URL")
+			}
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("want error naming %s, got %v", tc.wantError, err)
+			}
+		})
+	}
+}
+
+func TestMovedManifestValidatesOnlyShippedAdapter(t *testing.T) {
+	dir := t.TempDir()
+	customScript := filepath.Join(dir, "read_radio.py")
+	if err := os.WriteFile(customScript, []byte("# custom reader\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := []devicePlugin{
+		{ID: "router", Scripts: map[string]string{"read_radio": teltonikaScriptDir + "read_radio.py", "read_events": customScript}, TargetEnv: map[string]string{"URL": "ROUTER_URL", "TOKEN": "ROUTER_TOKEN", "INSECURE_SKIP_VERIFY": "ROUTER_TLS", "ALLOW_INSECURE_HTTP": "BACKUP_ALLOW_HTTP", "PASSWORD": "UNUSED_ROUTER_PASSWORD"}},
+		{ID: "other", Scripts: map[string]string{"read_radio": customScript}, TargetEnv: map[string]string{"URL": "OTHER_SOURCE", "INSECURE_SKIP_VERIFY": "OTHER_TLS"}},
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "my-devices.json")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ROUTER_URL", "https://router")
+	t.Setenv("ROUTER_TOKEN", "test")
+	t.Setenv("ROUTER_TLS", "1")
+	t.Setenv("OTHER_SOURCE", "local-file")
+	t.Setenv("OTHER_TLS", "custom-value")
+	plugins, err := loadDevicePlugins(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(plugins[0].env, "STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY=true") || !slices.Contains(plugins[1].env, "STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY=custom-value") {
+		t.Fatal("incorrect per-adapter boolean handling")
+	}
+	plugins[0].state = dir
+	if err := plugins[0].prepareBundledScripts(); err != nil {
+		t.Fatal(err)
+	}
+	if plugins[0].Scripts["read_events"] != customScript {
+		t.Fatal("custom script replaced by embedded copy")
+	}
+	for _, tc := range []struct{ variable, value, want string }{
+		{"ROUTER_URL", "http://private-value", "BACKUP_ALLOW_HTTP"},
+		{"ROUTER_URL", "https://private-value:99999", "ROUTER_URL"},
+		{"ROUTER_URL", "private-value", "ROUTER_URL"},
+		{"ROUTER_TLS", "private-value", "ROUTER_TLS"},
+		{"ROUTER_TOKEN", "", "ROUTER_TOKEN or both an environment variable mapped by target_env.USERNAME and UNUSED_ROUTER_PASSWORD"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			t.Setenv("BACKUP_ALLOW_HTTP", "false")
+			t.Setenv(tc.variable, tc.value)
+			_, err := loadDevicePlugins(path)
+			if err == nil || !strings.Contains(err.Error(), `device "router"`) || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "private-value") {
+				t.Fatalf("unexpected validation error: %v", err)
+			}
+		})
+	}
+}
+
+func TestGenericConfigRunsBundledScripts(t *testing.T) {
 	a := newTestApp(t)
 	var count atomic.Int32
 	srv := stubTeltonika(t, &count)
 	defer srv.Close()
 	cfg := a.cfg
-	cfg.TeltonikaURL = srv.URL
-	cfg.TeltonikaUser = "test"
-	cfg.TeltonikaPassword = "test"
-	cfg.TeltonikaInsecureSkipVerify = true
+	t.Setenv("APP_PASSWORD", "test-password")
+	t.Setenv("STORMWARDEN_PLUGINS_FILE", bundledManifest)
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_URL", srv.URL)
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_TOKEN", "test")
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY", "1")
+	configured, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Plugins = configured.Plugins
 	b, err := New(cfg, a.logger)
 	if err != nil {
 		t.Fatal(err)

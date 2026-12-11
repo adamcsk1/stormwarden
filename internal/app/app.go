@@ -149,9 +149,6 @@ func runConcurrentProbes(ctx context.Context, timeout time.Duration, probes []pr
 }
 
 func New(cfg Config, logger *slog.Logger) (*App, error) {
-	if cfg.managedDevice() == nil && cfg.TeltonikaURL != "" && cfg.TeltonikaPassword != "" {
-		cfg.Plugins = append(cfg.Plugins, legacyPlugin(cfg.TeltonikaURL, cfg.TeltonikaUser, cfg.TeltonikaPassword, cfg.TeltonikaInsecureSkipVerify, strings.HasPrefix(cfg.TeltonikaURL, "http:")))
-	}
 	db, err := openDB(cfg.DataPath)
 	if err != nil {
 		return nil, err

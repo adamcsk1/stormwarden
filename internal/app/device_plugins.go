@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	bundled "github.com/adamcsk1/stormwarden/examples/plugins"
+	bundled "github.com/adamcsk1/stormwarden/plugins"
 )
 
 const pluginLimit = 64 << 10
@@ -55,18 +57,18 @@ var pythonInterpreter = sync.OnceValues(func() (string, error) {
 })
 
 type devicePlugin struct {
-	bundled      bool
-	record       func(deviceDiagnostic)
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Managed      bool              `json:"managed"`
-	Scripts      map[string]string `json:"scripts"`
-	TargetEnv    map[string]string `json:"target_env"`
-	PushTokenEnv string            `json:"push_token_env"`
-	token        [32]byte
-	env          []string
-	state        string
-	gate         chan struct{}
+	embeddedScripts map[string]string
+	record          func(deviceDiagnostic)
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Managed         bool              `json:"managed"`
+	Scripts         map[string]string `json:"scripts"`
+	TargetEnv       map[string]string `json:"target_env"`
+	PushTokenEnv    string            `json:"push_token_env"`
+	token           [32]byte
+	env             []string
+	state           string
+	gate            chan struct{}
 }
 
 func strictJSON(raw []byte, target any) error {
@@ -81,11 +83,21 @@ func strictJSON(raw []byte, target any) error {
 	return nil
 }
 
+const teltonikaScriptDir = "/opt/stormwarden/plugins/teltonika/"
+const bundledManifest = teltonikaScriptDir + "devices.json"
+
+func shippedTeltonikaScript(op, script string) bool {
+	return op != "read_events" && filepath.ToSlash(filepath.Clean(script)) == teltonikaScriptDir+op+".py"
+}
+
 func loadDevicePlugins(path string) ([]*devicePlugin, error) {
 	if path == "" {
 		return nil, nil
 	}
 	raw, err := os.ReadFile(path)
+	if path == bundledManifest && errors.Is(err, os.ErrNotExist) {
+		raw, err = bundled.Teltonika.ReadFile("teltonika/devices.json")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -116,19 +128,31 @@ func loadDevicePlugins(path string) ([]*devicePlugin, error) {
 		if len(p.Scripts) == 0 && p.PushTokenEnv == "" {
 			return nil, errors.New("plugin needs a script or push token")
 		}
+		teltonika := false
 		for capability, script := range p.Scripts {
 			switch capability {
 			case "read_events", "read_radio", "read_sim_state", "read_modem_state", "activate_sim", "set_default_sim", "restart_connection":
 			default:
 				return nil, errors.New("unknown plugin capability")
 			}
-			if !filepath.IsAbs(script) {
+			shipped := shippedTeltonikaScript(capability, script)
+			if !shipped && !filepath.IsAbs(script) {
 				return nil, errors.New("plugin script path must be absolute")
 			}
-			if info, err := os.Stat(script); err != nil || !info.Mode().IsRegular() {
+			teltonika = teltonika || shipped
+			info, err := os.Stat(script)
+			if shipped && errors.Is(err, os.ErrNotExist) {
+				if p.embeddedScripts == nil {
+					p.embeddedScripts = make(map[string]string)
+				}
+				p.embeddedScripts[capability] = filepath.Base(script)
+				continue
+			}
+			if err != nil || !info.Mode().IsRegular() {
 				return nil, errors.New("plugin script unavailable")
 			}
 		}
+		allowHTTP := false
 		for key, variable := range p.TargetEnv {
 			switch key {
 			case "URL", "USERNAME", "PASSWORD", "TOKEN", "ALLOW_INSECURE_HTTP", "INSECURE_SKIP_VERIFY":
@@ -136,10 +160,28 @@ func loadDevicePlugins(path string) ([]*devicePlugin, error) {
 				return nil, errors.New("unknown plugin target setting")
 			}
 			value, ok := os.LookupEnv(variable)
+			if !ok && teltonika {
+				continue // Required settings are checked together below.
+			}
 			if !ok {
 				return nil, errors.New("plugin target environment variable missing")
 			}
+			if teltonika && (key == "ALLOW_INSECURE_HTTP" || key == "INSECURE_SKIP_VERIFY") && value != "" {
+				flag, err := strconv.ParseBool(strings.ToLower(value))
+				if err != nil {
+					return nil, fmt.Errorf("device %q: %s must be a boolean (for example true, false, 1, or 0)", p.ID, variable)
+				}
+				value = strconv.FormatBool(flag)
+				if key == "ALLOW_INSECURE_HTTP" {
+					allowHTTP = flag
+				}
+			}
 			p.env = append(p.env, "STORMWARDEN_PLUGIN_TARGET_"+key+"="+value)
+		}
+		if teltonika {
+			if err := p.validateTeltonikaTarget(allowHTTP); err != nil {
+				return nil, err
+			}
 		}
 		if p.PushTokenEnv != "" {
 			value := os.Getenv(p.PushTokenEnv)
@@ -151,6 +193,32 @@ func loadDevicePlugins(path string) ([]*devicePlugin, error) {
 		}
 	}
 	return plugins, nil
+}
+
+func (p *devicePlugin) validateTeltonikaTarget(allowHTTP bool) error {
+	label := func(key string) string {
+		if variable := p.TargetEnv[key]; variable != "" {
+			return variable
+		}
+		return "an environment variable mapped by target_env." + key
+	}
+	raw := os.Getenv(p.TargetEnv["URL"])
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?# \t\r\n") {
+		return fmt.Errorf("device %q: supply an HTTP(S) URL in %s with a host and without credentials, query, or fragment", p.ID, label("URL"))
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return fmt.Errorf("device %q: invalid port in %s", p.ID, label("URL"))
+		}
+	}
+	if u.Scheme == "http" && !allowHTTP {
+		return fmt.Errorf("device %q: HTTP requires setting %s to true", p.ID, label("ALLOW_INSECURE_HTTP"))
+	}
+	if os.Getenv(p.TargetEnv["TOKEN"]) == "" && (os.Getenv(p.TargetEnv["USERNAME"]) == "" || os.Getenv(p.TargetEnv["PASSWORD"]) == "") {
+		return fmt.Errorf("device %q: set %s or both %s and %s", p.ID, label("TOKEN"), label("USERNAME"), label("PASSWORD"))
+	}
+	return nil
 }
 
 type boundedOutput struct{ data bytes.Buffer }
@@ -254,15 +322,9 @@ func appendPluginDiagnostics(ctx context.Context, capability string, records []d
 	}
 }
 
-func legacyPlugin(url, user, password string, skip, plain bool) *devicePlugin {
-	p := &devicePlugin{ID: "teltonika", Name: "Teltonika", Managed: true, bundled: true}
-	p.env = []string{"STORMWARDEN_PLUGIN_TARGET_URL=" + url, "STORMWARDEN_PLUGIN_TARGET_USERNAME=" + user, "STORMWARDEN_PLUGIN_TARGET_PASSWORD=" + password, "STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP=" + strconv.FormatBool(plain), "STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY=" + strconv.FormatBool(skip)}
-	return p
-}
-
 // Standalone binaries need no installation-relative path or trusted working directory.
 func (p *devicePlugin) prepareBundledScripts() error {
-	if !p.bundled {
+	if len(p.embeddedScripts) == 0 {
 		return nil
 	}
 	dir := filepath.Join(p.state, "scripts")
@@ -274,6 +336,9 @@ func (p *devicePlugin) prepareBundledScripts() error {
 		return err
 	}
 	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) != ".py" {
+			continue
+		}
 		raw, err := bundled.Teltonika.ReadFile("teltonika/" + entry.Name())
 		if err != nil {
 			return err
@@ -282,12 +347,14 @@ func (p *devicePlugin) prepareBundledScripts() error {
 			return err
 		}
 	}
-	p.Scripts = map[string]string{}
-	for _, entry := range entries {
-		if entry.Name() != "device.py" {
-			p.Scripts[strings.TrimSuffix(entry.Name(), ".py")] = filepath.Join(dir, entry.Name())
+	scripts := make(map[string]string, len(p.Scripts))
+	for op, script := range p.Scripts {
+		scripts[op] = script
+		if name, ok := p.embeddedScripts[op]; ok {
+			scripts[op] = filepath.Join(dir, name)
 		}
 	}
+	p.Scripts = scripts
 	return nil
 }
 

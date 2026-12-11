@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: python3 -m pip install ruff==0.14.8
       - run: ruff check .
-      - run: ruff format --check examples/plugins internal/app/testdata/device-plugin
+      - run: ruff format --check plugins examples/plugins internal/app/testdata/device-plugin
 
   ui-lint:
     runs-on: ubuntu-latest

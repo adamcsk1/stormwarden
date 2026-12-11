@@ -342,7 +342,7 @@ func (a *App) dashboard(w http.ResponseWriter, r *http.Request) {
 	if a.host != nil {
 		root = a.host
 	}
-	a.render(w, "dashboard.html", map[string]any{"CSRF": s.CSRF, "Modem": a.cfg.teltonikaEnabled(), "Page": page, "Title": title, "Plugins": len(a.cfg.Plugins) > 0, "DeviceLinks": root.devices, "Root": root.withBase(""), "PrimaryName": root.deviceName(root.deviceID())})
+	a.render(w, "dashboard.html", map[string]any{"CSRF": s.CSRF, "Modem": a.device != nil, "Page": page, "Title": title, "Plugins": len(a.cfg.Plugins) > 0, "DeviceLinks": root.devices, "Root": root.withBase(""), "PrimaryName": root.deviceName(root.deviceID())})
 }
 
 func (a *App) summaryFragment(w http.ResponseWriter, r *http.Request) {
@@ -673,7 +673,7 @@ func (a *App) writeModem(w http.ResponseWriter, r *http.Request, fetchErr string
 	if r.URL.Query().Get("compact") == "1" {
 		templateName = "modem-summary.html"
 	}
-	if !a.cfg.teltonikaEnabled() {
+	if a.device == nil {
 		a.render(w, templateName, map[string]any{"Configured": false, "Error": fetchErr})
 		return
 	}
@@ -873,7 +873,7 @@ func (a *App) checkPiHoleAPIHealth(w http.ResponseWriter, r *http.Request) {
 func (a *App) teltonikaHealthView(csrf string) piHoleHealthView {
 	view := piHoleHealthView{CSRF: csrf}
 	if !a.supportsDevice("read_radio") {
-		view.State, view.Severity, view.Message = "Not configured", "warning", "Configure a device plugin with read_radio, or set TELTONIKA_URL and TELTONIKA_PASSWORD for the bundled adapter."
+		view.State, view.Severity, view.Message = "Not configured", "warning", "Set STORMWARDEN_PLUGINS_FILE to a device manifest with the read_radio capability."
 		return view
 	}
 	a.teltonikaHealthMu.RLock()

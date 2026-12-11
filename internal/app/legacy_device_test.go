@@ -29,18 +29,23 @@ type teltonikaClient struct {
 	recordDiagnostic func(deviceDiagnostic)
 }
 
-func newTeltonikaClient(cfg Config) *teltonikaClient {
-	parsed, _ := url.Parse(cfg.TeltonikaURL)
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.TeltonikaInsecureSkipVerify}
+type fixtureRouterConfig struct {
+	URL, User, Password string
+	InsecureSkipVerify  bool
+}
+
+func newTeltonikaClient(cfg fixtureRouterConfig) *teltonikaClient {
+	parsed, _ := url.Parse(cfg.URL)
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.InsecureSkipVerify}
 	if parsed != nil {
 		tlsCfg.ServerName = parsed.Hostname()
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsCfg
 	return &teltonikaClient{
-		baseURL:  strings.TrimRight(cfg.TeltonikaURL, "/"),
-		user:     cfg.TeltonikaUser,
-		password: cfg.TeltonikaPassword,
+		baseURL:  strings.TrimRight(cfg.URL, "/"),
+		user:     cfg.User,
+		password: cfg.Password,
 		http: &http.Client{
 			Timeout:   deviceTimeout,
 			Transport: transport,

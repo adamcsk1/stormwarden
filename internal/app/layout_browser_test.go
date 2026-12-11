@@ -18,8 +18,7 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	}
 	a := newTestApp(t)
 	a.cfg.BaseHref = "/stormwarden/"
-	a.cfg.TeltonikaURL, a.cfg.TeltonikaPassword = "https://example.test", "test-password"
-	a.device = newTeltonikaClient(a.cfg)
+	a.device = newTeltonikaClient(fixtureRouterConfig{URL: "https://example.test", Password: "test-password"})
 	ctx := context.Background()
 	if err := setSetting(ctx, a.db, recoverySettingsKey, `{"enabled":true,"cooldown_minutes":30}`); err != nil {
 		t.Fatal(err)
