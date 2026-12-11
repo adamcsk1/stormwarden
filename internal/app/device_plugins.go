@@ -56,6 +56,11 @@ var pythonInterpreter = sync.OnceValues(func() (string, error) {
 	return path, nil
 })
 
+type pluginManifest struct {
+	devicePlugin
+	ManagedOverride *bool `json:"managed"`
+}
+
 type devicePlugin struct {
 	embeddedScripts map[string]string
 	record          func(deviceDiagnostic)
@@ -64,6 +69,8 @@ type devicePlugin struct {
 	Managed         bool              `json:"managed"`
 	Scripts         map[string]string `json:"scripts"`
 	TargetEnv       map[string]string `json:"target_env"`
+	Builtin         string            `json:"builtin,omitempty"`
+	Primary         bool              `json:"primary,omitempty"`
 	PushTokenEnv    string            `json:"push_token_env"`
 	token           [32]byte
 	env             []string
@@ -102,114 +109,218 @@ func loadDevicePlugins(path string) ([]*devicePlugin, error) {
 	if err != nil {
 		return nil, err
 	}
-	var plugins []*devicePlugin
-	if strictJSON(raw, &plugins) != nil {
+	var manifests []pluginManifest
+	if strictJSON(raw, &manifests) != nil {
 		return nil, errors.New("invalid plugin configuration")
 	}
-	ids := map[string]bool{}
-	tokens := map[[32]byte]bool{}
-	var dnsProvider *devicePlugin
-	for _, p := range plugins {
-		if p == nil || !validRecoveryModemID(p.ID) || ids[p.ID] {
-			return nil, errors.New("invalid or duplicate plugin ID")
+	seen := newPluginRegistry()
+	var plugins []*devicePlugin
+	for i := range manifests {
+		if err := seen.add(&manifests[i]); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		ids[p.ID] = true
-		if !p.Managed {
-			for op := range p.Scripts {
-				if op != "read_events" && op != "read_radio" && !dnsCapability(op) {
-					return nil, errors.New("device controls require a managed instance")
-				}
-			}
-		}
-		if p.Name == "" {
-			p.Name = p.ID
-		}
-		if len(p.Name) > 100 || strings.ContainsAny(p.Name, "\r\n\x00") {
-			return nil, errors.New("invalid plugin name")
-		}
-		if len(p.Scripts) == 0 && p.PushTokenEnv == "" {
-			return nil, errors.New("plugin needs a script or push token")
-		}
-		bundledRouter, bundledDNS := false, false
-		for capability, script := range p.Scripts {
-			switch capability {
-			case "read_events", "read_radio", "read_sim_state", "read_modem_state", "activate_sim", "set_default_sim", "restart_connection", "check_dns_health", "correlate_dns_query":
-			default:
-				return nil, errors.New("unknown plugin capability")
-			}
-			dir := teltonikaScriptDir
-			if dnsCapability(capability) {
-				dir = dnsScriptDir
-				if p.Managed || (dnsProvider != nil && dnsProvider != p) {
-					return nil, errors.New("DNS API capabilities require one non-managed provider")
-				}
-				dnsProvider = p
-			}
-			shipped := capability != "read_events" && filepath.ToSlash(filepath.Clean(script)) == dir+capability+".py"
-			if !shipped && !filepath.IsAbs(script) {
-				return nil, errors.New("plugin script path must be absolute")
-			}
-			if shipped {
-				if dnsCapability(capability) {
-					bundledDNS = true
-				} else {
-					bundledRouter = true
-				}
-			}
-			info, err := os.Stat(script)
-			if shipped && errors.Is(err, os.ErrNotExist) {
-				if p.embeddedScripts == nil {
-					p.embeddedScripts = make(map[string]string)
-				}
-				p.embeddedScripts[capability] = strings.TrimPrefix(dir+capability+".py", "/opt/stormwarden/plugins/")
-				continue
-			}
-			if err != nil || !info.Mode().IsRegular() {
-				return nil, errors.New("plugin script unavailable")
-			}
-		}
-		shippedTarget := bundledRouter || bundledDNS
-		allowHTTP := false
-		for key, variable := range p.TargetEnv {
-			switch key {
-			case "URL", "USERNAME", "PASSWORD", "TOKEN", "ALLOW_INSECURE_HTTP", "INSECURE_SKIP_VERIFY":
-			default:
-				return nil, errors.New("unknown plugin target setting")
-			}
-			value, ok := os.LookupEnv(variable)
-			if !ok && shippedTarget {
-				continue // Required settings are checked together below.
-			}
-			if !ok {
-				return nil, errors.New("plugin target environment variable missing")
-			}
-			if shippedTarget && (key == "ALLOW_INSECURE_HTTP" || key == "INSECURE_SKIP_VERIFY") && value != "" {
-				flag, err := strconv.ParseBool(strings.ToLower(value))
-				if err != nil {
-					return nil, fmt.Errorf("device %q: %s must be a boolean (for example true, false, 1, or 0)", p.ID, variable)
-				}
-				value = strconv.FormatBool(flag)
-				if key == "ALLOW_INSECURE_HTTP" {
-					allowHTTP = flag
-				}
-			}
-			p.env = append(p.env, "STORMWARDEN_PLUGIN_TARGET_"+key+"="+value)
-		}
-		if shippedTarget {
-			if err := p.validateBundledTarget(allowHTTP, bundledRouter, bundledDNS); err != nil {
-				return nil, err
-			}
-		}
-		if p.PushTokenEnv != "" {
-			value := os.Getenv(p.PushTokenEnv)
-			p.token = sha256.Sum256([]byte(value))
-			if len(value) < 32 || tokens[p.token] {
-				return nil, errors.New("push tokens must be distinct and at least 32 bytes")
-			}
-			tokens[p.token] = true
-		}
+		plugins = append(plugins, &manifests[i].devicePlugin)
 	}
 	return plugins, nil
+}
+
+func configuredPlugins(path, dir string) ([]*devicePlugin, error) {
+	if dir == "" {
+		return loadDevicePlugins(path)
+	}
+	if path != "" {
+		return nil, errors.New("set only one of STORMWARDEN_PLUGINS_FILE and STORMWARDEN_PLUGINS_DIR")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var plugins []*devicePlugin
+	seen := newPluginRegistry()
+	var managedFiles []string
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+		file := filepath.Join(dir, entry.Name())
+		info, err := os.Stat(file)
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s: expected a regular manifest file", file)
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, err
+		}
+		var p pluginManifest
+		if err := strictJSON(raw, &p); err != nil {
+			return nil, fmt.Errorf("%s: invalid plugin manifest: %w", file, err)
+		}
+		if err := seen.add(&p); err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		if p.Managed {
+			managedFiles = append(managedFiles, entry.Name())
+		}
+		plugins = append(plugins, &p.devicePlugin)
+	}
+	if len(managedFiles) > 1 && !seen.primary {
+		return nil, fmt.Errorf("managed instances %s: mark one router primary", strings.Join(managedFiles, ", "))
+	}
+	return plugins, nil
+}
+
+type pluginRegistry struct {
+	ids         map[string]bool
+	tokens      map[[32]byte]bool
+	dnsProvider *devicePlugin
+	primary     bool
+}
+
+func newPluginRegistry() pluginRegistry {
+	return pluginRegistry{ids: map[string]bool{}, tokens: map[[32]byte]bool{}}
+}
+
+func (seen *pluginRegistry) add(manifest *pluginManifest) error {
+	p := &manifest.devicePlugin
+	if !validRecoveryModemID(p.ID) || seen.ids[p.ID] {
+		return errors.New("invalid or duplicate plugin ID")
+	}
+	seen.ids[p.ID] = true
+	if manifest.ManagedOverride != nil {
+		p.Managed = *manifest.ManagedOverride
+	}
+	if p.Builtin != "" {
+		if p.Builtin != "teltonika" && p.Builtin != "pihole" {
+			return errors.New("unknown builtin plugin")
+		}
+		if p.Scripts != nil {
+			return errors.New("choose builtin or scripts, not both")
+		}
+		raw, err := bundled.Files.ReadFile(p.Builtin + "/devices.json")
+		if err != nil {
+			return err
+		}
+		var defaults []devicePlugin
+		if err := strictJSON(raw, &defaults); err != nil || len(defaults) != 1 {
+			return errors.New("invalid bundled manifest")
+		}
+		preset := defaults[0]
+		if manifest.ManagedOverride != nil && p.Managed != preset.Managed {
+			return fmt.Errorf("builtin %q requires managed=%t", p.Builtin, preset.Managed)
+		}
+		p.Scripts = preset.Scripts
+		p.Managed = preset.Managed
+		if p.Name == "" {
+			p.Name = preset.Name
+		}
+		if p.TargetEnv == nil {
+			p.TargetEnv = preset.TargetEnv
+		}
+	}
+	if p.Primary {
+		if !p.Managed || seen.primary {
+			return errors.New("primary must identify a single managed router")
+		}
+		seen.primary = true
+	}
+	if !p.Managed {
+		for op := range p.Scripts {
+			if op != "read_events" && op != "read_radio" && !dnsCapability(op) {
+				return errors.New("device controls require a managed instance")
+			}
+		}
+	}
+	if p.Name == "" {
+		p.Name = p.ID
+	}
+	if len(p.Name) > 100 || strings.ContainsAny(p.Name, "\r\n\x00") {
+		return errors.New("invalid plugin name")
+	}
+	if len(p.Scripts) == 0 && p.PushTokenEnv == "" {
+		return errors.New("plugin needs a script or push token")
+	}
+	bundledRouter, bundledDNS := false, false
+	for capability, script := range p.Scripts {
+		switch capability {
+		case "read_events", "read_radio", "read_sim_state", "read_modem_state", "activate_sim", "set_default_sim", "restart_connection", "check_dns_health", "correlate_dns_query":
+		default:
+			return errors.New("unknown plugin capability")
+		}
+		dir := teltonikaScriptDir
+		if dnsCapability(capability) {
+			dir = dnsScriptDir
+			if p.Managed || (seen.dnsProvider != nil && seen.dnsProvider != p) {
+				return errors.New("DNS API capabilities require one non-managed provider")
+			}
+			seen.dnsProvider = p
+		}
+		shipped := capability != "read_events" && filepath.ToSlash(filepath.Clean(script)) == dir+capability+".py"
+		if !shipped && !filepath.IsAbs(script) {
+			return errors.New("plugin script path must be absolute")
+		}
+		if shipped {
+			if dnsCapability(capability) {
+				bundledDNS = true
+			} else {
+				bundledRouter = true
+			}
+		}
+		info, err := os.Stat(script)
+		if shipped && errors.Is(err, os.ErrNotExist) {
+			if p.embeddedScripts == nil {
+				p.embeddedScripts = make(map[string]string)
+			}
+			p.embeddedScripts[capability] = strings.TrimPrefix(dir+capability+".py", "/opt/stormwarden/plugins/")
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			return errors.New("plugin script unavailable")
+		}
+	}
+	shippedTarget := bundledRouter || bundledDNS
+	allowHTTP := false
+	for key, variable := range p.TargetEnv {
+		switch key {
+		case "URL", "USERNAME", "PASSWORD", "TOKEN", "ALLOW_INSECURE_HTTP", "INSECURE_SKIP_VERIFY":
+		default:
+			return errors.New("unknown plugin target setting")
+		}
+		value, ok := os.LookupEnv(variable)
+		if !ok && shippedTarget {
+			continue // Required settings are checked together below.
+		}
+		if !ok {
+			return errors.New("plugin target environment variable missing")
+		}
+		if shippedTarget && (key == "ALLOW_INSECURE_HTTP" || key == "INSECURE_SKIP_VERIFY") && value != "" {
+			flag, err := strconv.ParseBool(strings.ToLower(value))
+			if err != nil {
+				return fmt.Errorf("device %q: %s must be a boolean (for example true, false, 1, or 0)", p.ID, variable)
+			}
+			value = strconv.FormatBool(flag)
+			if key == "ALLOW_INSECURE_HTTP" {
+				allowHTTP = flag
+			}
+		}
+		p.env = append(p.env, "STORMWARDEN_PLUGIN_TARGET_"+key+"="+value)
+	}
+	if shippedTarget {
+		if err := p.validateBundledTarget(allowHTTP, bundledRouter, bundledDNS); err != nil {
+			return err
+		}
+	}
+	if p.PushTokenEnv != "" {
+		value := os.Getenv(p.PushTokenEnv)
+		p.token = sha256.Sum256([]byte(value))
+		if len(value) < 32 || seen.tokens[p.token] {
+			return errors.New("push tokens must be distinct and at least 32 bytes")
+		}
+		seen.tokens[p.token] = true
+	}
+	return nil
 }
 
 func (p *devicePlugin) validateBundledTarget(allowHTTP, router, dns bool) error {
@@ -403,6 +514,11 @@ func (p *devicePlugin) prepareBundledScripts() error {
 }
 
 func (c Config) managedDevice() *devicePlugin {
+	for _, p := range c.Plugins {
+		if p.Primary {
+			return p
+		}
+	}
 	for _, p := range c.Plugins {
 		if p.Managed {
 			return p

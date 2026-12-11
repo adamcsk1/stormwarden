@@ -160,7 +160,7 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	plugins, err := loadDevicePlugins(os.Getenv("STORMWARDEN_PLUGINS_FILE"))
+	plugins, err := configuredPlugins(os.Getenv("STORMWARDEN_PLUGINS_FILE"), os.Getenv("STORMWARDEN_PLUGINS_DIR"))
 	if err != nil {
 		return Config{}, err
 	}
