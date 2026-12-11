@@ -9,7 +9,7 @@ Stormwarden finds the lowest layer that is demonstrably healthy, then estimates 
 ```
 Stormwarden (host network)
      |
-     +---- Pi-hole ICMP + uncached TCP/UDP DNS
+     +---- Local resolver ICMP + uncached TCP/UDP DNS
      |
      +---- LAN Gateway ICMP
      |
@@ -30,17 +30,17 @@ Normal polling stays lightweight (15s DNS/TCP/HTTP). ICMP bursts and traceroute 
 
 ## Measurements
 
-- Uncached Pi-hole TCP and UDP checks on standard port `53`
+- Uncached local DNS TCP and UDP checks on standard port `53`
 - Direct public UDP and DNS-over-HTTPS control checks
 - Multiple independent TCP-to-IP controls (default Cloudflare, Google, Quad9)
 - HTTP DNS, connect, TLS, time-to-first-byte, total duration, and status
 - Optional bounded transfer-speed test
 - Configurable fixed asset loads every 30 seconds and cache-busted loads every 5 minutes, capped at 512 KiB each
-- On-anomaly ICMP bursts to Pi-hole, gateway, ISP hop, and a public target
+- On-anomaly ICMP bursts to the local resolver, gateway, ISP hop, and a public target
 - Optional bounded traceroute after repeated upstream loss
 - Optional NIC error/drop deltas during bursts
 - Evidence-based incident classification with confidence and contradictions
-- Optional Pi-hole v6 query and FTL diagnostic correlation for Pi-hole-specific incidents
+- Optional Pi-hole v6 query and FTL diagnostic correlation for local DNS incidents
 - Manual annotations for network changes (`stormwarden annotate "..."`)
 
 Probe traffic profiles are selectable in UI:
@@ -59,7 +59,7 @@ Compose publishes the UI on `APP_PORT` (default `8080`) and adds `NET_RAW` for I
 
 ```sh
 cp .env.example .env
-# Edit APP_PASSWORD and PIHOLE_DNS_ADDR. Set GATEWAY_ADDR if auto-detect is wrong.
+# Edit APP_PASSWORD and LOCAL_DNS_ADDR. Set GATEWAY_ADDR if auto-detect is wrong.
 mkdir -p data
 sudo chown -R 100:101 data
 docker compose up -d --build
@@ -111,14 +111,14 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 | `APP_PASSWORD` | required | UI password |
 | `APP_PORT` | `8080` | Host port published for the UI |
 | `BASE_HREF` | `/` | UI base path, e.g. `/stormwarden/`; also scopes cookies and PWA installation |
-| `PIHOLE_DNS_ADDR` | `127.0.0.1:53` | Pi-hole DNS endpoint |
-| `PIHOLE_API_URL` | disabled | Pi-hole v6 API base URL |
-| `PIHOLE_API_PASSWORD` | disabled | Pi-hole v6 application password |
-| `PIHOLE_API_ALLOW_INSECURE_HTTP` | `false` | Allow API credentials over HTTP on a trusted LAN |
+| `LOCAL_DNS_ADDR` | `127.0.0.1:53` | Local resolver endpoint (no plugin required) |
+| `STORMWARDEN_PLUGIN_DNS_URL` | disabled | Pi-hole v6 API base URL |
+| `STORMWARDEN_PLUGIN_DNS_PASSWORD` | disabled | Pi-hole v6 application password |
+| `STORMWARDEN_PLUGIN_DNS_ALLOW_INSECURE_HTTP` | `false` | Allow API credentials over HTTP on a trusted LAN |
 | `PUBLIC_DNS_ADDR` | `1.1.1.1:53` | Control DNS endpoint |
 | `DOH_PROBE_URL` | Cloudflare DoH | DNS-over-HTTPS control endpoint |
 | `HTTP_PROBE_URL` | Google 204 endpoint | Small HTTP timing target |
-| `HTTP_DNS_ADDR` | `PIHOLE_DNS_ADDR` | Resolver used by HTTP probes |
+| `HTTP_DNS_ADDR` | `LOCAL_DNS_ADDR` | Resolver used by HTTP probes |
 | `HTTP_EXPECTED_STATUS` | `204` | Required probe response; `0` = any 2xx/3xx |
 | `TRANSFER_PROBE_URL` | Cloudflare speed endpoint | Bounded transfer target |
 | `ASSET_PROBES` | YouTube + Cloudflare test | Initial asset targets |
@@ -127,7 +127,7 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 | `ISP_HOP_ADDR` | auto | ISP first hop. Empty + `ISP_HOP_AUTO=true` discovers it. |
 | `ISP_HOP_AUTO` | `true` | Traceroute hop after the LAN gateway, cached hourly |
 | `PING_ENABLED` | `true` | Anomaly ICMP bursts |
-| `PING_PIHOLE_ADDR` | host of `PIHOLE_DNS_ADDR` | Pi-hole ICMP target |
+| `PING_PIHOLE_ADDR` | host of `LOCAL_DNS_ADDR` | Local resolver ICMP target |
 | `PING_INTERNET_ADDR` | `1.1.1.1` | Public ICMP target |
 | `DIAG_BURST_COUNT` | `10` | Pings per burst target |
 | `DIAG_BURST_INTERVAL_MS` | `150` | Spacing between burst pings |
@@ -191,6 +191,22 @@ Stormwarden ships the Python [Teltonika plugin](plugins/teltonika/) in the image
 **Upgrading:** `TELTONIKA_*` variables are no longer read. Before recreating the container, update your Compose environment and select the manifest above. Rename `TELTONIKA_URL`, `TELTONIKA_USER`, and `TELTONIKA_PASSWORD` to `STORMWARDEN_PLUGIN_TARGET_URL`, `STORMWARDEN_PLUGIN_TARGET_USERNAME`, and `STORMWARDEN_PLUGIN_TARGET_PASSWORD`. Set the username explicitly (use `admin` if you relied on the old default), or use `STORMWARDEN_PLUGIN_TARGET_TOKEN` instead of username/password. Carry `TELTONIKA_ALLOW_INSECURE_HTTP` and `TELTONIKA_INSECURESKIPVERIFY` over to `STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP` and `STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY` if needed. Keep the data volume and bundled ID `teltonika` to retain history and recovery settings. Give replacement devices new IDs.
 
 Entries that use the shipped Teltonika scripts receive the same startup checks in any manifest. Supply an HTTPS URL with a host and without credentials, query, or fragment; HTTP requires an explicit opt-in. The HTTP and TLS flags accept `true`/`false`, `t`/`f` (case-insensitive), and `1`/`0`. An unset or empty flag defaults to false. These rules do not apply to entries using only custom scripts.
+
+### Pi-hole DNS API plugin
+
+`LOCAL_DNS_ADDR` selects the resolver for core probes, whether or not it runs Pi-hole. For optional Pi-hole v6 API evidence and a Settings health check, use a dedicated application password and select the [bundled DNS manifest](plugins/pihole/devices.json):
+
+```dotenv
+STORMWARDEN_PLUGINS_FILE=/opt/stormwarden/plugins/pihole/devices.json
+STORMWARDEN_PLUGIN_DNS_URL=https://dns.example/api
+STORMWARDEN_PLUGIN_DNS_PASSWORD=your-application-password
+```
+
+Compose forwards these variables to the service. Only the DNS instance maps them to its subprocess's generic target settings. HTTPS is the default; set `STORMWARDEN_PLUGIN_DNS_ALLOW_INSECURE_HTTP=true` only on a trusted LAN. Docker ships the scripts and Python. Standalone binaries embed the same scripts and require Python 3.10+ on `PATH` when using this plugin; plain DNS monitoring does not require Python.
+
+**With Teltonika:** mount the [combined manifest](examples/plugins/router-and-dns.json) read-only (e.g. `./examples/plugins/router-and-dns.json:/plugins/devices.json:ro`), set `STORMWARDEN_PLUGINS_FILE=/plugins/devices.json`, and configure both sets of mapped credentials. The non-managed DNS entry can appear before or after the router. Its `name` labels the API card and incident evidence; the core probes remain Local DNS. Configure at most one DNS API provider. Removing its entry removes its features without affecting the router or the core probes.
+
+**Upgrading:** rename `PIHOLE_DNS_ADDR` to `LOCAL_DNS_ADDR`, including in custom Compose files. The old resolver key is rejected at startup. `PIHOLE_API_URL`, `PIHOLE_API_PASSWORD`, and `PIHOLE_API_ALLOW_INSECURE_HTTP` no longer enable an integration. To keep the API, select a manifest and move those values to its mapped URL, password, and optional HTTP flag. Existing probe IDs and history remain intact.
 
 ### Mount a folder now, keep using built-in Teltonika
 
@@ -259,10 +275,12 @@ Radio incident evidence is counted per source using observation time. Readings l
 
 ### Write a script
 
-Stormwarden starts the configured Python script directly with a five-second deadline. Read one JSON request from stdin (`version`, `capability`, `arguments`); print one JSON result to stdout (64 KiB maximum). Exit nonzero on failure. Raw stderr is not published. Only configure capabilities the device supports:
+Stormwarden starts the configured Python script directly with a five-second deadline (ten seconds for DNS API operations, including session cleanup). Read one JSON request from stdin (`version`, `capability`, `arguments`); print one JSON result to stdout (64 KiB maximum). Exit nonzero on failure. Raw stderr is not published. Only configure capabilities the device supports:
 
 | Capability | Input and output |
 |---|---|
+| `check_dns_health` | Read-only. Return e.g. `{"result":{"cleanup_uncertain":false,"pid":42,"uptime_ms":65000}}`. |
+| `correlate_dns_query` | Read-only. Input: `probe_ms` (Unix milliseconds) and `query` (exact probe name). Return `cleanup_uncertain`, `query` (`observed`, `not_observed`, or `unavailable`), optional `status`, `upstream`, `reply`, `reply_time` (ms), and `types` (up to three diagnostic types) in `result`. Partial results may include `failure` (`authenticate`, `queries`, `messages`, `health`, or `logout`) and `http_status`. Never return session IDs, unrelated queries, or raw message bodies. |
 | `read_radio` | Return one `radio_sample` as below. Omit unknown measurements. |
 | `read_events` | Return a `device_event` or an array of events with stable IDs; `[]` means no new events. Polled at startup and every five minutes. |
 | `read_modem_state` | Return `{ "id":"modem1", "sim":"1", "safe":true, "switch_safe":true, "connected":true, "radio":{"band":"B3","nr_arfcn":"427010"} }`. Report an error if modem identity is ambiguous. `safe` means ready for a connection restart; `switch_safe` means ready for manual switching. Report carrier evidence independently of advertised mode. |
@@ -357,11 +375,11 @@ The read-only account above cannot perform recovery. If opting in, grant API wri
 
 | Classification | Typical evidence | Confidence |
 | --- | --- | --- |
-| `local_dns` | Pi-hole TCP+UDP fail; public DNS and DoH succeed | high when LAN ICMP is healthy |
+| `local_dns` | Local DNS TCP+UDP fail; public DNS and DoH succeed | high when LAN ICMP is healthy |
 | `dns_resolution_failure` | TCP-to-IP works; DNS controls fail | high |
-| `local_network_or_host` | Packet loss to both gateway and Pi-hole | high |
+| `local_network_or_host` | Packet loss to both gateway and local resolver | high |
 | `host_or_nic` | NIC RX/TX errors or drops rose during the incident | high with counter deltas |
-| `gateway_or_router` | Gateway ICMP loss; Pi-hole ping healthy | medium (ICMP can be blocked) |
+| `gateway_or_router` | Gateway ICMP loss; local resolver ping healthy | medium (ICMP can be blocked) |
 | `wan_or_isp_packet_loss` | Gateway 0% loss; upstream ICMP loss and/or several TCP controls in retransmission-like windows | high when ICMP and TCP agree |
 | `destination_or_route_specific` | One TCP IP bad; others healthy | high |
 | `tcp_connect_establishment` | Retransmission-like TCP timing; not enough to name WAN vs destination | medium |
@@ -409,7 +427,7 @@ Raw measurements retain 30 days; rollups and incidents remain. Cleanup runs dail
 
 Pi-hole should continue listening on its standard LAN port `53`. A local dnsproxy listener such as `127.0.0.1:5053` is an internal Pi-hole upstream and must not be configured as Stormwarden's Pi-hole address.
 
-For optional Pi-hole v6 incident correlation, create a dedicated application password in Pi-hole and set both `PIHOLE_API_URL` and `PIHOLE_API_PASSWORD`. Use HTTPS when possible. HTTP requires `PIHOLE_API_ALLOW_INSECURE_HTTP=true` and should only be used on a trusted private network. Stormwarden does not poll the authenticated API continuously. The first Pi-hole-specific bad cycle opens one temporary API session, fetches the exact randomized probe query and recent FTL diagnosis types, logs out immediately, and then waits at least five minutes before another attempt. API failures remain supplemental evidence and do not affect availability or incident severity.
+For optional query and FTL evidence, enable the [Pi-hole DNS API plugin](#pi-hole-dns-api-plugin). Stormwarden correlates the exact randomized query on a local DNS incident, logs out, and waits at least five minutes before another correlation attempt. It does not continuously poll the authenticated API. The Settings check and correlation share a session gate; uncertain cleanup pauses both for 30 minutes. API failures do not affect availability or incident severity.
 
 ## Development
 

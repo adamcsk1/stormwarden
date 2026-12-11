@@ -401,8 +401,8 @@ type dnsPathView struct {
 
 func (a *App) dnsPathsFragment(w http.ResponseWriter, r *http.Request) {
 	definitions := []struct{ target, label string }{
-		{"pihole", "Pi-hole TCP"},
-		{"pihole-udp", "Pi-hole UDP"},
+		{"pihole", "Local DNS TCP"},
+		{"pihole-udp", "Local DNS UDP"},
 		{"public-dns", "Direct UDP"},
 		{"direct-doh", "Direct DoH"},
 	}
@@ -579,7 +579,7 @@ func (a *App) layersFragment(w http.ResponseWriter, r *http.Request) {
 		Stale  bool
 	}
 	defs := []struct{ target, label string }{
-		{"icmp:pihole", "Pi-hole ping"},
+		{"icmp:pihole", "Local resolver ping"},
 		{"icmp:gateway", "Gateway ping"},
 		{"icmp:isp_hop", "ISP hop ping"},
 		{"icmp:internet", "Internet ping"},
@@ -781,6 +781,7 @@ func (a *App) clearData(w http.ResponseWriter, r *http.Request) {
 }
 
 type piHoleHealthView struct {
+	Name       string
 	Configured bool
 	State      string
 	Severity   string
@@ -793,8 +794,8 @@ type piHoleHealthView struct {
 
 func (a *App) piHoleHealthView(csrf string) piHoleHealthView {
 	view := piHoleHealthView{CSRF: csrf}
-	if a.piholeAPI == nil {
-		view.State, view.Severity, view.Message = "Not configured", "warning", "Set PIHOLE_API_URL and PIHOLE_API_PASSWORD, then restart Stormwarden."
+	if a.dnsAPI == nil || a.dnsAPI.plugin.Scripts["check_dns_health"] == "" {
+		view.State, view.Severity, view.Message = "Not configured", "warning", "No DNS API health provider configured."
 		return view
 	}
 	a.piholeHealthMu.RLock()
@@ -804,12 +805,12 @@ func (a *App) piHoleHealthView(csrf string) piHoleHealthView {
 }
 
 func (a *App) piHoleHealthViewForStatus(csrf string, status piHoleHealthStatus) piHoleHealthView {
-	view := piHoleHealthView{Configured: true, CSRF: csrf}
+	view := piHoleHealthView{Name: a.dnsAPI.plugin.Name, Configured: true, CSRF: csrf}
 	view.CheckedAt, view.HasChecked = status.CheckedAt, !status.CheckedAt.IsZero()
 	switch status.State {
 	case "checking":
 		view.Checking = true
-		view.State, view.Severity, view.Message = "Checking", "warning", "Contacting Pi-hole API..."
+		view.State, view.Severity, view.Message = "Checking", "warning", "Contacting "+view.Name+" API..."
 	case "healthy":
 		view.State, view.Severity, view.Message = "Healthy", "info", status.Message
 	case "failed":
@@ -827,7 +828,7 @@ func (a *App) checkPiHoleAPIHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := r.Context().Value(sessionContextKey).(session)
-	if a.piholeAPI == nil {
+	if a.dnsAPI == nil || a.dnsAPI.plugin.Scripts["check_dns_health"] == "" {
 		a.render(w, "pihole-api-health-content.html", a.piHoleHealthView(s.CSRF))
 		return
 	}
@@ -855,11 +856,11 @@ func (a *App) checkPiHoleAPIHealth(w http.ResponseWriter, r *http.Request) {
 	a.piholeHealthMu.Unlock()
 	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	message, err := a.piholeAPI.checkHealth(checkCtx)
+	message, err := a.dnsAPI.checkHealth(checkCtx)
 	checkedAt := time.Now()
 	status := piHoleHealthStatus{State: "healthy", Message: message, CheckedAt: checkedAt}
 	if err != nil {
-		status.State, status.Message = "failed", "Pi-hole API check failed: "+err.Error()
+		status.State, status.Message = "failed", a.dnsAPI.plugin.Name+" API check failed: "+err.Error()
 	}
 	a.piholeHealthMu.Lock()
 	a.piholeHealth = status

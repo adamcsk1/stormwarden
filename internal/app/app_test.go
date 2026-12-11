@@ -26,7 +26,7 @@ import (
 func newTestApp(t *testing.T) *App {
 	t.Helper()
 	dir := t.TempDir()
-	a, err := New(Config{Password: "correct-password", DataPath: filepath.Join(dir, "test.db"), ExportDir: filepath.Join(dir, "exports"), PiHoleAddr: "192.0.2.1:53", PublicDNS: "1.1.1.1:53", HTTPURL: "https://example.test", TransferURL: "https://example.test/file", HTTPExpectedStatus: 204, Timezone: time.UTC}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	a, err := New(Config{Password: "correct-password", DataPath: filepath.Join(dir, "test.db"), ExportDir: filepath.Join(dir, "exports"), LocalDNSAddr: "192.0.2.1:53", PublicDNS: "1.1.1.1:53", HTTPURL: "https://example.test", TransferURL: "https://example.test/file", HTTPExpectedStatus: 204, Timezone: time.UTC}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -999,7 +999,7 @@ func TestDNSPathFragmentShowsAllControls(t *testing.T) {
 	result := httptest.NewRecorder()
 	a.dnsPathsFragment(result, httptest.NewRequest(http.MethodGet, "/ui/dns-paths", nil))
 	body := result.Body.String()
-	for _, label := range []string{"Pi-hole TCP", "Pi-hole UDP", "Direct UDP", "Direct DoH"} {
+	for _, label := range []string{"Local DNS TCP", "Local DNS UDP", "Direct UDP", "Direct DoH"} {
 		if !strings.Contains(body, label) {
 			t.Fatalf("DNS path fragment missing %s: %s", label, body)
 		}

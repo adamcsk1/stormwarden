@@ -3,7 +3,6 @@ package app
 import (
 	"errors"
 	"net"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -22,9 +21,7 @@ type Config struct {
 	Password               string
 	DataPath               string
 	ExportDir              string
-	PiHoleAddr             string
-	PiHoleAPIURL           string
-	PiHoleAPIPassword      string
+	LocalDNSAddr           string
 	PublicDNS              string
 	DoHURL                 string
 	AssetTargets           string
@@ -83,32 +80,17 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, errors.New("APP_COOKIE_SECURE must be true or false")
 	}
-	allowInsecurePiHoleAPI, err := strconv.ParseBool(env("PIHOLE_API_ALLOW_INSECURE_HTTP", "false"))
-	if err != nil {
-		return Config{}, errors.New("PIHOLE_API_ALLOW_INSECURE_HTTP must be true or false")
+	if _, set := os.LookupEnv("PIHOLE_DNS_ADDR"); set {
+		return Config{}, errors.New("PIHOLE_DNS_ADDR was renamed to LOCAL_DNS_ADDR; update your environment")
 	}
 	expectedStatus, err := strconv.Atoi(env("HTTP_EXPECTED_STATUS", "204"))
 	if err != nil || expectedStatus < 0 || expectedStatus > 599 || (expectedStatus > 0 && expectedStatus < 100) {
 		return Config{}, errors.New("HTTP_EXPECTED_STATUS must be 0 or a valid HTTP status")
 	}
-	piholeAddr := env("PIHOLE_DNS_ADDR", "127.0.0.1:53")
+	localDNSAddr := env("LOCAL_DNS_ADDR", "127.0.0.1:53")
 	assetTargets := env("ASSET_PROBES", defaultAssetTargets)
 	if _, err := parseAssetTargets(assetTargets); err != nil {
 		return Config{}, err
-	}
-	piholeAPIURL := strings.TrimRight(os.Getenv("PIHOLE_API_URL"), "/")
-	piholeAPIPassword := os.Getenv("PIHOLE_API_PASSWORD")
-	if (piholeAPIURL == "") != (piholeAPIPassword == "") {
-		return Config{}, errors.New("PIHOLE_API_URL and PIHOLE_API_PASSWORD must be set together")
-	}
-	if piholeAPIURL != "" {
-		parsed, err := url.Parse(piholeAPIURL)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return Config{}, errors.New("PIHOLE_API_URL must be an HTTP(S) URL without credentials, query, or fragment")
-		}
-		if parsed.Scheme == "http" && !allowInsecurePiHoleAPI {
-			return Config{}, errors.New("HTTP PIHOLE_API_URL requires PIHOLE_API_ALLOW_INSECURE_HTTP=true")
-		}
 	}
 	controls, err := parseTCPControls(env("TCP_CONTROLS", "cloudflare|1.1.1.1:443;google|8.8.8.8:443;quad9|9.9.9.9:443"))
 	if err != nil {
@@ -189,20 +171,18 @@ func LoadConfig() (Config, error) {
 		Password:               password,
 		DataPath:               env("DATA_PATH", "data/stormwarden.db"),
 		ExportDir:              env("EXPORT_DIR", "data/exports"),
-		PiHoleAddr:             piholeAddr,
-		PiHoleAPIURL:           piholeAPIURL,
-		PiHoleAPIPassword:      piholeAPIPassword,
+		LocalDNSAddr:           localDNSAddr,
 		PublicDNS:              env("PUBLIC_DNS_ADDR", "1.1.1.1:53"),
 		DoHURL:                 env("DOH_PROBE_URL", "https://1.1.1.1/dns-query"),
 		AssetTargets:           assetTargets,
 		HTTPURL:                env("HTTP_PROBE_URL", "https://www.google.com/generate_204"),
-		HTTPDNSAddr:            env("HTTP_DNS_ADDR", piholeAddr),
+		HTTPDNSAddr:            env("HTTP_DNS_ADDR", localDNSAddr),
 		TransferURL:            env("TRANSFER_PROBE_URL", "https://speed.cloudflare.com/__down?bytes=262144"),
 		HTTPExpectedStatus:     expectedStatus,
 		Timezone:               location,
 		CookieSecure:           secure,
 		PingEnabled:            pingEnabled,
-		PingPiholeAddr:         env("PING_PIHOLE_ADDR", hostOnly(piholeAddr)),
+		PingPiholeAddr:         env("PING_PIHOLE_ADDR", hostOnly(localDNSAddr)),
 		GatewayAddr:            os.Getenv("GATEWAY_ADDR"),
 		ISPHopAddr:             os.Getenv("ISP_HOP_ADDR"),
 		ISPHopAuto:             ispAuto,

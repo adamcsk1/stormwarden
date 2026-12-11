@@ -10,6 +10,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/stormwarden ./cmd/
 FROM alpine:3.23
 RUN apk add --no-cache ca-certificates tzdata iputils traceroute python3 && addgroup -S stormwarden && adduser -S -G stormwarden stormwarden && mkdir -p /data/exports && chown -R stormwarden:stormwarden /data
 COPY plugins/teltonika /opt/stormwarden/plugins/teltonika
+COPY plugins/pihole /opt/stormwarden/plugins/pihole
 COPY examples/plugins/push_event.py /opt/stormwarden/plugins/push_event.py
 COPY --from=build /out/stormwarden /usr/local/bin/stormwarden
 USER stormwarden

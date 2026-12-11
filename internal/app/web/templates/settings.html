@@ -2,7 +2,7 @@
 <div class="settings-content">
   <section class="settings-group" aria-labelledby="connections-title">
   <h2 id="connections-title">Connections</h2>
-  {{template "pihole-api-health.html" .PiHoleHealth}}
+  {{if .PiHoleHealth.Configured}}{{template "pihole-api-health.html" .PiHoleHealth}}{{end}}
   {{template "teltonika-api-health.html" .TeltonikaHealth}}
   {{template "smtp-health.html" .SMTPHealth}}
 

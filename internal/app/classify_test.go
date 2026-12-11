@@ -48,7 +48,7 @@ func TestClassifyPiholeOnly(t *testing.T) {
 	}
 	d := classify(Snapshot{Samples: samples})
 	assertDiagnosis(t, d, "local_dns", "high", Error)
-	if !containsAll(d.Evidence, "Pi-hole TCP failed", "external DNS controls succeeded") {
+	if !containsAll(d.Evidence, "Local DNS TCP failed", "external DNS controls succeeded") {
 		t.Fatalf("evidence: %+v", d.Evidence)
 	}
 }

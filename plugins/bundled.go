@@ -3,7 +3,7 @@ package plugins
 
 import "embed"
 
-// Teltonika holds the same Python files installed by the Docker image.
+// Files holds the same plugin manifests and scripts installed by the Docker image.
 //
-//go:embed teltonika/*.py teltonika/devices.json
-var Teltonika embed.FS
+//go:embed teltonika/*.py teltonika/devices.json pihole/*.py pihole/devices.json
+var Files embed.FS
