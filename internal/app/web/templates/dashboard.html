@@ -13,7 +13,7 @@
 <body class="app-layout">
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="app-bar">
-    <div class="wordmark"><img src="{{base}}/static/stormwarden-logo.svg" alt="" width="26" height="26"><span>Stormwarden</span></div>
+    {{template "wordmark.html" .}}
     <button class="quiet mobile-signout" form="signout" type="submit">Sign out</button>
   <nav class="page-nav" aria-label="Main">
     <a href="{{base}}/"{{if eq .Page "overview"}} aria-current="page"{{end}}>Overview</a>
@@ -36,3 +36,4 @@
   <footer>Measurements originate from this Docker host. Times use configured timezone.</footer>
 </body>
 </html>{{end}}
+{{define "wordmark.html"}}<div class="wordmark"><img src="{{base}}/static/stormwarden-logo.svg" alt="" width="26" height="26"><span>Stormwarden</span></div>{{end}}
