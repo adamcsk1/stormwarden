@@ -61,7 +61,7 @@ func TestBrandedEmailAlternativesAndInlineLogo(t *testing.T) {
 					t.Fatalf("plain text changed: %q", text)
 				}
 				if want == "text/html" {
-					for _, value := range []string{title, "cid:stormwarden-logo", "#081210", "#6ee7b7", "#27443b"} {
+					for _, value := range []string{title, "cid:stormwarden-logo", "#081210", "#e9f4ef", "#27443b"} {
 						if !strings.Contains(text, value) {
 							t.Errorf("missing %q", value)
 						}
