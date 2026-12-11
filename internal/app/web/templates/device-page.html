@@ -1,0 +1,10 @@
+{{define "device-page.html"}}<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{deviceName}} diagnostics - Stormwarden</title>
+<link rel="stylesheet" href="{{.Root}}/static/app.css"><link rel="stylesheet" href="{{.Root}}/static/layout.css">
+<script defer src="{{.Root}}/static/htmx.min.js"></script><script defer src="{{.Root}}/static/dashboard.js"></script></head>
+<body><main><a href="{{.Root}}/diagnostics">Back to network diagnostics</a><h1>{{deviceName}} diagnostics</h1>
+<section class="panel" id="mobile-radio"><h2>Mobile radio</h2>
+<div data-live hx-get="{{base}}/ui/modem" hx-trigger="load, every 60s">Loading radio...</div>
+{{if .SIM}}{{template "sim-panel.html" .}}{{end}}</section>
+{{template "teltonika-api-health.html" .Health}}{{template "modem-recovery.html" .Recovery}}</main></body></html>{{end}}

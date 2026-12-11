@@ -54,8 +54,8 @@ func recoveryTestApp(t *testing.T) (*App, *recoveryRouter) {
 	}))
 	t.Cleanup(srv.Close)
 	a.cfg.TeltonikaURL, a.cfg.TeltonikaPassword = srv.URL, "test-password"
-	a.teltonika = newTeltonikaClient(a.cfg)
-	a.teltonika.recordDiagnostic = a.recordTeltonikaDiagnostic
+	a.device = newTeltonikaClient(a.cfg)
+	a.device.(*teltonikaClient).recordDiagnostic = a.recordDeviceDiagnostic
 	a.recoveryProbe = func(context.Context) []Sample { return recoverySamples(false) }
 	if err := setSetting(context.Background(), a.db, recoverySettingsKey, `{"enabled":true,"cooldown_minutes":30}`); err != nil {
 		t.Fatal(err)
@@ -480,7 +480,7 @@ func TestRecoveryInterruptedObservationSurvivesDisabledIntegration(t *testing.T)
 	}
 	// Simulate restart before result persistence, then remove integration and corrupt settings.
 	_, _ = a.db.Exec(`UPDATE modem_recovery_attempts SET command_result='unknown'`)
-	a.teltonika = nil
+	a.device = nil
 	_ = setSetting(context.Background(), a.db, recoverySettingsKey, `{`)
 	a.recovery = recoveryMonitor{}
 	a.runModemRecovery(context.Background(), now.Add(24*time.Hour))
@@ -598,12 +598,198 @@ func TestRecoveryQueuedEmailSurvivesReopenAndCleanup(t *testing.T) {
 	}
 }
 
+func TestReadOnlySecondaryCarrierMonitoring(t *testing.T) {
+	host := newTestApp(t)
+	device, router := recoveryTestApp(t)
+	p := installTestDevice(t, device, device.cfg.TeltonikaURL)
+	p.ID = "backup"
+	p.Scripts = map[string]string{"read_modem_state": p.Scripts["read_modem_state"]}
+	if device.supportsRecoveryMonitoring() {
+		t.Fatal("read-only primary eligible for recovery")
+	}
+	device.host = host
+	host.devices = map[string]*App{p.ID: device}
+	ctx := context.Background()
+	if v := device.modemRecoveryView(ctx); !v.Visible || v.Settings.Enabled {
+		t.Fatal("secondary monitoring must be available before first sample")
+	}
+	cookie := login(t, host)
+	session, _ := host.sessions.get(cookie.Value)
+	form := url.Values{"csrf": {session.CSRF}, "enabled": {"on"}, "cooldown_minutes": {"30"}}
+	r := httptest.NewRequest(http.MethodPost, "/devices/backup/ui/modem-recovery", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	host.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !device.modemRecoveryView(ctx).Settings.Enabled {
+		t.Fatalf("enabling read-only monitoring failed: %d", w.Code)
+	}
+	device.runModemRecovery(ctx, time.Now())
+	v := device.modemRecoveryView(ctx)
+	if v.Degradation != "5G fallback" || v.Last.ID != 0 || router.writes.Load() != 0 {
+		t.Fatalf("unexpected secondary monitoring state: %+v", v)
+	}
+}
+
+func TestCarrierMonitoringDoesNotAuthorizeRecoveryAfterPromotion(t *testing.T) {
+	fixture, router := recoveryTestApp(t)
+	backup := installTestDevice(t, fixture, fixture.cfg.TeltonikaURL)
+	backup.ID = "backup"
+	cfg := fixture.cfg
+	cfg.Plugins = []*devicePlugin{{ID: "primary", Managed: true}, backup}
+	if err := fixture.Close(); err != nil {
+		t.Fatal(err)
+	}
+	open := func(cfg Config) *App {
+		t.Helper()
+		a, err := New(cfg, fixture.logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { a.Close() })
+		return a
+	}
+	enable := func(a *App, path string) {
+		t.Helper()
+		cookie := login(t, a)
+		s, _ := a.sessions.get(cookie.Value)
+		form := url.Values{"csrf": {s.CSRF}, "enabled": {"on"}, "cooldown_minutes": {"30"}}
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("save %s: %d", path, w.Code)
+		}
+	}
+	ctx := context.Background()
+	host := open(cfg)
+	enable(host, "/devices/backup/ui/modem-recovery")
+	if !host.devices["backup"].modemRecoveryView(ctx).Settings.Enabled {
+		t.Fatal("monitoring not saved")
+	}
+	if err := host.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Plugins = cfg.Plugins[1:]
+	promoted := open(cfg)
+	promoted.recoveryProbe = func(context.Context) []Sample { return recoverySamples(true) }
+	now := time.Now()
+	sustainRecovery(promoted, now, "5g_fallback")
+	promoted.runModemRecovery(ctx, now)
+	view := promoted.modemRecoveryView(ctx)
+	if view.Settings.Enabled || view.Last.ID != 0 || router.writes.Load() != 0 {
+		t.Fatal("monitoring became restart authorization")
+	}
+	enable(promoted, "/ui/modem-recovery")
+	sustainRecovery(promoted, now, "5g_fallback")
+	promoted.runModemRecovery(ctx, now)
+	if router.writes.Load() != 1 {
+		t.Fatal("explicit primary restart authorization not honored")
+	}
+}
+
+func TestSharedSettingsDoNotAuthorizePromotedRouterOnUpgrade(t *testing.T) {
+	a, router := recoveryTestApp(t)
+	p := installTestDevice(t, a, a.cfg.TeltonikaURL)
+	p.ID = "backup"
+	cfg := a.cfg
+	cfg.Plugins = []*devicePlugin{p}
+	ctx := context.Background()
+	if _, err := a.db.Exec(`DELETE FROM settings WHERE key='carrier_monitoring_migrated'`); err != nil {
+		t.Fatal(err)
+	}
+	const enabled = `{"enabled":true,"cooldown_minutes":60}`
+	for _, key := range []string{recoverySettingsKey, "modem_recovery:backup"} {
+		if err := setSetting(ctx, a.db, key, enabled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	promoted, err := New(cfg, a.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer promoted.Close()
+	promoted.recoveryProbe = func(context.Context) []Sample { return recoverySamples(true) }
+	now := time.Now()
+	sustainRecovery(promoted, now, "5g_fallback")
+	promoted.runModemRecovery(ctx, now)
+	if v := promoted.modemRecoveryView(ctx); v.Settings.Enabled || v.Last.ID != 0 || router.writes.Load() != 0 {
+		t.Fatal("upgrade authorized a restart")
+	}
+	for key, want := range map[string]bool{recoverySettingsKey: false, "carrier_monitoring:teltonika": true, "carrier_monitoring:backup": true, "modem_recovery:backup": false} {
+		s, err := readRecoverySettings(ctx, promoted.db, key)
+		if err != nil || s.Enabled != want || (want && s.CooldownMinutes != 60) {
+			t.Fatalf("%s: %+v, %v", key, s, err)
+		}
+	}
+}
+
+func TestPrePluginDatabasePreservesRecoveryAuthorization(t *testing.T) {
+	a := newTestApp(t)
+	if _, err := a.db.Exec(`DROP TABLE plugin_records; DELETE FROM settings WHERE key='carrier_monitoring_migrated'; INSERT OR REPLACE INTO settings VALUES ('modem_recovery','{"enabled":true,"cooldown_minutes":60}')`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := migrate(a.db); err != nil {
+			t.Fatal(err)
+		}
+		s, err := loadRecoverySettings(context.Background(), a.db)
+		if err != nil || !s.Enabled || s.CooldownMinutes != 60 {
+			t.Fatalf("lost legacy authorization: %+v, %v", s, err)
+		}
+	}
+}
+
+func TestVersionOneRecoveryRepairRequiresFreshConsent(t *testing.T) {
+	a, router := recoveryTestApp(t)
+	ctx := context.Background()
+	const enabled = `{"enabled":true,"cooldown_minutes":60}`
+	for key, raw := range map[string]string{
+		"carrier_monitoring_migrated": "1", recoverySettingsKey: enabled,
+		"modem_recovery:backup": enabled, "carrier_monitoring:backup": enabled,
+	} {
+		if err := setSetting(ctx, a.db, key, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := migrate(a.db); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]bool{recoverySettingsKey: false, "modem_recovery:backup": false, "carrier_monitoring:backup": true} {
+		s, err := readRecoverySettings(ctx, a.db, key)
+		if err != nil || s.Enabled != want || s.CooldownMinutes != 60 {
+			t.Fatalf("%s: %+v, %v", key, s, err)
+		}
+	}
+	now := time.Now()
+	sustainRecovery(a, now, "5g_fallback")
+	a.runModemRecovery(ctx, now)
+	if router.writes.Load() != 0 || a.modemRecoveryView(ctx).Last.ID != 0 {
+		t.Fatal("old grant authorized a restart")
+	}
+	if err := setSetting(ctx, a.db, recoverySettingsKey, enabled); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(a.db); err != nil {
+		t.Fatal(err)
+	}
+	a.runModemRecovery(ctx, now)
+	if router.writes.Load() != 1 {
+		t.Fatal("fresh consent lost after migration reran")
+	}
+}
+
 func TestRecoveryUIHiddenUntilConnected(t *testing.T) {
 	a := newTestApp(t)
 	if a.modemRecoveryView(context.Background()).Visible {
 		t.Fatal("visible without Teltonika")
 	}
-	a.teltonika = newTeltonikaClient(Config{TeltonikaURL: "https://example.test"})
+	a.device = newTeltonikaClient(Config{TeltonikaURL: "https://example.test"})
 	if a.modemRecoveryView(context.Background()).Visible {
 		t.Fatal("visible before connected")
 	}

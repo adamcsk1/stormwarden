@@ -45,7 +45,7 @@ func TestRUTX50BulkCellInfo(t *testing.T) {
 	defer srv.Close()
 	a := newTestApp(t)
 	a.cfg.TeltonikaURL, a.cfg.TeltonikaPassword = srv.URL, "test"
-	a.teltonika = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "test"})
+	installTestDevice(t, a, srv.URL)
 	a.pollModem(context.Background())
 	s, err := latestModemSample(context.Background(), a.db)
 	if err != nil || s == nil {
@@ -342,7 +342,7 @@ func TestModemFragmentMarksOldReadingStale(t *testing.T) {
 	a := newTestApp(t)
 	a.cfg.TeltonikaURL, a.cfg.TeltonikaPassword = "https://192.0.2.1", "Secret1a"
 	rsrp := -96.0
-	if err := insertModemSample(context.Background(), a.db, ModemSample{CreatedAt: time.Now().Add(-2*teltonikaPollInterval - time.Second), RSRP: &rsrp}); err != nil {
+	if err := insertModemSample(context.Background(), a.db, ModemSample{CreatedAt: time.Now().Add(-2*devicePollInterval - time.Second), RSRP: &rsrp}); err != nil {
 		t.Fatal(err)
 	}
 	cookie := login(t, a)
@@ -377,14 +377,14 @@ func TestPollModemCooldown(t *testing.T) {
 	var stats atomic.Int32
 	srv := stubTeltonika(t, &stats)
 	a := newTestApp(t)
-	a.teltonika = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "p", TeltonikaInsecureSkipVerify: true})
+	a.device = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "p", TeltonikaInsecureSkipVerify: true})
 	ctx := context.Background()
 	a.pollModem(ctx)
 	a.pollModem(ctx)
 	if stats.Load() != 1 {
 		t.Fatalf("cooldown failed stats=%d", stats.Load())
 	}
-	a.lastModemAttempt = time.Now().Add(-teltonikaPollInterval)
+	a.lastModemAttempt = time.Now().Add(-devicePollInterval)
 	a.pollModem(ctx)
 	if stats.Load() != 2 {
 		t.Fatalf("stale poll skipped stats=%d", stats.Load())
@@ -395,7 +395,7 @@ func TestIncidentPollUsesCooldown(t *testing.T) {
 	var stats atomic.Int32
 	srv := stubTeltonika(t, &stats)
 	a := newTestApp(t)
-	a.teltonika = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "p", TeltonikaInsecureSkipVerify: true})
+	a.device = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "p", TeltonikaInsecureSkipVerify: true})
 	ctx := context.Background()
 	a.pollModem(ctx)
 	issue := Sample{ProbeType: "aggregate", Target: "wan_or_isp_packet_loss", Severity: Error, Message: "WAN loss"}
@@ -414,9 +414,9 @@ func TestIncidentPollWhenStale(t *testing.T) {
 	var stats atomic.Int32
 	srv := stubTeltonika(t, &stats)
 	a := newTestApp(t)
-	a.teltonika = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "p", TeltonikaInsecureSkipVerify: true})
+	a.device = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "p", TeltonikaInsecureSkipVerify: true})
 	ctx := context.Background()
-	a.lastModemAttempt = time.Now().Add(-teltonikaPollInterval)
+	a.lastModemAttempt = time.Now().Add(-devicePollInterval)
 	issue := Sample{ProbeType: "aggregate", Target: "internet_outage", Severity: Critical, Message: "down"}
 	a.updateIncident(ctx, issue)
 	a.updateIncident(ctx, issue)
@@ -440,7 +440,7 @@ func TestTeltonikaHealthUnconfigured(t *testing.T) {
 
 func TestTeltonikaHealthRequiresCSRF(t *testing.T) {
 	a := newTestApp(t)
-	a.teltonika = newTeltonikaClient(Config{TeltonikaURL: "https://192.0.2.1", TeltonikaPassword: "Secret1a", TeltonikaInsecureSkipVerify: true})
+	a.device = newTeltonikaClient(Config{TeltonikaURL: "https://192.0.2.1", TeltonikaPassword: "Secret1a", TeltonikaInsecureSkipVerify: true})
 	cookie := login(t, a)
 	request := httptest.NewRequest(http.MethodPost, "/ui/teltonika-health", nil)
 	request.AddCookie(cookie)
@@ -456,7 +456,7 @@ func TestTeltonikaHealthCheckAndBypassCooldown(t *testing.T) {
 	srv := stubTeltonika(t, &stats)
 	a := newTestApp(t)
 	a.cfg.TeltonikaPassword = "Secret1a"
-	a.teltonika = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "Secret1a", TeltonikaInsecureSkipVerify: true})
+	a.device = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "Secret1a", TeltonikaInsecureSkipVerify: true})
 	ctx := context.Background()
 	a.pollModem(ctx)
 	if stats.Load() != 1 {
@@ -495,7 +495,7 @@ func TestFetchModemBypassesCooldownAndRequiresCSRF(t *testing.T) {
 	srv := stubTeltonika(t, &stats)
 	a := newTestApp(t)
 	a.cfg.TeltonikaURL, a.cfg.TeltonikaPassword = srv.URL, "Secret1a"
-	a.teltonika = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "Secret1a", TeltonikaInsecureSkipVerify: true})
+	a.device = newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaUser: "u", TeltonikaPassword: "Secret1a", TeltonikaInsecureSkipVerify: true})
 	a.pollModem(context.Background())
 	cookie := login(t, a)
 	bad := httptest.NewRequest(http.MethodPost, "/ui/modem/fetch", nil)

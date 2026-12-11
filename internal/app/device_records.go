@@ -1,0 +1,339 @@
+package app
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type pluginRecord struct {
+	Version    int       `json:"version"`
+	Type       string    `json:"type"`
+	ObservedAt time.Time `json:"observed_at"`
+	ID         string    `json:"id,omitempty"`
+	Event      string    `json:"event,omitempty"`
+	Message    string    `json:"message,omitempty"`
+	radioFields
+}
+
+type radioFields struct {
+	RSSI        *float64 `json:"rssi_dbm,omitempty"`
+	RSRP        *float64 `json:"rsrp_dbm,omitempty"`
+	RSRQ        *float64 `json:"rsrq_db,omitempty"`
+	SINR        *float64 `json:"sinr_db,omitempty"`
+	RSCP        *float64 `json:"rscp_dbm,omitempty"`
+	EcIo        *float64 `json:"ecio_db,omitempty"`
+	Band        string   `json:"band,omitempty"`
+	CABands     string   `json:"ca_bands,omitempty"`
+	CACount     int      `json:"ca_count,omitempty"`
+	Operator    string   `json:"operator,omitempty"`
+	NetworkType string   `json:"network_type,omitempty"`
+	CellID      string   `json:"cell_id,omitempty"`
+	TAC         string   `json:"tac,omitempty"`
+	LTEPCI      string   `json:"lte_pci,omitempty"`
+	NRPCI       string   `json:"nr_pci,omitempty"`
+	EARFCN      string   `json:"earfcn,omitempty"`
+	NRARFCN     string   `json:"nr_arfcn,omitempty"`
+	MCC         string   `json:"mcc,omitempty"`
+	MNC         string   `json:"mnc,omitempty"`
+}
+
+func (r pluginRecord) sample() ModemSample {
+	return ModemSample{
+		CreatedAt: r.ObservedAt, RSSI: r.RSSI, RSRP: r.RSRP, RSRQ: r.RSRQ,
+		SINR: r.SINR, RSCP: r.RSCP, EcIo: r.EcIo, Band: r.Band,
+		CABands: r.CABands, CACount: r.CACount, Operator: r.Operator,
+		NetworkType: r.NetworkType, CellID: r.CellID, TAC: r.TAC,
+		LTEPCI: r.LTEPCI, NRPCI: r.NRPCI, EARFCN: r.EARFCN, NRARFCN: r.NRARFCN,
+		MCC: r.MCC, MNC: r.MNC,
+	}
+}
+
+var errPluginRecord = errors.New("invalid plugin record")
+var errRecordConflict = errors.New("record ID already used for different content")
+
+func decodePluginRecord(raw []byte, push bool) (pluginRecord, error) {
+	var r pluginRecord
+	if strictJSON(raw, &r) != nil || r.Version != 1 || r.ObservedAt.IsZero() || r.ObservedAt.After(time.Now().Add(time.Minute)) || ((push || r.ID != "") && !validRecoveryModemID(r.ID)) {
+		return r, errPluginRecord
+	}
+	switch r.Type {
+	case "device_event":
+		if !validRecoveryModemID(r.Event) || len(r.Message) > 1024 || r.radioFields != (radioFields{}) {
+			return r, errPluginRecord
+		}
+	case "radio_sample":
+		if !r.sample().hasRadio() || r.Event != "" || r.Message != "" {
+			return r, errPluginRecord
+		}
+	default:
+		return r, errPluginRecord
+	}
+	return r, nil
+}
+
+func (a *App) storePluginRecord(ctx context.Context, p *devicePlugin, r pluginRecord) error {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = a.persistPluginRecord(ctx, p, r, raw)
+	return err
+}
+func (a *App) persistPluginRecord(ctx context.Context, p *devicePlugin, r pluginRecord, raw []byte) (bool, error) {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `INSERT INTO plugin_records(source,observed_at,record_id,record) VALUES(?,?,NULLIF(?,''),?) ON CONFLICT(source,record_id) DO NOTHING`, p.ID, dbTime(r.ObservedAt), r.ID, string(raw))
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if count == 0 {
+		var previous string
+		if err := tx.QueryRowContext(ctx, `SELECT record FROM plugin_records WHERE source=? AND record_id=?`, p.ID, r.ID).Scan(&previous); err != nil {
+			return false, err
+		}
+		if previous != string(raw) {
+			return false, errRecordConflict
+		}
+		return false, tx.Commit()
+	}
+	if r.Type != "radio_sample" {
+		return true, tx.Commit()
+	}
+	s := r.sample()
+	s.Source, s.Message = p.ID, s.evidenceLine()
+	if err = insertModemSample(ctx, tx, s); err != nil {
+		return false, err
+	}
+	changed, err := gradeRadioEvidence(ctx, tx, p, s)
+	if err != nil {
+		return false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	if changed {
+		a.queueMail()
+	}
+	return true, nil
+}
+
+func gradeRadioEvidence(ctx context.Context, tx *sql.Tx, p *devicePlugin, s ModemSample) (bool, error) {
+	grade := radioGrade(s)
+	if grade == "" || time.Since(s.CreatedAt) > 2*devicePollInterval {
+		return false, nil
+	}
+	at := dbTime(s.CreatedAt)
+	var newer bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM modem_samples WHERE source=? AND created_at>?)`, p.ID, at).Scan(&newer); err != nil || newer {
+		return false, err
+	}
+	var last, counted, first string
+	var wasPoor bool
+	var cycles int
+	err := tx.QueryRowContext(ctx, `SELECT observed_at,counted_at,poor,cycles,first_evidence FROM radio_evidence WHERE source=?`, p.ID).Scan(&last, &counted, &wasPoor, &cycles, &first)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if at <= last {
+		return false, nil
+	}
+	poor := grade == "poor"
+	switch {
+	case cycles == 0 || poor != wasPoor || last < dbTime(s.CreatedAt.Add(-2*devicePollInterval)):
+		counted, cycles, first = at, 1, s.Message
+	case counted <= dbTime(s.CreatedAt.Add(-devicePollInterval)):
+		counted, cycles = at, min(cycles+1, 3)
+	default:
+		_, err = tx.ExecContext(ctx, `UPDATE radio_evidence SET observed_at=? WHERE source=?`, at, p.ID)
+		return false, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO radio_evidence(source,observed_at,counted_at,poor,cycles,first_evidence) VALUES(?,?,?,?,?,?) ON CONFLICT(source) DO UPDATE SET observed_at=excluded.observed_at,counted_at=excluded.counted_at,poor=excluded.poor,cycles=excluded.cycles,first_evidence=excluded.first_evidence`, p.ID, at, counted, poor, cycles, first)
+	if err != nil {
+		return false, err
+	}
+	category := "radio_poor"
+	if p.ID != "teltonika" {
+		category += ":" + p.ID
+	}
+	var id int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM incidents WHERE category=? AND ended_at IS NULL`, category).Scan(&id)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if !poor {
+		if id != 0 && cycles >= 3 {
+			return true, closeIncident(ctx, tx, id)
+		}
+		return false, nil
+	}
+	prefix := p.Name + " radio poor: "
+	issue := Sample{CreatedAt: s.CreatedAt, ProbeType: "aggregate", Target: category, Severity: Error, Message: prefix + s.Message, incidentContext: s.Message}
+	if id != 0 {
+		return true, updateIncident(ctx, tx, id, issue, Error, false)
+	}
+	if cycles < 2 {
+		return false, nil
+	}
+	peak := issue
+	peak.Message, peak.incidentContext = prefix+first, first
+	return true, openIncidentWithPeak(ctx, tx, issue, peak)
+}
+
+func (a *App) pushPluginRecord(w http.ResponseWriter, r *http.Request) {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	digest := sha256.Sum256([]byte(token))
+	var source *devicePlugin
+	for _, p := range a.cfg.Plugins {
+		if ok && p.PushTokenEnv != "" && subtle.ConstantTimeCompare(digest[:], p.token[:]) == 1 {
+			source = p
+		}
+	}
+	if source == nil {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, pluginLimit))
+	if err != nil {
+		http.Error(w, "invalid request body", 400)
+		return
+	}
+	record, err := decodePluginRecord(raw, true)
+	if err != nil {
+		http.Error(w, "invalid record", 400)
+		return
+	}
+	if err = a.storePluginRecord(r.Context(), source, record); err != nil {
+		if errors.Is(err, errRecordConflict) {
+			http.Error(w, "conflicting record ID", 409)
+			return
+		}
+		http.Error(w, "storage unavailable", 503)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *App) pollPlugin(ctx context.Context, p *devicePlugin, op string) {
+	t := time.NewTicker(devicePollInterval)
+	defer t.Stop()
+	for {
+		raw, err := p.run(ctx, op, nil)
+		if err == nil {
+			err = a.ingestPoll(ctx, p, op, raw)
+		}
+		if err != nil && ctx.Err() == nil {
+			a.logger.Error("device plugin poll failed", "source", p.ID)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+func (a *App) ingestPoll(ctx context.Context, p *devicePlugin, op string, raw []byte) error {
+	records := []json.RawMessage{raw}
+	if op == "read_events" && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) {
+		if err := strictJSON(raw, &records); err != nil {
+			return errPluginRecord
+		}
+	}
+	for _, item := range records {
+		r, err := decodePluginRecord(item, op == "read_events")
+		if err != nil || (op == "read_events" && r.Type != "device_event") || (op == "read_radio" && r.Type != "radio_sample") {
+			return errPluginRecord
+		}
+		if err := a.storePluginRecord(ctx, p, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type pluginHistoryItem struct {
+	Source string       `json:"source"`
+	Name   string       `json:"-"`
+	Record pluginRecord `json:"record"`
+}
+
+func (a *App) pluginHistory(ctx context.Context, from, to time.Time, limit int) ([]pluginHistoryItem, error) {
+	return a.recordHistory(ctx, from, to, limit, false)
+}
+func (a *App) recordHistory(ctx context.Context, from, to time.Time, limit int, eventsOnly bool) ([]pluginHistoryItem, error) {
+	query := `SELECT source,record FROM plugin_records WHERE observed_at BETWEEN ? AND ?`
+	if eventsOnly {
+		query += ` AND json_extract(record,'$.type')='device_event'`
+	}
+	rows, err := a.db.QueryContext(ctx, query+` ORDER BY observed_at DESC,rowid DESC LIMIT ?`, dbTime(from), dbTime(to), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pluginHistoryItem
+	for rows.Next() {
+		var item pluginHistoryItem
+		var raw string
+		if err := rows.Scan(&item.Source, &raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(raw), &item.Record); err != nil {
+			return nil, err
+		}
+		item.Name = a.deviceName(item.Source)
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+func (a *App) deviceHistoryFragment(w http.ResponseWriter, r *http.Request) {
+	items, err := a.pluginHistory(r.Context(), time.Time{}, time.Now().Add(time.Minute), 50)
+	if err != nil {
+		http.Error(w, "device history unavailable", 503)
+		return
+	}
+	a.render(w, "plugin-history.html", items)
+}
+func (r pluginRecord) Summary() string {
+	if r.Type == "device_event" {
+		return strings.TrimSpace(r.Event + " " + r.Message)
+	}
+	return r.sample().evidenceLine()
+}
+func zipPluginHistory(ctx context.Context, tx *sql.Tx, zw *zip.Writer, from, to string) error {
+	w, err := zw.Create("device-records.jsonl")
+	if err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT source,record FROM plugin_records WHERE observed_at>=? AND observed_at<? ORDER BY observed_at,rowid`, from, to)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	enc := json.NewEncoder(w)
+	for rows.Next() {
+		var source, raw string
+		if err := rows.Scan(&source, &raw); err != nil {
+			return err
+		}
+		if err := enc.Encode(map[string]any{"source": source, "record": json.RawMessage(raw)}); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}

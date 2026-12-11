@@ -22,7 +22,7 @@ type simSwitchState struct {
 }
 
 func (a *App) simStatusLoop(ctx context.Context) {
-	if a.teltonika == nil {
+	if !a.supportsDevice("read_modem_state") {
 		return
 	}
 	a.pollSIMStatus(ctx, time.Now())
@@ -39,10 +39,10 @@ func (a *App) simStatusLoop(ctx context.Context) {
 }
 
 func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
-	if a.teltonika == nil || ctx.Err() != nil {
+	if !a.supportsDevice("read_modem_state") || ctx.Err() != nil {
 		return
 	}
-	ctx, flush := collectTeltonikaDiagnostics(ctx, "sim_status", a.teltonika.recordDiagnostic)
+	ctx, flush := collectDeviceDiagnostics(ctx, "sim_status", a.recordDeviceDiagnostic)
 	defer flush()
 	if !a.recoveryActionMu.TryLock() {
 		return
@@ -54,26 +54,26 @@ func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
 	if s.Target == "" && now.Sub(s.AttemptedAt) < 30*time.Second {
 		return
 	}
-	readCtx, cancel := context.WithTimeout(ctx, 3*teltonikaHTTPTimeout)
+	readCtx, cancel := context.WithTimeout(ctx, 3*deviceTimeout)
 	defer cancel()
-	status, err := a.teltonika.recoveryStatus(readCtx)
+	status, err := a.device.recoveryStatus(readCtx)
 	s.AttemptedAt = now
 	if err != nil {
-		s.Error = "SIM status unavailable: " + teltonikaErrorCategory(err)
+		s.Error = "SIM status unavailable: " + deviceErrorCategory(err)
 	} else {
 		s.Status, s.CheckedAt, s.Error = status, now, ""
 	}
 	if s.Target != "" {
 		confirmed := false
 		if err == nil && status.ID == s.ModemID && status.SIM == s.Target {
-			cards, configErr := a.teltonika.simCards(readCtx, status.ID)
+			cards, configErr := a.device.simCards(readCtx, status.ID)
 			confirmed = configErr == nil && cards[int(s.Target[0]-'1')].Primary == "1"
 			if configErr == nil && !confirmed && !s.DefaultAttempted && status.SwitchSafe && now.Before(s.Deadline) {
 				s.DefaultAttempted = true
-				writeErr := a.teltonika.selectSIM(readCtx, cards[int(s.Target[0]-'1')], false)
+				writeErr := a.device.selectSIM(readCtx, cards[int(s.Target[0]-'1')], false)
 				s.Message = "SIM " + s.Target + " is active; verifying the default SIM setting."
 				if writeErr != nil {
-					s.DefaultError = "The default setting is unconfirmed: " + teltonikaErrorCategory(writeErr) + ". Check SIM configuration write permission on the router."
+					s.DefaultError = "The default setting is unconfirmed: " + deviceErrorCategory(writeErr) + ". Check SIM configuration write permission on the router."
 					s.Message = "SIM " + s.Target + " was observed active. " + s.DefaultError
 				}
 			}
@@ -106,10 +106,10 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	if target != "1" && target != "2" {
 		return errors.New("Choose SIM 1 or SIM 2.")
 	}
-	if a.teltonika == nil {
-		return errors.New("Teltonika is not configured.")
+	if !a.supportsDevice("read_modem_state", "read_sim_state", "set_default_sim") {
+		return errors.New("SIM switching is not configured.")
 	}
-	ctx, flush := collectTeltonikaDiagnostics(ctx, "manual_sim", a.teltonika.recordDiagnostic)
+	ctx, flush := collectDeviceDiagnostics(ctx, "manual_sim", a.recordDeviceDiagnostic)
 	defer flush()
 	if !a.recoveryActionMu.TryLock() {
 		return errors.New("A modem operation is already running. Retry shortly.")
@@ -121,18 +121,18 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	if pending {
 		return errors.New("A SIM switch is already being verified.")
 	}
-	last, err := latestRecoveryAttempt(ctx, a.db)
+	last, err := latestRecoveryAttempt(ctx, a.db, a.deviceID())
 	if err != nil {
 		return errors.New("Recovery state unavailable; switching is blocked.")
 	}
 	if last.ID != 0 && last.Outcome == "" {
 		return errors.New("Waiting for the previous modem recovery to finish.")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 4*teltonikaHTTPTimeout)
+	ctx, cancel := context.WithTimeout(ctx, 4*deviceTimeout)
 	defer cancel()
-	status, err := a.teltonika.recoveryStatus(ctx)
+	status, err := a.device.recoveryStatus(ctx)
 	if err != nil {
-		return fmt.Errorf("Cannot check the active SIM: %s.", teltonikaErrorCategory(err))
+		return fmt.Errorf("Cannot check the active SIM: %s.", deviceErrorCategory(err))
 	}
 	a.simMu.Lock()
 	a.sim.Status, a.sim.CheckedAt, a.sim.AttemptedAt, a.sim.Error = status, time.Now(), time.Now(), ""
@@ -140,9 +140,12 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	if !status.SwitchSafe {
 		return errSIMNotReady
 	}
-	cards, err := a.teltonika.simCards(ctx, status.ID)
+	if status.SIM != target && !a.supportsDevice("activate_sim") {
+		return errors.New("This device can only set the active SIM as default.")
+	}
+	cards, err := a.device.simCards(ctx, status.ID)
 	if err != nil {
-		return fmt.Errorf("Cannot read both SIM configurations: %s. Check router API read permissions.", teltonikaErrorCategory(err))
+		return fmt.Errorf("Cannot read both SIM configurations: %s. Check router API read permissions.", deviceErrorCategory(err))
 	}
 	card := cards[int(target[0]-'1')]
 	if status.SIM == target && card.Primary == "1" {
@@ -153,7 +156,7 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 		return nil
 	}
 	// Recheck after configuration lookup, especially before the non-idempotent cycle action.
-	current, err := a.teltonika.recoveryStatus(ctx)
+	current, err := a.device.recoveryStatus(ctx)
 	if err != nil || !current.SwitchSafe || current.ID != status.ID || current.SIM != status.SIM {
 		return errors.New("Modem state changed during the check. Refresh and retry.")
 	}
@@ -171,19 +174,19 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	a.recovery = recoveryMonitor{}
 	a.recoveryMu.Unlock()
 	// Once started, finish this bounded request even if the browser disconnects.
-	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), teltonikaHTTPTimeout)
-	err = a.teltonika.selectSIM(writeCtx, card, status.SIM != target)
+	writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), deviceTimeout)
+	err = a.device.selectSIM(writeCtx, card, status.SIM != target)
 	writeCancel()
 	if err != nil {
 		a.simMu.Lock()
-		a.sim.Message = "Switch request unconfirmed: " + teltonikaErrorCategory(err) + ". Checking router status; the command will not be repeated."
-		var httpErr teltonikaHTTPError
+		a.sim.Message = "Switch request unconfirmed: " + deviceErrorCategory(err) + ". Checking router status; the command will not be repeated."
+		var httpErr deviceHTTPError
 		if errors.As(err, &httpErr) && (httpErr == 401 || httpErr == 403) {
 			a.sim.Target = ""
 			a.sim.Message = "Switch denied. Router credentials need SIM configuration write and modem switch action permissions."
 		}
 		if a.sim.DefaultAttempted {
-			a.sim.DefaultError = "The default setting is unconfirmed: " + teltonikaErrorCategory(err) + ". Check SIM configuration write permission on the router."
+			a.sim.DefaultError = "The default setting is unconfirmed: " + deviceErrorCategory(err) + ". Check SIM configuration write permission on the router."
 			a.sim.Message = "SIM " + target + " was observed active. " + a.sim.DefaultError
 		}
 		a.simMu.Unlock()
@@ -219,9 +222,17 @@ func (a *App) writeSIM(w http.ResponseWriter, r *http.Request, actionError error
 	a.simMu.Unlock()
 	fresh := s.Error == "" && !s.CheckedAt.IsZero() && time.Since(s.CheckedAt) <= time.Minute
 	a.render(w, "sim.html", map[string]any{
-		"Configured": a.teltonika != nil, "State": s, "Compact": r.URL.Query().Get("compact") == "1",
-		"Fresh": fresh, "CanSwitch": fresh && s.Status.SwitchSafe && s.Target == "", "ActionError": actionError,
+		"Configured": a.device != nil, "State": s, "Compact": r.URL.Query().Get("compact") == "1",
+		"Fresh": fresh, "CanSwitch": a.supportsDevice("read_sim_state", "set_default_sim") && fresh && s.Status.SwitchSafe && s.Target == "", "ActionError": actionError,
 		"ClearWhenReady": errors.Is(actionError, errSIMNotReady),
 		"LegacyPanel":    r.Header.Get("HX-Target") == "sim-control",
 	})
+}
+
+type deviceSIMCard struct {
+	ID          string `json:"id"`
+	Modem       string `json:"modem"`
+	Position    string `json:"position"`
+	Primary     string `json:"primary"`
+	ESIMProfile string `json:"esim_profile"`
 }

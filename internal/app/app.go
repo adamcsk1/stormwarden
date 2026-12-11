@@ -53,7 +53,9 @@ type App struct {
 	smtpHealthMu       sync.RWMutex
 	smtpHealth         piHoleHealthStatus
 	modemMu            sync.Mutex
-	teltonika          *teltonikaClient
+	host               *App
+	devices            map[string]*App
+	device             deviceAdapter
 	lastModemAttempt   time.Time
 	teltonikaHealthMu  sync.RWMutex
 	teltonikaHealth    piHoleHealthStatus
@@ -147,6 +149,9 @@ func runConcurrentProbes(ctx context.Context, timeout time.Duration, probes []pr
 }
 
 func New(cfg Config, logger *slog.Logger) (*App, error) {
+	if cfg.managedDevice() == nil && cfg.TeltonikaURL != "" && cfg.TeltonikaPassword != "" {
+		cfg.Plugins = append(cfg.Plugins, legacyPlugin(cfg.TeltonikaURL, cfg.TeltonikaUser, cfg.TeltonikaPassword, cfg.TeltonikaInsecureSkipVerify, strings.HasPrefix(cfg.TeltonikaURL, "http:")))
+	}
 	db, err := openDB(cfg.DataPath)
 	if err != nil {
 		return nil, err
@@ -216,9 +221,39 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	if cfg.PiHoleAPIURL != "" {
 		a.piholeAPI = newPiHoleAPIClient(cfg.PiHoleAPIURL, cfg.PiHoleAPIPassword)
 	}
-	if cfg.teltonikaEnabled() {
-		a.teltonika = newTeltonikaClient(cfg)
-		a.teltonika.recordDiagnostic = a.recordTeltonikaDiagnostic
+	configured := cfg.Plugins
+	a.cfg.Plugins = nil
+	for _, spec := range configured {
+		instance := *spec
+		p := &instance
+		p.gate = make(chan struct{}, 1)
+		p.state, err = os.MkdirTemp("", "stormwarden-plugin-")
+		if err != nil {
+			a.Close()
+			return nil, err
+		}
+		a.cfg.Plugins = append(a.cfg.Plugins, p)
+		if err := p.prepareBundledScripts(); err != nil {
+			a.Close()
+			return nil, err
+		}
+	}
+	cfg = a.cfg
+	if p := cfg.managedDevice(); p != nil {
+		a.device = p
+		p.record = a.recordDeviceDiagnostic
+	}
+	a.devices = map[string]*App{}
+	for _, p := range cfg.Plugins {
+		if !p.Managed || p == cfg.managedDevice() {
+			continue
+		}
+		deviceConfig := cfg
+		deviceConfig.Plugins = []*devicePlugin{p}
+		deviceConfig.BaseHref = strings.TrimRight(cfg.BaseHref, "/") + "/devices/" + p.ID + "/"
+		device := &App{cfg: deviceConfig, host: a, db: db, logger: logger, sessions: a.sessions, startedAt: a.startedAt, device: p}
+		p.record = device.recordDeviceDiagnostic
+		a.devices[p.ID] = device
 	}
 	return a, nil
 }
@@ -250,7 +285,14 @@ func initializeAssetSettings(ctx context.Context, db *sql.DB, configuredDefault 
 	return value, nil
 }
 
-func (a *App) Close() error { return a.db.Close() }
+func (a *App) Close() error {
+	for _, p := range a.cfg.Plugins {
+		if p.state != "" {
+			os.RemoveAll(p.state)
+		}
+	}
+	return a.db.Close()
+}
 
 func (a *App) Annotate(note string) error {
 	return insertAnnotation(context.Background(), a.db, note)
@@ -273,6 +315,19 @@ func (a *App) clearRecordedData(ctx context.Context) error {
 }
 
 func (a *App) Start(ctx context.Context) {
+	for _, device := range a.devices {
+		go device.modemLoop(ctx)
+		go device.modemRecoveryLoop(ctx)
+		go device.simStatusLoop(ctx)
+	}
+	for _, p := range a.cfg.Plugins {
+		if !p.Managed && p.Scripts["read_radio"] != "" {
+			go a.pollPlugin(ctx, p, "read_radio")
+		}
+		if p.Scripts["read_events"] != "" {
+			go a.pollPlugin(ctx, p, "read_events")
+		}
+	}
 	go a.scheduler(ctx)
 	go a.assetScheduler(ctx)
 	go a.maintenance(ctx)
@@ -813,7 +868,7 @@ func (a *App) updateIncident(ctx context.Context, sample Sample) {
 }
 
 func (a *App) updateIncidents(ctx context.Context, issues []Sample, observed map[string]bool) {
-	ctx, flush := collectTeltonikaDiagnostics(ctx, "poll", a.recordTeltonikaDiagnostic)
+	ctx, flush := collectDeviceDiagnostics(ctx, "poll", a.recordDeviceDiagnostic)
 	defer flush()
 	a.incidentMu.Lock()
 	defer a.incidentMu.Unlock()

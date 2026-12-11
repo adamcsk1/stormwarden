@@ -1,0 +1,432 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	bundled "github.com/adamcsk1/stormwarden/examples/plugins"
+)
+
+const pluginLimit = 64 << 10
+
+type deviceAdapter interface {
+	fetch(context.Context) (ModemSample, error)
+	recoveryStatus(context.Context) (recoveryModemStatus, error)
+	simCards(context.Context, string) ([2]deviceSIMCard, error)
+	selectSIM(context.Context, deviceSIMCard, bool) error
+	restartConnection(context.Context, string) error
+}
+
+var pythonInterpreter = sync.OnceValues(func() (string, error) {
+	path, err := exec.LookPath("python3")
+	if err != nil {
+		path, err = exec.LookPath("python")
+	}
+	if err != nil {
+		return "", err
+	}
+	// Windows App Execution Aliases need the user's environment to locate Python.
+	if runtime.GOOS == "windows" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, path, "-I", "-S", "-c", "import sys; print(sys.executable)").Output()
+		if err != nil {
+			return "", err
+		}
+		path = strings.TrimSpace(string(out))
+		if !filepath.IsAbs(path) {
+			return "", errors.New("cannot locate Python executable")
+		}
+	}
+	return path, nil
+})
+
+type devicePlugin struct {
+	bundled      bool
+	record       func(deviceDiagnostic)
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Managed      bool              `json:"managed"`
+	Scripts      map[string]string `json:"scripts"`
+	TargetEnv    map[string]string `json:"target_env"`
+	PushTokenEnv string            `json:"push_token_env"`
+	token        [32]byte
+	env          []string
+	state        string
+	gate         chan struct{}
+}
+
+func strictJSON(raw []byte, target any) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(target); err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return errors.New("unexpected trailing data")
+	}
+	return nil
+}
+
+func loadDevicePlugins(path string) ([]*devicePlugin, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var plugins []*devicePlugin
+	if strictJSON(raw, &plugins) != nil {
+		return nil, errors.New("invalid plugin configuration")
+	}
+	ids := map[string]bool{}
+	tokens := map[[32]byte]bool{}
+	for _, p := range plugins {
+		if p == nil || !validRecoveryModemID(p.ID) || ids[p.ID] {
+			return nil, errors.New("invalid or duplicate plugin ID")
+		}
+		ids[p.ID] = true
+		if !p.Managed {
+			for op := range p.Scripts {
+				if op != "read_events" && op != "read_radio" {
+					return nil, errors.New("device controls require a managed instance")
+				}
+			}
+		}
+		if p.Name == "" {
+			p.Name = p.ID
+		}
+		if len(p.Name) > 100 || strings.ContainsAny(p.Name, "\r\n\x00") {
+			return nil, errors.New("invalid plugin name")
+		}
+		if len(p.Scripts) == 0 && p.PushTokenEnv == "" {
+			return nil, errors.New("plugin needs a script or push token")
+		}
+		for capability, script := range p.Scripts {
+			switch capability {
+			case "read_events", "read_radio", "read_sim_state", "read_modem_state", "activate_sim", "set_default_sim", "restart_connection":
+			default:
+				return nil, errors.New("unknown plugin capability")
+			}
+			if !filepath.IsAbs(script) {
+				return nil, errors.New("plugin script path must be absolute")
+			}
+			if info, err := os.Stat(script); err != nil || !info.Mode().IsRegular() {
+				return nil, errors.New("plugin script unavailable")
+			}
+		}
+		for key, variable := range p.TargetEnv {
+			switch key {
+			case "URL", "USERNAME", "PASSWORD", "TOKEN", "ALLOW_INSECURE_HTTP", "INSECURE_SKIP_VERIFY":
+			default:
+				return nil, errors.New("unknown plugin target setting")
+			}
+			value, ok := os.LookupEnv(variable)
+			if !ok {
+				return nil, errors.New("plugin target environment variable missing")
+			}
+			p.env = append(p.env, "STORMWARDEN_PLUGIN_TARGET_"+key+"="+value)
+		}
+		if p.PushTokenEnv != "" {
+			value := os.Getenv(p.PushTokenEnv)
+			p.token = sha256.Sum256([]byte(value))
+			if len(value) < 32 || tokens[p.token] {
+				return nil, errors.New("push tokens must be distinct and at least 32 bytes")
+			}
+			tokens[p.token] = true
+		}
+	}
+	return plugins, nil
+}
+
+type boundedOutput struct{ data bytes.Buffer }
+
+// Discard excess stderr without interfering with the plugin's exit status.
+type diagnosticOutput struct{ data bytes.Buffer }
+
+func (b *diagnosticOutput) Write(p []byte) (int, error) {
+	b.data.Write(p[:min(len(p), pluginLimit-b.data.Len())])
+	return len(p), nil
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if b.data.Len()+len(p) > pluginLimit {
+		return 0, errors.New("plugin output too large")
+	}
+	return b.data.Write(p)
+}
+
+func (p *devicePlugin) run(ctx context.Context, capability string, args any) ([]byte, error) {
+	script := p.Scripts[capability]
+	if script == "" {
+		return nil, errors.New("unsupported capability")
+	}
+	input, err := json.Marshal(map[string]any{"version": 1, "capability": capability, "arguments": args})
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	select {
+	case p.gate <- struct{}{}:
+		defer func() { <-p.gate }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	python, err := pythonInterpreter()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, python, "-B", script)
+	cmd.WaitDelay = time.Second
+	cmd.Env = append([]string{"PYTHONNOUSERSITE=1", "STORMWARDEN_PLUGIN_STATE_DIR=" + p.state}, p.env...)
+	cmd.Stdin = bytes.NewReader(input)
+	var output boundedOutput
+	cmd.Stdout = &output
+	var progress diagnosticOutput
+	cmd.Stderr = &progress
+	if err = cmd.Run(); err != nil {
+		lines := bytes.Split(progress.data.Bytes(), []byte("\n"))
+		for i := len(lines) - 2; i >= 0; i-- {
+			raw, ok := bytes.CutPrefix(lines[i], []byte("stormwarden-diagnostics:"))
+			var records []deviceDiagnostic
+			if ok && strictJSON(raw, &records) == nil && len(records) > 0 {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) && records[len(records)-1].Result == "request_failed" {
+					records[len(records)-1].Result = "timeout"
+				}
+				appendPluginDiagnostics(ctx, capability, records)
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("plugin invocation failed")
+	}
+	raw := output.data.Bytes()
+	var response struct {
+		Result      json.RawMessage    `json:"result"`
+		Error       string             `json:"error"`
+		Status      int                `json:"error_status"`
+		Diagnostics []deviceDiagnostic `json:"diagnostics"`
+	}
+	if strictJSON(raw, &response) != nil {
+		return raw, nil
+	}
+	appendPluginDiagnostics(ctx, capability, response.Diagnostics)
+	if response.Status >= 200 && response.Status <= 599 && response.Status != 200 {
+		return nil, deviceHTTPError(response.Status)
+	}
+	if response.Error == "timeout" {
+		return nil, context.DeadlineExceeded
+	}
+	if response.Error != "" {
+		return nil, errors.New("device request failed")
+	}
+	return response.Result, nil
+}
+
+func appendPluginDiagnostics(ctx context.Context, capability string, records []deviceDiagnostic) {
+	if attempt, ok := ctx.Value(deviceAttemptKey{}).(*deviceAttempt); ok {
+		for _, d := range records {
+			if !slices.Contains([]string{"login", capability}, d.Operation) || !slices.Contains([]string{"connection", "tcp_connect", "tls_handshake", "write_request", "response_headers", "response_body", "complete"}, d.Stage) || !slices.Contains([]string{"ok", "http_error", "request_failed", "timeout"}, d.Result) {
+				continue
+			}
+			d.Source = ""
+			d.Trigger, d.CreatedAt, d.TimeoutMS = attempt.trigger, time.Now().UTC(), 5000
+			d.LockWaitMS = float64(attempt.lockWait) / float64(time.Millisecond)
+			attempt.records = append(attempt.records, d)
+		}
+	}
+}
+
+func legacyPlugin(url, user, password string, skip, plain bool) *devicePlugin {
+	p := &devicePlugin{ID: "teltonika", Name: "Teltonika", Managed: true, bundled: true}
+	p.env = []string{"STORMWARDEN_PLUGIN_TARGET_URL=" + url, "STORMWARDEN_PLUGIN_TARGET_USERNAME=" + user, "STORMWARDEN_PLUGIN_TARGET_PASSWORD=" + password, "STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP=" + strconv.FormatBool(plain), "STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY=" + strconv.FormatBool(skip)}
+	return p
+}
+
+// Standalone binaries need no installation-relative path or trusted working directory.
+func (p *devicePlugin) prepareBundledScripts() error {
+	if !p.bundled {
+		return nil
+	}
+	dir := filepath.Join(p.state, "scripts")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	entries, err := bundled.Teltonika.ReadDir("teltonika")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		raw, err := bundled.Teltonika.ReadFile("teltonika/" + entry.Name())
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(filepath.Join(dir, entry.Name()), raw, 0600); err != nil {
+			return err
+		}
+	}
+	p.Scripts = map[string]string{}
+	for _, entry := range entries {
+		if entry.Name() != "device.py" {
+			p.Scripts[strings.TrimSuffix(entry.Name(), ".py")] = filepath.Join(dir, entry.Name())
+		}
+	}
+	return nil
+}
+
+func (c Config) managedDevice() *devicePlugin {
+	for _, p := range c.Plugins {
+		if p.Managed {
+			return p
+		}
+	}
+	return nil
+}
+func sourceID(ids []string) string {
+	if len(ids) > 0 && ids[0] != "" {
+		return ids[0]
+	}
+	return "teltonika"
+}
+func (a *App) deviceID() string {
+	if p := a.cfg.managedDevice(); p != nil {
+		return p.ID
+	}
+	return "teltonika"
+}
+func (a *App) DisplayName() string { return a.deviceName(a.deviceID()) }
+func (a *App) deviceName(id string) string {
+	for _, p := range a.cfg.Plugins {
+		if p.ID == id {
+			return p.Name
+		}
+	}
+	if id == "" || id == "teltonika" {
+		return "Teltonika"
+	}
+	return id
+}
+func (a *App) supportsDevice(ops ...string) bool {
+	if a.device == nil {
+		return false
+	}
+	if p := a.cfg.managedDevice(); p != nil {
+		for _, op := range ops {
+			if p.Scripts[op] == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *devicePlugin) fetch(ctx context.Context) (ModemSample, error) {
+	ctx, flush := collectDeviceDiagnostics(ctx, "poll", p.record)
+	defer flush()
+	raw, err := p.run(ctx, "read_radio", nil)
+	if err != nil {
+		return ModemSample{}, err
+	}
+	r, err := decodePluginRecord(raw, false)
+	if err != nil || r.Type != "radio_sample" {
+		return ModemSample{}, errPluginRecord
+	}
+	s := r.sample()
+	s.record = &r
+	s.Message = s.evidenceLine()
+	return s, nil
+}
+
+func (p *devicePlugin) recoveryStatus(ctx context.Context) (recoveryModemStatus, error) {
+	ctx, flush := collectDeviceDiagnostics(ctx, "recovery", p.record)
+	defer flush()
+	raw, err := p.run(ctx, "read_modem_state", nil)
+	if err != nil {
+		return recoveryModemStatus{}, err
+	}
+	var result struct {
+		ID, SIM         string
+		Safe, Connected bool
+		SwitchSafe      bool `json:"switch_safe"`
+		Radio           pluginRecord
+	}
+	if strictJSON(raw, &result) != nil || !validRecoveryModemID(result.ID) || ((result.Safe || result.SwitchSafe) && result.SIM != "1" && result.SIM != "2") {
+		return recoveryModemStatus{}, errPluginRecord
+	}
+	carrier := result.Radio.sample().CarrierNetwork()
+	return recoveryModemStatus{ID: result.ID, SIM: result.SIM, Safe: result.Safe, SwitchSafe: result.SwitchSafe, Connected: result.Connected, FiveG: carrier == "5G NR", Fallback: carrier == "LTE"}, nil
+}
+
+func (p *devicePlugin) simCards(ctx context.Context, id string) ([2]deviceSIMCard, error) {
+	raw, err := p.run(ctx, "read_sim_state", map[string]string{"modem": id})
+	if err != nil {
+		return [2]deviceSIMCard{}, err
+	}
+	var rows []struct {
+		ID      string `json:"id"`
+		Slot    int    `json:"slot"`
+		Default *bool  `json:"default"`
+	}
+	var cards [2]deviceSIMCard
+	if strictJSON(raw, &rows) != nil || len(rows) != 2 {
+		return cards, errors.New("expected two physical slots")
+	}
+	for _, row := range rows {
+		if row.Slot < 1 || row.Slot > 2 || row.Default == nil || !validRecoveryModemID(row.ID) || cards[row.Slot-1].ID != "" {
+			return cards, errPluginRecord
+		}
+		primary := "0"
+		if *row.Default {
+			primary = "1"
+		}
+		cards[row.Slot-1] = deviceSIMCard{ID: row.ID, Position: strconv.Itoa(row.Slot), Primary: primary, Modem: id}
+	}
+	if cards[0].Primary == cards[1].Primary || cards[0].ID == cards[1].ID {
+		return cards, errPluginRecord
+	}
+	return cards, nil
+}
+
+func (p *devicePlugin) command(ctx context.Context, op string, args any) error {
+	raw, err := p.run(ctx, op, args)
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Accepted bool `json:"accepted"`
+	}
+	if strictJSON(raw, &result) != nil || !result.Accepted {
+		return errors.New("unconfirmed command")
+	}
+	return nil
+}
+
+func (p *devicePlugin) selectSIM(ctx context.Context, card deviceSIMCard, activate bool) error {
+	op := "set_default_sim"
+	if activate {
+		op = "activate_sim"
+	}
+	return p.command(ctx, op, map[string]string{"modem": card.Modem, "id": card.ID, "slot": card.Position})
+}
+func (p *devicePlugin) restartConnection(ctx context.Context, id string) error {
+	ctx, flush := collectDeviceDiagnostics(ctx, "recovery", p.record)
+	defer flush()
+	return p.command(ctx, "restart_connection", map[string]string{"modem": id})
+}

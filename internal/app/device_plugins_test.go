@@ -1,0 +1,334 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func installTestDevice(t *testing.T, a *App, url string) *devicePlugin {
+	t.Helper()
+	p := legacyPlugin(url, "operator", "test", false, true)
+	p.state = t.TempDir()
+	if err := p.prepareBundledScripts(); err != nil {
+		t.Fatal(err)
+	}
+	p.gate = make(chan struct{}, 1)
+	a.cfg.Plugins = []*devicePlugin{p}
+	a.device = p
+	p.record = a.recordDeviceDiagnostic
+	return p
+}
+
+func TestDevicePluginSIMSwitch(t *testing.T) {
+	a, router := simTestApp(t)
+	installTestDevice(t, a, a.cfg.TeltonikaURL)
+	ctx := context.Background()
+	if err := a.startSIMSwitch(ctx, "2"); err != nil {
+		t.Fatal(err)
+	}
+	a.pollSIMStatus(ctx, time.Now())
+	a.pollSIMStatus(ctx, time.Now().Add(time.Second*5))
+	if a.sim.Target != "" || router.switches != 1 || router.defaults != 1 {
+		t.Fatalf("unverified SIM operation: %+v", a.sim)
+	}
+}
+
+func TestDevicePluginRadioAndRestart(t *testing.T) {
+	var logins, restarts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login":
+			logins.Add(1)
+			fmt.Fprint(w, `{"success":true,"data":{"token":"session","expires":300}}`)
+		case "/api/modems/status":
+			if r.Header.Get("Authorization") != "Bearer session" {
+				t.Error("missing session")
+			}
+			fmt.Fprint(w, `{"success":true,"data":[{"id":"modem1","active_sim":1,"data_conn_state":"Connected","rsrp":"-89 dBm","conntype":"5G (NSA)","band":"LTE B3","cell_info":[{"earfcn":1850,"pcid":315},{"nr-arfcn":427010,"pcid":218}]}]}`)
+		case "/api/modems/modem1/actions/restart_connection":
+			restarts.Add(1)
+			w.WriteHeader(401)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	a := newTestApp(t)
+	p := installTestDevice(t, a, srv.URL)
+	s, skip, err := a.takeModemSample(context.Background(), true)
+	if err != nil || skip || s.RSRP == nil || *s.RSRP != -89 || s.NRPCI != "218" || s.LTEPCI != "315" {
+		t.Fatalf("radio %+v, %v", s, err)
+	}
+	state, err := p.recoveryStatus(context.Background())
+	if err != nil || !state.FiveG || !state.Safe {
+		t.Fatalf("state %+v, %v", state, err)
+	}
+	if err = p.restartConnection(context.Background(), "modem1"); err == nil || restarts.Load() != 1 || logins.Load() != 1 {
+		t.Fatalf("restart %v, writes %d, logins %d", err, restarts.Load(), logins.Load())
+	}
+}
+
+func TestDevicePluginDeadlineRetainsDiagnostics(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/login" {
+			fmt.Fprint(w, `{"success":true,"data":{"token":"private-session","expires":300}}`)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	p := installTestDevice(t, newTestApp(t), srv.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	attempt := &deviceAttempt{trigger: "manual"}
+	ctx = context.WithValue(ctx, deviceAttemptKey{}, attempt)
+	_, err := p.run(ctx, "read_radio", nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	d := attempt.records
+	if len(d) != 2 || d[0].Operation != "login" || d[0].Result != "ok" || d[0].ElapsedMS <= 0 || d[1].Operation != "read_radio" || d[1].Stage != "response_headers" || d[1].Result != "timeout" {
+		t.Fatalf("incomplete deadline diagnostics: %+v", d)
+	}
+}
+
+func TestDevicePluginReadReauthAndDiagnosticPrivacy(t *testing.T) {
+	var logins, stats atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/login":
+			fmt.Fprintf(w, `{"success":true,"data":{"token":"private-session-%d","expires":300}}`, logins.Add(1))
+		case "/api/modems/status":
+			if stats.Add(1) == 1 {
+				w.WriteHeader(401)
+				return
+			}
+			fmt.Fprint(w, `{"success":true,"data":[{"rsrp":-95,"imsi":"private-subscriber"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	a := newTestApp(t)
+	p := installTestDevice(t, a, srv.URL)
+	// Refuse the unknown certificate until the instance explicitly opts out.
+	if _, _, err := a.takeModemSample(context.Background(), true); err == nil {
+		t.Fatal("accepted untrusted certificate")
+	}
+	p.env = append(p.env, "STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY=true")
+	if _, _, err := a.takeModemSample(context.Background(), true); err != nil || logins.Load() != 2 || stats.Load() != 2 {
+		t.Fatal("read retry", err, logins.Load(), stats.Load())
+	}
+	rows, err := a.db.Query("SELECT record FROM teltonika_diagnostics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(raw, "private-") || strings.Contains(raw, srv.URL) {
+			t.Fatal("sensitive diagnostic")
+		}
+		var d deviceDiagnostic
+		if err := json.Unmarshal([]byte(raw), &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.Operation == "login" && d.Stage == "complete" && d.TCPMS != nil && d.TLSMS != nil && d.FirstByteMS != nil {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil || !found {
+		t.Fatal("missing request timings", err)
+	}
+}
+
+func TestDevicePluginPushIsolation(t *testing.T) {
+	a := newTestApp(t)
+	a.cfg.BaseHref = "/monitor/"
+	token := strings.Repeat("x", 32)
+	a.cfg.Plugins = []*devicePlugin{{ID: "backup", Name: "Backup", PushTokenEnv: "BACKUP_TOKEN", token: sha256.Sum256([]byte(token))}}
+	handler := a.Handler()
+	send := func(bearer string, record pluginRecord) int {
+		raw, _ := json.Marshal(record)
+		req := httptest.NewRequest("POST", "/monitor/api/v1/plugin-records", strings.NewReader(string(raw)))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w.Code
+	}
+	value := -97.0
+	r := pluginRecord{Version: 1, Type: "radio_sample", ID: "reading-1", ObservedAt: time.Now().UTC(), radioFields: radioFields{RSRP: &value}}
+	if send("wrong", r) != 401 || send(token, r) != 204 || send(token, r) != 204 {
+		t.Fatal("authentication or retry failed")
+	}
+	conflict := r
+	conflict.Band = "B3"
+	if send(token, conflict) != 409 {
+		t.Fatal("conflicting retry accepted")
+	}
+	r.ID = "late"
+	r.ObservedAt = r.ObservedAt.Add(-time.Hour)
+	if send(token, r) != 204 {
+		t.Fatal("late observation rejected")
+	}
+	s, err := latestModemSample(context.Background(), a.db, "backup")
+	if err != nil || s == nil || !s.CreatedAt.After(r.ObservedAt) {
+		t.Fatal("stale reading replaced current reading")
+	}
+	var n int
+	if err := a.db.QueryRow("SELECT count(*) FROM modem_samples WHERE source='backup'").Scan(&n); err != nil || n != 2 {
+		t.Fatal("incorrect reading count", n, err)
+	}
+	r.Type = "activate_sim"
+	if send(token, r) != 400 {
+		t.Fatal("accepted command on push endpoint")
+	}
+}
+
+func TestExamplePushSender(t *testing.T) {
+	a := newTestApp(t)
+	a.cfg.BaseHref = "/storm/"
+	token := strings.Repeat("x", 32)
+	a.cfg.Plugins = []*devicePlugin{{ID: "router", PushTokenEnv: "TEST_TOKEN", token: sha256.Sum256([]byte(token))}}
+	srv := httptest.NewTLSServer(a.Handler())
+	defer srv.Close()
+	cert := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	python, err := pythonInterpreter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := time.Now().UTC().Format(time.RFC3339)
+	for range 2 {
+		cmd := exec.Command(python, "../../examples/plugins/push_event.py", srv.URL+"/storm/api/v1/plugin-records", "event-1", observed, "wan_failover", "Backup selected")
+		cmd.Env = []string{"SSL_CERT_FILE=" + cert, "STORMWARDEN_PUSH_TOKEN=" + token}
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sender failed: %v: %s", err, output)
+		}
+	}
+	items, err := a.pluginHistory(context.Background(), time.Time{}, time.Now(), 10)
+	if err != nil || len(items) != 1 || items[0].Source != "router" || items[0].Record.Event != "wan_failover" {
+		t.Fatal("event history", items, err)
+	}
+}
+
+func TestCustomDeviceScript(t *testing.T) {
+	path, err := filepath.Abs("testdata/device-plugin/read_radio.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(t.TempDir(), "status.json")
+	if err := os.WriteFile(data, []byte(`{"cell":{"signal_tenths":-910}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("APP_PASSWORD", "must-not-inherit")
+	p := &devicePlugin{Scripts: map[string]string{"read_radio": path}, env: []string{"STORMWARDEN_PLUGIN_TARGET_URL=" + data}, state: t.TempDir(), gate: make(chan struct{}, 1)}
+	s, err := p.fetch(context.Background())
+	if err != nil || s.RSRP == nil || *s.RSRP != -91 {
+		t.Fatal(s, err)
+	}
+}
+
+func TestDevicePluginUpgradeIsolation(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	created := dbTime(time.Now().Add(-time.Minute))
+	// Recreate the two pre-plugin table layouts, with an unfinished recovery.
+	for _, query := range []string{"DROP INDEX idx_modem_samples_source_time", "ALTER TABLE modem_samples DROP COLUMN source", "ALTER TABLE modem_recovery_attempts DROP COLUMN source"} {
+		if _, err := a.db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.db.Exec("INSERT INTO modem_recovery_attempts(created_at,reason,modem_id,sim) VALUES (?,'internet_outage','modem1','1')", created); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("INSERT INTO modem_samples(created_at,rsrp) VALUES (?,-90)", created); err != nil {
+		t.Fatal(err)
+	}
+	if err := setSetting(ctx, a.db, recoverySettingsKey, `{"enabled":true,"cooldown_minutes":60}`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := a.cfg
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Plugins = []*devicePlugin{{ID: "teltonika", Managed: true}, {ID: "second", Name: "Backup", Managed: true}}
+	b, err := New(cfg, a.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	s, err := latestModemSample(ctx, b.db, "teltonika")
+	if err != nil || s == nil || *s.RSRP != -90 {
+		t.Fatal("lost history", s, err)
+	}
+	v := b.modemRecoveryView(ctx)
+	if !v.Settings.Enabled || v.Last.ID == 0 || v.Last.Outcome != "" {
+		t.Fatal("lost recovery state", v)
+	}
+	v = b.devices["second"].modemRecoveryView(ctx)
+	if v.Settings.Enabled || v.Last.ID != 0 {
+		t.Fatal("second device inherited recovery state", v)
+	}
+	if err := b.clearRecordedData(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v = b.modemRecoveryView(ctx)
+	if v.Last.ID == 0 || !v.Settings.Enabled {
+		t.Fatal("clear reset recovery")
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Plugins = cfg.Plugins[1:]
+	replacement, err := New(cfg, a.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	replacement.runModemRecovery(ctx, time.Now().Add(recoveryObserveDelay))
+	last, err := latestRecoveryAttempt(ctx, replacement.db, "teltonika")
+	if err != nil || last.Outcome != "unverified" {
+		t.Fatal("removed device observation", last, err)
+	}
+}
+
+func TestLegacyConfigRunsBundledScripts(t *testing.T) {
+	a := newTestApp(t)
+	var count atomic.Int32
+	srv := stubTeltonika(t, &count)
+	defer srv.Close()
+	cfg := a.cfg
+	cfg.TeltonikaURL = srv.URL
+	cfg.TeltonikaUser = "test"
+	cfg.TeltonikaPassword = "test"
+	cfg.TeltonikaInsecureSkipVerify = true
+	b, err := New(cfg, a.logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	s, skip, err := b.takeModemSample(context.Background(), true)
+	if err != nil || skip || !s.hasRadio() || s.Source != "teltonika" {
+		t.Fatal("bundled migration", s, skip, err)
+	}
+}

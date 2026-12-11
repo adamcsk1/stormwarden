@@ -17,6 +17,7 @@ func TestRecoverySettingsBrowser(t *testing.T) {
 		t.Skip("CHROME_BIN is not set")
 	}
 	a, router := recoveryTestApp(t)
+	installTestDevice(t, a, a.cfg.TeltonikaURL)
 	ctx := context.Background()
 	if err := setSetting(ctx, a.db, recoverySettingsKey, `{"enabled":false,"cooldown_minutes":240}`); err != nil {
 		t.Fatal(err)

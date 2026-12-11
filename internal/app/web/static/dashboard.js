@@ -132,7 +132,7 @@
         const slot = button.value;
         const label = slot === state.dataset.simSlot ? `Set SIM ${slot} as default` : `Switch to SIM ${slot}`;
         if (button.textContent !== label) button.textContent = label;
-        const disabled = state.dataset.canSwitch !== 'true';
+        const disabled = state.dataset.canSwitch !== 'true' || (state.dataset.canActivate === 'false' && slot !== state.dataset.simSlot);
         if (button.disabled !== disabled) button.disabled = disabled;
       }
       return;

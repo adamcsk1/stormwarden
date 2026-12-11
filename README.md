@@ -183,6 +183,80 @@ Per category, not per poll (same cadence as elprotector):
 
 Gone → cadence resets after that alert was sent. An unsent alert is kept and sent once when SMTP works again; that mail names the problem time, not only the send time. No all-clear mail. A failed SMTP send does not advance the counter and does not stop probing. Failed attempts wait 15 minutes before retry. SMTP runs in the background with a 30s timeout so a dead WAN cannot stall health checks.
 
+## Device plugins: polling, push, and optional controls
+
+Stormwarden ships the Python [Teltonika plugin](examples/plugins/teltonika/) in the image. Existing `TELTONIKA_*` settings select it automatically. No configuration change is needed on upgrade. Existing samples, recovery settings, pending observations, and email belong to the stable source ID `teltonika`. Use that ID when explicitly configuring the same router. Give a replacement device a new ID so it cannot inherit another router's recovery policy.
+
+To use generic credential names with your current Teltonika, set `STORMWARDEN_PLUGINS_FILE=/opt/stormwarden/plugins/teltonika/devices.json`, `STORMWARDEN_PLUGIN_TARGET_URL`, and either `STORMWARDEN_PLUGIN_TARGET_USERNAME` and `STORMWARDEN_PLUGIN_TARGET_PASSWORD`, or `STORMWARDEN_PLUGIN_TARGET_TOKEN`. The [bundled configuration](examples/plugins/teltonika/devices.json) enables all six capabilities; automatic recovery still requires its separate opt-in. The Docker image includes Python. For a standalone binary, put Python 3.10 or later on `PATH`; legacy settings use the embedded copy of these scripts.
+
+To add another manufacturer without rebuilding, mount a directory of trusted scripts and a JSON configuration read-only, and pass the secrets needed by those instances to the container. For example, in `compose.override.yaml`:
+
+```yaml
+services:
+  stormwarden:
+    volumes:
+      - ./plugins:/plugins:ro
+    environment:
+      STORMWARDEN_PLUGINS_FILE: /plugins/devices.json
+      ROUTER_URL: ${ROUTER_URL:?set ROUTER_URL}
+      ROUTER_USER: ${ROUTER_USER:?set ROUTER_USER}
+      ROUTER_PASSWORD: ${ROUTER_PASSWORD:?set ROUTER_PASSWORD}
+      ROUTER_PUSH_SECRET: ${ROUTER_PUSH_SECRET:?set ROUTER_PUSH_SECRET}
+```
+
+`plugins/devices.json`, showing the bundled reader (replace its path with `/plugins/read_radio.py` for your own):
+
+```json
+[
+  {
+    "id": "home-router",
+    "name": "Home router",
+    "managed": true,
+    "scripts": {"read_radio": "/opt/stormwarden/plugins/teltonika/read_radio.py"},
+    "target_env": {"URL": "ROUTER_URL", "USERNAME": "ROUTER_USER", "PASSWORD": "ROUTER_PASSWORD"},
+    "push_token_env": "ROUTER_PUSH_SECRET"
+  }
+]
+```
+
+`target_env` maps settings to **environment variable names**, not secret values. Each script sees only its mapped `STORMWARDEN_PLUGIN_TARGET_URL`, `STORMWARDEN_PLUGIN_TARGET_USERNAME`, `STORMWARDEN_PLUGIN_TARGET_PASSWORD`, `STORMWARDEN_PLUGIN_TARGET_TOKEN`, `STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP`, or `STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY`, plus private runtime storage in `STORMWARDEN_PLUGIN_STATE_DIR`. The directory lasts for the service process lifetime. Scripts run as the service user; the environment filter is not a sandbox.
+
+Configure the router carrying the **Stormwarden host's route** as the first managed device. It supplies the main dashboard and WAN incident evidence and is the only router eligible for automatic connection recovery. Secondary devices can monitor carrier fallback, but cannot automatically restart: host traffic cannot distinguish an idle secondary 5G carrier from genuine fallback. Additional managed devices have their own diagnostics and SIM controls. An explicit managed device takes precedence over the implicit legacy configuration. Non-managed instances can poll radio readings or events, or receive pushes with no script. Records from every source appear in History and `device-records.jsonl`.
+
+Enabling monitoring on a secondary router does not authorize restarts if it later becomes primary. When upgrading from shared plugin settings, Stormwarden retains those settings as monitoring preferences regardless of device order. Enable automatic recovery explicitly on the intended primary router. Upgrades directly from the pre-plugin Teltonika database retain its existing recovery authorization.
+
+If the database already ran the earlier plugin migration, Stormwarden disables automatic restarts once because that migration did not reliably distinguish monitoring from restart consent. Monitoring preferences and cooldown durations are retained. Re-enable recovery on the intended primary after upgrading.
+
+Radio incident evidence is counted per source using observation time. Readings less than five minutes apart are retained but cannot advance the same poor or healthy streak twice. The reading, evidence state, and any incident change are committed together, so a failed write can be retried with the same record ID.
+
+### Write a script
+
+Stormwarden starts the configured Python script directly with a five-second deadline. Read one JSON request from stdin (`version`, `capability`, `arguments`); print one JSON result to stdout (64 KiB maximum). Exit nonzero on failure. Raw stderr is not published. Only configure capabilities the device supports:
+
+| Capability | Input and output |
+|---|---|
+| `read_radio` | Return one `radio_sample` as below. Omit unknown measurements. |
+| `read_events` | Return a `device_event` or an array of events with stable IDs; `[]` means no new events. Polled at startup and every five minutes. |
+| `read_modem_state` | Return `{ "id":"modem1", "sim":"1", "safe":true, "switch_safe":true, "connected":true, "radio":{"band":"B3","nr_arfcn":"427010"} }`. Report an error if modem identity is ambiguous. `safe` means ready for a connection restart; `switch_safe` means ready for manual switching. Report carrier evidence independently of advertised mode. |
+| `read_sim_state` | Given `{"modem":"modem1"}`, return two physical slots, e.g. `[{"id":"a","slot":1,"default":true},{"id":"b","slot":2,"default":false}]`. Reject ambiguous or unsupported layouts. |
+| `activate_sim`, `set_default_sim` | Given `{"modem":"modem1","id":"b","slot":"2"}`, perform only the requested operation. Return `{"accepted":true}` on acceptance. |
+| `restart_connection` | Given `{"modem":"modem1"}`, restart the mobile data connection and return `{"accepted":true}`. Never reboot the device or retry an ambiguous write. |
+
+For Teltonika, each supported capability has a matching `/opt/stormwarden/plugins/teltonika/<capability>.py` entry point. The adapter handles login and session reuse. Stormwarden handles action serialization, confirmation, observation, recovery cooldown, and notifications. Configure `read_modem_state` and `restart_connection` for guarded recovery; add `read_sim_state`, `activate_sim`, and `set_default_sim` for manual switching.
+
+### Record format and push
+
+```json
+{"version":1,"type":"radio_sample","id":"reading-481","observed_at":"2026-12-11T09:00:00Z","rsrp_dbm":-97,"sinr_db":12}
+```
+```json
+{"version":1,"type":"device_event","id":"failover-481","observed_at":"2026-12-11T09:01:00Z","event":"wan_failover","message":"Switched to cellular backup"}
+```
+
+Radio fields: `rssi_dbm`, `rsrp_dbm`, `rsrq_db`, `sinr_db`, `rscp_dbm`, `ecio_db`, `band`, `ca_bands` (`+`-separated), `ca_count`, `operator`, `network_type`, `cell_id`, `tac`, `lte_pci`, `nr_pci`, `earfcn`, `nr_arfcn`, `mcc`, `mnc`. Signal measurements are numbers; cell identifiers and channel numbers are strings. Do not include raw API responses, credentials, or SIM PINs.
+
+Send one record via HTTPS `POST <BASE_HREF>/api/v1/plugin-records` with `Authorization: Bearer <instance token>`. Tokens must be distinct and at least 32 bytes. Keep the sender's token in `STORMWARDEN_PUSH_TOKEN`, separate from router credentials. Source comes from authentication. A `204` acknowledges durable storage; retry the identical ID and payload after a network error. A conflicting payload returns `409`. Deduplication follows raw data retention. Push accepts observations only. See [`examples/plugins/push_event.py`](examples/plugins/push_event.py) for a runnable sender.
+
 ## Teltonika mobile radio
 
 Optional. Stormwarden polls RutOS Web API (`POST /api/login`, `GET /api/modems/status`) every 5 minutes for RSSI, RSRP, RSRQ, SINR, band, cell, operator, and carrier aggregation. Opening a WAN/DNS incident also fetches once, unless a poll already ran in that 5-minute window. One in-flight request, 5s timeout. Failures are logged and never change probe severity.

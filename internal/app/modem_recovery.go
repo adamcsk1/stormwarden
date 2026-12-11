@@ -34,9 +34,76 @@ func (s recoverySettings) valid() bool {
 	return false
 }
 
-func loadRecoverySettings(ctx context.Context, db *sql.DB) (recoverySettings, error) {
+func sourceRecoveryKey(ids []string) string {
+	if id := sourceID(ids); id != "teltonika" {
+		return recoverySettingsKey + ":" + id
+	}
+	return recoverySettingsKey
+}
+func loadRecoverySettings(ctx context.Context, db *sql.DB, source ...string) (recoverySettings, error) {
+	return readRecoverySettings(ctx, db, sourceRecoveryKey(source))
+}
+
+func (a *App) recoveryPolicyKey() string {
+	if a.host != nil {
+		return "carrier_monitoring:" + a.deviceID()
+	}
+	return sourceRecoveryKey([]string{a.deviceID()})
+}
+
+// Older plugin configurations shared one setting for monitoring and restarts.
+// Only the pre-plugin schema proves that modem_recovery authorized restarts.
+func migrateCarrierMonitoring(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		return err
+	}
+	result, err := tx.Exec(`INSERT OR IGNORE INTO settings(key,value) VALUES('carrier_monitoring_migrated','2')`)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 0 {
+		_, err = tx.Exec(`UPDATE settings
+			SET key='carrier_monitoring:' || CASE WHEN key='modem_recovery' THEN 'teltonika' ELSE substr(key,length('modem_recovery:')+1) END
+			WHERE key GLOB 'modem_recovery:*' OR (key='modem_recovery' AND EXISTS (
+				SELECT 1 FROM sqlite_schema WHERE type='table' AND name='plugin_records'
+			))`)
+		if err != nil {
+			return err
+		}
+	} else {
+		// Version 1 could keep a monitoring-only grant as restart authorization.
+		// Its records cannot distinguish that grant from a later explicit opt-in.
+		result, err := tx.Exec(`UPDATE settings SET value='2' WHERE key='carrier_monitoring_migrated' AND value='1'`)
+		if err != nil {
+			return err
+		}
+		repaired, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if repaired != 0 {
+			_, err = tx.Exec(`UPDATE settings SET value=json_set(value,'$.enabled',json('false'))
+				WHERE (key='modem_recovery' OR key GLOB 'modem_recovery:*') AND json_valid(value)`)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func readRecoverySettings(ctx context.Context, db *sql.DB, key string) (recoverySettings, error) {
 	s := recoverySettings{CooldownMinutes: 240}
-	raw, err := setting(ctx, db, recoverySettingsKey)
+	raw, err := setting(ctx, db, key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s, nil
 	}
@@ -108,6 +175,9 @@ func (a *App) recoveryNetworkState(samples []Sample) string {
 }
 
 func (a *App) observeRecoveryNetwork(samples []Sample, now time.Time) {
+	if a.host != nil {
+		return
+	} // Host probes only measure the primary managed router's route.
 	state := a.recoveryNetworkState(samples)
 	a.recoveryMu.Lock()
 	defer a.recoveryMu.Unlock()
@@ -134,7 +204,7 @@ func (a *App) observeRecoveryModem(s recoveryModemStatus, err error, now time.Ti
 	if err != nil {
 		m.FallbackSince = time.Time{}
 		m.OutageSince = time.Time{}
-		m.Message = "Teltonika unavailable: " + teltonikaErrorCategory(err)
+		m.Message = a.DisplayName() + " unavailable: " + deviceErrorCategory(err)
 		return
 	}
 	if !s.Safe || m.ModemID != s.ID || m.SIM != s.SIM || now.Sub(m.LastModem) > 2*recoveryStatusInterval {
@@ -164,10 +234,10 @@ func (a *App) recoveryReason(now time.Time) string {
 	a.recoveryMu.Lock()
 	defer a.recoveryMu.Unlock()
 	m := a.recovery
-	if now.Sub(m.LastNetwork) > recoveryNetworkFreshness {
+	if a.host == nil && now.Sub(m.LastNetwork) > recoveryNetworkFreshness {
 		return ""
 	}
-	if m.Network == "outage" && !m.OutageSince.IsZero() && now.Sub(m.OutageSince) >= recoveryOutageDelay {
+	if a.host == nil && m.Network == "outage" && !m.OutageSince.IsZero() && now.Sub(m.OutageSince) >= recoveryOutageDelay {
 		return "internet_outage"
 	}
 	if !m.FallbackSince.IsZero() && now.Sub(m.FallbackSince) >= recoveryFallbackDelay {
@@ -184,10 +254,10 @@ type recoveryAttempt struct {
 	ModemID, SIM                   string
 }
 
-func latestRecoveryAttempt(ctx context.Context, db *sql.DB) (recoveryAttempt, error) {
+func latestRecoveryAttempt(ctx context.Context, db *sql.DB, source ...string) (recoveryAttempt, error) {
 	var event recoveryAttempt
 	var created, observed string
-	err := db.QueryRowContext(ctx, `SELECT id, created_at, reason, command_result, outcome, observed_at, modem_id, sim FROM modem_recovery_attempts ORDER BY id DESC LIMIT 1`).Scan(&event.ID, &created, &event.Reason, &event.CommandResult, &event.Outcome, &observed, &event.ModemID, &event.SIM)
+	err := db.QueryRowContext(ctx, `SELECT id, created_at, reason, command_result, outcome, observed_at, modem_id, sim FROM modem_recovery_attempts WHERE source=? ORDER BY id DESC LIMIT 1`, sourceID(source)).Scan(&event.ID, &created, &event.Reason, &event.CommandResult, &event.Outcome, &observed, &event.ModemID, &event.SIM)
 	if errors.Is(err, sql.ErrNoRows) {
 		return event, nil
 	}
@@ -220,19 +290,36 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 		return
 	}
 	defer a.recoveryActionMu.Unlock()
+	// A removed device can no longer be observed. Finish its pending notification
+	// without treating a different router as evidence or issuing another command.
+	if a.host == nil {
+		ids := []string{a.deviceID()}
+		for id := range a.devices {
+			ids = append(ids, id)
+		}
+		sources, _ := json.Marshal(ids)
+		result, err := a.db.ExecContext(ctx, `UPDATE modem_recovery_attempts SET outcome='unverified',observed_at=? WHERE outcome='' AND created_at<=? AND source NOT IN (SELECT value FROM json_each(?))`, dbTime(now), dbTime(now.Add(-recoveryObserveDelay)), string(sources))
+		if err != nil {
+			a.logger.Error("removed device recovery lookup failed")
+			return
+		}
+		if n, _ := result.RowsAffected(); n > 0 {
+			a.queueMail()
+		}
+	}
 	a.simMu.Lock()
 	switching := a.sim.Target != ""
 	a.simMu.Unlock()
 	if switching {
 		return
 	}
-	last, err := latestRecoveryAttempt(ctx, a.db)
+	last, err := latestRecoveryAttempt(ctx, a.db, a.deviceID())
 	if err != nil {
 		a.logger.Error("modem recovery state unavailable")
 		return
 	}
 	observing := last.ID != 0 && last.Outcome == ""
-	settings, settingsErr := loadRecoverySettings(ctx, a.db)
+	settings, settingsErr := readRecoverySettings(ctx, a.db, a.recoveryPolicyKey())
 	if settingsErr != nil {
 		a.logger.Error("modem recovery settings invalid")
 		if !observing {
@@ -249,10 +336,10 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 		return
 	}
 	var status recoveryModemStatus
-	statusErr := errors.New("Teltonika not configured")
-	if a.teltonika != nil {
-		statusCtx, cancel := context.WithTimeout(ctx, teltonikaHTTPTimeout)
-		status, statusErr = a.teltonika.recoveryStatus(statusCtx)
+	statusErr := errors.New("device not configured")
+	if a.device != nil {
+		statusCtx, cancel := context.WithTimeout(ctx, deviceTimeout)
+		status, statusErr = a.device.recoveryStatus(statusCtx)
 		cancel()
 	}
 	a.observeRecoveryModem(status, statusErr, now)
@@ -262,9 +349,10 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 			m := a.recovery
 			a.recoveryMu.Unlock()
 			outcome := "not_recovered"
-			if statusErr != nil || !status.Safe || status.ID != last.ModemID || status.SIM != last.SIM || now.Sub(m.LastNetwork) > recoveryNetworkFreshness || m.Network == "unknown" || (last.Reason == "5g_fallback" && !status.FiveG && !status.Fallback) {
+			needsNetwork := a.host == nil || last.Reason == "internet_outage"
+			if statusErr != nil || !status.Safe || status.ID != last.ModemID || status.SIM != last.SIM || (needsNetwork && (now.Sub(m.LastNetwork) > recoveryNetworkFreshness || m.Network == "unknown")) || (last.Reason == "5g_fallback" && !status.FiveG && !status.Fallback) {
 				outcome = "unverified"
-			} else if m.Network == "healthy" && status.Connected && (last.Reason != "5g_fallback" || status.FiveG) {
+			} else if (!needsNetwork || m.Network == "healthy") && status.Connected && (last.Reason != "5g_fallback" || status.FiveG) {
 				outcome = "recovered"
 			}
 			if _, err := a.db.ExecContext(ctx, `UPDATE modem_recovery_attempts SET outcome=?, observed_at=? WHERE id=? AND outcome=''`, outcome, dbTime(now), last.ID); err != nil {
@@ -274,7 +362,8 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 		}
 		return
 	}
-	if settingsErr != nil || !settings.Enabled || statusErr != nil || !status.Safe {
+	// Host traffic cannot wake an idle NSA carrier on a secondary router.
+	if a.host != nil || settingsErr != nil || !settings.Enabled || statusErr != nil || !status.Safe || !a.supportsDevice("restart_connection") {
 		return
 	}
 	if last.ID != 0 && now.Sub(last.CreatedAt) < time.Duration(settings.CooldownMinutes)*time.Minute {
@@ -297,8 +386,8 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 		return
 	}
 	// Traffic can wake an idle NSA carrier. Recheck the same modem and SIM afterwards.
-	statusCtx, cancel := context.WithTimeout(ctx, teltonikaHTTPTimeout)
-	confirmed, err := a.teltonika.recoveryStatus(statusCtx)
+	statusCtx, cancel := context.WithTimeout(ctx, deviceTimeout)
+	confirmed, err := a.device.recoveryStatus(statusCtx)
 	cancel()
 	a.observeRecoveryModem(confirmed, err, now)
 	if err != nil || !confirmed.Safe || confirmed.ID != status.ID || confirmed.SIM != status.SIM || (reason == "5g_fallback" && !confirmed.Fallback) {
@@ -311,7 +400,7 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 		return
 	}
 	// Persist intent before the write. Failed or ambiguous commands consume the cooldown too.
-	result, err := a.db.ExecContext(ctx, `INSERT INTO modem_recovery_attempts(created_at, reason, modem_id, sim) VALUES (?, ?, ?, ?)`, dbTime(now), reason, confirmed.ID, confirmed.SIM)
+	result, err := a.db.ExecContext(ctx, `INSERT INTO modem_recovery_attempts(created_at, reason, modem_id, sim,source) VALUES (?, ?, ?, ?,?)`, dbTime(now), reason, confirmed.ID, confirmed.SIM, a.deviceID())
 	if err != nil {
 		a.logger.Error("modem recovery intent save failed; restart blocked")
 		return
@@ -320,12 +409,12 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 	if err != nil {
 		return
 	}
-	commandCtx, cancel := context.WithTimeout(ctx, teltonikaHTTPTimeout)
-	err = a.teltonika.restartConnection(commandCtx, confirmed.ID)
+	commandCtx, cancel := context.WithTimeout(ctx, deviceTimeout)
+	err = a.device.restartConnection(commandCtx, confirmed.ID)
 	cancel()
 	commandResult := "accepted"
 	if err != nil {
-		commandResult = teltonikaErrorCategory(err)
+		commandResult = deviceErrorCategory(err)
 	}
 	saveCtx, saveCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer saveCancel()
@@ -353,8 +442,8 @@ func (a *App) sendRecoveryMail(ctx context.Context, now time.Time) {
 		return
 	}
 	var event recoveryAttempt
-	var created, observed string
-	err := a.db.QueryRowContext(ctx, `SELECT id, created_at, reason, command_result, outcome, observed_at FROM modem_recovery_attempts WHERE outcome<>'' AND mailed_at='' AND (last_mail_attempt='' OR last_mail_attempt<=?) ORDER BY id LIMIT 1`, dbTime(now.Add(-time.Duration(mailRetrySecs)*time.Second))).Scan(&event.ID, &created, &event.Reason, &event.CommandResult, &event.Outcome, &observed)
+	var created, observed, source string
+	err := a.db.QueryRowContext(ctx, `SELECT id, created_at, reason, command_result, outcome, observed_at,source FROM modem_recovery_attempts WHERE outcome<>'' AND mailed_at='' AND (last_mail_attempt='' OR last_mail_attempt<=?) ORDER BY id LIMIT 1`, dbTime(now.Add(-time.Duration(mailRetrySecs)*time.Second))).Scan(&event.ID, &created, &event.Reason, &event.CommandResult, &event.Outcome, &observed, &source)
 	if errors.Is(err, sql.ErrNoRows) {
 		return
 	}
@@ -370,19 +459,19 @@ func (a *App) sendRecoveryMail(ctx context.Context, now time.Time) {
 		return
 	}
 	nextAllowed := "unavailable (recovery settings invalid)"
-	if settings, err := loadRecoverySettings(ctx, a.db); err == nil {
+	if settings, err := loadRecoverySettings(ctx, a.db, source); err == nil {
 		nextAllowed = started.Add(time.Duration(settings.CooldownMinutes) * time.Minute).UTC().Format(mailTimeLayout)
 	}
 	observedAt, err := parseDBTime(observed)
 	if err != nil {
 		observedAt = now
 	}
-	body := fmt.Sprintf("Stormwarden attempted a Teltonika mobile connection restart.\n\nAttempt time: %s\nReason: %s\nRestart request: %s\nObservation time: %s\nObserved outcome: %s\nNext eligible attempt: %s\n\nThis was a connection restart, not a router reboot. Recovery is observed, not proof that the restart caused it.\n", started.UTC().Format(mailTimeLayout), event.Reason, event.CommandResult, observedAt.UTC().Format(mailTimeLayout), event.Outcome, nextAllowed)
+	body := fmt.Sprintf("Stormwarden attempted a %s mobile connection restart.\n\nAttempt time: %s\nReason: %s\nRestart request: %s\nObservation time: %s\nObserved outcome: %s\nNext eligible attempt: %s\n\nThis was a connection restart, not a router reboot. Recovery is observed, not proof that the restart caused it.\n", a.deviceName(source), started.UTC().Format(mailTimeLayout), event.Reason, event.CommandResult, observedAt.UTC().Format(mailTimeLayout), event.Outcome, nextAllowed)
 	send := a.sendMail
 	if send == nil {
 		send = func(subject, body string) error { return sendSMTP(ctx, a.cfg, subject, body) }
 	}
-	if err := send("[stormwarden] Teltonika connection recovery", body); err != nil {
+	if err := send("[stormwarden] "+a.deviceName(source)+" connection recovery", body); err != nil {
 		a.logger.Error("modem recovery email failed")
 		return
 	}
@@ -395,6 +484,7 @@ func (a *App) sendRecoveryMail(ctx context.Context, now time.Time) {
 }
 
 type recoveryView struct {
+	CarrierOnly           bool
 	Visible               bool
 	Settings              recoverySettings
 	SettingsKnown         bool
@@ -417,25 +507,30 @@ func (v *recoveryView) setRecoveryTiming(m recoveryMonitor, configured bool, now
 	case !v.Settings.Enabled:
 		v.RestartStatus = "Automatic recovery is disabled; no restart is pending."
 	case !configured:
-		v.RestartStatus = "Teltonika is not configured; automatic restart is blocked."
+		v.RestartStatus = "Device recovery is not configured; automatic restart is blocked."
 	case v.Last.ID != 0 && v.Last.Outcome == "":
 		v.RestartStatus = "Observing the previous restart; no new restart is pending."
 	case m.LastCheck.IsZero():
 		v.RestartStatus = "Waiting for the first recovery check."
 	case !m.ModemSafe || m.LastModem.IsZero() || now.Sub(m.LastCheck) > 2*recoveryStatusInterval || now.Sub(m.LastModem) > 2*recoveryStatusInterval:
 		v.RestartStatus = "Modem status unavailable, stale, or unsafe; automatic restart is blocked."
-	case m.LastNetwork.IsZero() || now.Sub(m.LastNetwork) > recoveryNetworkFreshness:
+	case !v.CarrierOnly && (m.LastNetwork.IsZero() || now.Sub(m.LastNetwork) > recoveryNetworkFreshness):
 		v.RestartStatus = "Waiting for fresh network checks; automatic restart is blocked."
 	default:
 		if !m.FallbackSince.IsZero() {
 			v.Degradation, v.DetectedAt = "5G fallback", m.FallbackSince
 			v.RestartAt = m.FallbackSince.Add(recoveryFallbackDelay)
 		}
-		if m.Network == "outage" && !m.OutageSince.IsZero() {
+		if !v.CarrierOnly && m.Network == "outage" && !m.OutageSince.IsZero() {
 			outageAt := m.OutageSince.Add(recoveryOutageDelay)
 			if v.RestartAt.IsZero() || outageAt.Before(v.RestartAt) || !now.Before(outageAt) {
 				v.Degradation, v.DetectedAt, v.RestartAt = "Internet loss", m.OutageSince, outageAt
 			}
+		}
+		if v.CarrierOnly {
+			v.RestartAt = time.Time{}
+			v.RestartStatus = "Monitoring only: automatic restart requires a traffic check through this device."
+			return
 		}
 		if v.RestartAt.IsZero() {
 			v.RestartStatus = "No active degradation; no restart is pending."
@@ -454,19 +549,23 @@ func (v *recoveryView) setRecoveryTiming(m recoveryMonitor, configured bool, now
 	}
 }
 
+func (a *App) supportsRecoveryMonitoring() bool {
+	return a.supportsDevice("read_modem_state") && (a.host != nil || a.supportsDevice("restart_connection"))
+}
+
 func (a *App) modemRecoveryView(ctx context.Context) recoveryView {
-	v := recoveryView{SMTPEnabled: a.cfg.smtpEnabled()}
+	v := recoveryView{SMTPEnabled: a.cfg.smtpEnabled(), CarrierOnly: a.host != nil}
 	if s, ok := ctx.Value(sessionContextKey).(session); ok {
 		v.CSRF = s.CSRF
 	}
 	var err error
-	v.Settings, err = loadRecoverySettings(ctx, a.db)
+	v.Settings, err = readRecoverySettings(ctx, a.db, a.recoveryPolicyKey())
 	v.SettingsKnown = err == nil
 	v.FormSettings = v.Settings
 	if err != nil {
 		v.Error = "Recovery settings unavailable; automatic restart is blocked."
 	}
-	v.Last, err = latestRecoveryAttempt(ctx, a.db)
+	v.Last, err = latestRecoveryAttempt(ctx, a.db, a.deviceID())
 	if err != nil {
 		v.Error = "Recovery state unavailable; automatic restart is blocked."
 	}
@@ -474,12 +573,12 @@ func (a *App) modemRecoveryView(ctx context.Context) recoveryView {
 	m := a.recovery
 	a.recoveryMu.Unlock()
 	v.Message = m.Message
-	sample, _ := latestModemSample(ctx, a.db)
-	v.Visible = a.teltonika != nil && (!m.LastModem.IsZero() || sample != nil || v.Settings.Enabled || v.Last.ID != 0)
+	sample, _ := latestModemSample(ctx, a.db, a.deviceID())
+	v.Visible = a.supportsRecoveryMonitoring() && (v.CarrierOnly || !m.LastModem.IsZero() || sample != nil || v.Settings.Enabled || v.Last.ID != 0)
 	if v.SettingsKnown && v.Last.ID != 0 {
 		v.NextAllowed = v.Last.CreatedAt.Add(time.Duration(v.Settings.CooldownMinutes) * time.Minute)
 	}
-	v.setRecoveryTiming(m, a.teltonika != nil, time.Now())
+	v.setRecoveryTiming(m, a.device != nil, time.Now())
 	return v
 }
 
@@ -507,20 +606,20 @@ func (a *App) saveModemRecovery(w http.ResponseWriter, r *http.Request) {
 	a.recoveryActionMu.Lock()
 	defer a.recoveryActionMu.Unlock()
 	if s.Enabled {
-		if a.teltonika == nil {
-			a.recoverySaveError(w, r, s, "Teltonika is not configured. Changes were not saved.", http.StatusBadRequest)
+		if !a.supportsRecoveryMonitoring() {
+			a.recoverySaveError(w, r, s, "Connection recovery is not configured for this device. Changes were not saved.", http.StatusBadRequest)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), teltonikaHTTPTimeout)
-		_, err := a.teltonika.recoveryStatus(ctx)
+		ctx, cancel := context.WithTimeout(r.Context(), deviceTimeout)
+		_, err := a.device.recoveryStatus(ctx)
 		cancel()
 		if err != nil {
-			a.recoverySaveError(w, r, s, "Could not verify the Teltonika connection. Changes were not saved; check the connection and retry.", http.StatusBadRequest)
+			a.recoverySaveError(w, r, s, "Could not verify the "+a.DisplayName()+" connection. Changes were not saved; check the connection and retry.", http.StatusBadRequest)
 			return
 		}
 	}
 	raw, _ := json.Marshal(s)
-	if err := setSetting(r.Context(), a.db, recoverySettingsKey, string(raw)); err != nil {
+	if err := setSetting(r.Context(), a.db, a.recoveryPolicyKey(), string(raw)); err != nil {
 		a.recoverySaveError(w, r, s, "Could not save recovery settings. Changes were not saved; retry when storage is available.", http.StatusInternalServerError)
 		return
 	}
@@ -544,4 +643,22 @@ func (a *App) recoverySaveError(w http.ResponseWriter, r *http.Request, draft re
 		v.FormSettings.CooldownMinutes = v.Settings.CooldownMinutes
 	}
 	a.render(w, "modem-recovery.html", v)
+}
+
+type recoveryModemStatus struct {
+	ID, SIM                          string
+	Safe, Connected, FiveG, Fallback bool
+	SwitchSafe                       bool
+}
+
+func validRecoveryModemID(id string) bool {
+	if id == "" || len(id) > 64 || id == "." || id == ".." {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
 }

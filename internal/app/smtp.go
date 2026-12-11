@@ -444,6 +444,10 @@ func (a *App) sendTestMail() error {
 }
 
 func (a *App) queueMail() {
+	if a.host != nil {
+		a.host.queueMail()
+		return
+	}
 	if !a.cfg.smtpEnabled() {
 		return
 	}
