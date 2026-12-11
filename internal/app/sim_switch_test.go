@@ -42,7 +42,7 @@ func simTestApp(t *testing.T) (*App, *simTestRouter) {
 				http.Error(w, "unavailable", 503)
 				return
 			}
-			fmt.Fprintf(w, `{"success":true,"data":[{"id":"1-1.4","active_sim":%q,"data_conn_state":%q,"mobile_stage":%d}]}`, router.active, router.connection, router.stage)
+			fmt.Fprintf(w, `{"success":true,"data":[{"id":"1-1.4","imei":"123456789012345","active_sim":%q,"data_conn_state":%q,"mobile_stage":%d}]}`, router.active, router.connection, router.stage)
 		case r.URL.Path == "/api/sim_cards/config":
 			if router.configFailed {
 				http.Error(w, "denied", 403)

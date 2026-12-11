@@ -476,6 +476,9 @@ func (a *App) sendDueMail(ctx context.Context, now time.Time) {
 		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mailSMTPTimeout+5*time.Second)
 		defer cancel()
 		a.sendRecoveryMail(recoveryCtx, now)
+		simCtx, done := context.WithTimeout(context.WithoutCancel(ctx), mailSMTPTimeout+5*time.Second)
+		defer done()
+		a.sendSIMMail(simCtx, now)
 	}()
 	incidents, err := activeIncidents(ctx, a.db)
 	if err != nil {

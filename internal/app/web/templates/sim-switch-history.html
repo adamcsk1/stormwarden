@@ -1,0 +1,6 @@
+{{define "sim-switch-history.html"}}
+{{if .}}<ol>{{range .}}<li>
+  <time>{{.Time}}</time> · {{.Source}} · {{.Kind}} #{{.ID}}{{if .Parent}} (return trial #{{.Parent}}){{end}}:
+  SIM {{.Previous}} to SIM {{.Target}}. {{.Reason}}. {{if .Finished}}{{.Outcome}}{{else}}Verification pending.{{end}}
+</li>{{end}}</ol>{{else}}<p>No SIM switches recorded.</p>{{end}}
+{{end}}

@@ -98,7 +98,7 @@ const recoveryBrowserScript = `
       assert(Math.abs(box.left - label.getBoundingClientRect().left) < 1, 'Checkbox is not left-aligned at width ' + width);
       assert(firstLetter.left > box.right && box.top < firstLetter.bottom && box.bottom > firstLetter.top, 'Checkbox is not beside its label at width ' + width);
       const reference = getComputedStyle(root.querySelector('#modem-recovery section'));
-      for (const id of ['network-info', 'probe-settings', 'network-changes', 'maintenance-actions']) {
+      for (const id of ['network-info', 'probe-settings', 'network-changes', 'maintenance-actions', 'sim-failover']) {
         const card = root.querySelector('#' + id);
         assert(card, 'Missing settings card: ' + id);
         const style = getComputedStyle(card);
@@ -129,7 +129,7 @@ const recoveryBrowserScript = `
     assert(root.querySelector('#network-changes .evidence').textContent.includes(note), 'Network note was lost or changed');
     assert(root.querySelector('[name="profile"]') === profileDraft && profileDraft.value === 'detailed', 'Saving note erased probe draft');
     assert(root.querySelector('#modem-recovery [name="enabled"]') === recoveryDraft && recoveryDraft.checked, 'Saving note erased recovery draft');
-    assert(root.querySelectorAll('.settings-card').length === 4, 'Card wrappers were lost after saving');
+    assert(root.querySelectorAll('.settings-card').length === 5, 'Card wrappers were lost after saving');
     document.querySelector('#modem-recovery [name="enabled"]').checked = true;
     document.querySelector('#modem-recovery [name="cooldown_minutes"]').value = '60';
     await submit();

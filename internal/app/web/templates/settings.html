@@ -20,6 +20,7 @@
   </section>
   <section class="settings-group" aria-labelledby="operations-title">
   <h2 id="operations-title">Recovery and maintenance</h2>
+  {{with .Failover}}{{template "sim-failover.html" .}}{{end}}
   {{template "modem-recovery.html" .Recovery}}
   {{template "maintenance-actions.html" .}}
   </section>
@@ -87,3 +88,29 @@
     </form>
   </section>
 {{end}}
+{{define "sim-failover.html"}}
+  <section id="sim-failover" class="settings-card" aria-labelledby="sim-failover-heading">
+    <h3 id="sim-failover-heading">SIM failover · {{.Router}}</h3>
+    {{if .Error}}<p role="alert">{{.Error}}</p>{{else}}
+    <div id="sim-save-status" role="status">{{if .Saved}}Failover settings saved.{{end}}</div>
+    <p>Active SIM: {{.Active}} · Automation: {{if .Policy.Paused}}paused after manual action{{else if .Policy.Enabled}}enabled{{else}}off{{end}}</p>
+    {{if .Last}}<p>Last switch: {{.Last}}</p>{{end}}{{if .Next}}<p>Next main SIM trial eligible: {{.Next}}</p>{{end}}
+    <form method="post" action="{{base}}/ui/sim-failover" hx-post="{{base}}/ui/sim-failover" hx-target="#sim-failover" hx-swap="outerHTML">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      {{if .Unavailable}}<p>{{.Unavailable}}</p>{{end}}
+      <label class="checkbox-label"><input type="checkbox" name="enabled" {{if .Policy.Enabled}}checked{{else if .Unavailable}}disabled{{end}}> Enable automatic failover</label>
+      <label>Main SIM <select name="main"><option value="1">SIM 1</option><option value="2" {{if eq .Policy.Main "2"}}selected{{end}}>SIM 2</option></select></label>
+      <label>Secondary SIM <select name="secondary"><option value="1">SIM 1</option><option value="2" {{if eq .Policy.Main "1"}}selected{{end}}>SIM 2</option></select></label>
+      <label>Continuous outage (minutes) <input type="number" name="outage" value="{{.Policy.Outage}}" min="1" max="1440" required></label>
+      <label class="checkbox-label"><input type="checkbox" name="quality" {{if .Policy.Quality}}checked{{end}}> Also switch for sustained poor quality</label>
+      <small>Uses the same duration: connections to at least two public IPs fail or take 1 second or longer while internet is reachable.</small>
+      <label class="checkbox-label"><input type="checkbox" name="switch_back" {{if .Policy.SwitchBack}}checked{{end}}> Automatically try the main SIM again</label>
+      <label class="sim-retry-cooldown">Retry cooldown (minutes) <input type="number" name="cooldown" value="{{.Policy.Cooldown}}" min="1" max="10080" required></label>
+      <small>A return trial briefly interrupts service. If verification fails, Stormwarden attempts to restore the secondary SIM. Automatic switches do not change the boot default.</small>
+      {{if .Policy.Paused}}<label class="checkbox-label"><input type="checkbox" name="resume"> Resume automatic switching</label>{{end}}
+      <button type="submit" class="primary">Save failover settings</button>
+    </form>{{end}}
+  </section>
+{{end}}
+
+{{define "sim-save-error.html"}}<p class="alert error" role="alert">{{.}} Changes were not saved.</p>{{end}}

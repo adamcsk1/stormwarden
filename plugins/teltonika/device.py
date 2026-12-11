@@ -1,5 +1,6 @@
 """RutOS device capabilities. Only normalized results cross the plugin boundary."""
 
+import hashlib
 import http.client
 import json
 import math
@@ -338,7 +339,7 @@ def modem_state(data):
         and conn in ("Connected", "Disconnected", "Unknown")
         and stage in ("1", "2", "5", "6", "7")
     )
-    return {
+    result = {
         "id": modem,
         "sim": slot if slot in ("1", "2") else "",
         "safe": safe,
@@ -346,6 +347,10 @@ def modem_state(data):
         "connected": conn == "Connected",
         "radio": radio(data),
     }
+    imei = str(data.get("imei", ""))
+    if re.fullmatch(r"[0-9]{15}", imei) and len(set(imei)) > 1:
+        result["hardware_id"] = hashlib.sha256(imei.encode("ascii")).hexdigest()
+    return result
 
 
 def execute(router, op, args):
