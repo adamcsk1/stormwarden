@@ -3,13 +3,6 @@
   const status = document.getElementById('view-status');
   const refresh = document.getElementById('refresh-view');
   const requests = new WeakMap();
-  const abortedSIMPolls = new WeakSet();
-  // HTMX aborts the poll synchronously when a switch takes priority.
-  document.addEventListener('htmx:abort', event => {
-    if (event.target.id === 'sim-status' && event.target.hasAttribute('aria-busy')) {
-      abortedSIMPolls.add(event.target);
-    }
-  }, true);
   const comparisonRequests = new WeakMap();
   const supersededComparison = ({target, xhr}) => target?.id === 'compare-panel' && comparisonRequests.get(target) !== xhr;
   const feedback = (panel, message, failed) => {
@@ -110,33 +103,34 @@
     source.setAttribute('aria-busy', 'true');
     requests.set(event.detail.xhr, source);
   });
+  // Keep idle readings silent and update focused controls in place.
+  const setSIMDisabled = (button, disabled) => {
+    if (disabled && button === document.activeElement) document.getElementById('sim-command').focus();
+    button.disabled = disabled;
+  };
+  const omitRepeatedSIMMessage = region => {
+    const observation = region?.querySelector('[data-sim-observation]');
+    if (observation && observation.textContent === document.querySelector('#sim-command p')?.textContent) {
+      observation.remove();
+    }
+  };
+  document.addEventListener('htmx:oobBeforeSwap', event => {
+    const {target, fragment} = event.detail;
+    if (!target.closest('#sim-control')) return;
+    const next = fragment.firstElementChild;
+    if (target.id === 'sim-message') omitRepeatedSIMMessage(next);
+    if (target.matches('button[name="slot"]')) {
+      if (target.textContent !== next.textContent) target.textContent = next.textContent;
+      setSIMDisabled(target, next.disabled);
+      if (!next.disabled) document.querySelector('#sim-command [data-clear-when-ready]')?.remove();
+      event.preventDefault();
+    } else if (target.isEqualNode(next)) event.preventDefault();
+  });
   // Keep the selected incident page and open evidence stable, even if a request
   // started before the user expanded details or moved focus into the card.
   document.addEventListener('htmx:beforeSwap', event => {
     const source = requests.get(event.detail.xhr);
     const target = event.detail.target;
-    if (target.id === 'sim-status' && event.detail.shouldSwap) {
-      const fragment = new DOMParser().parseFromString(event.detail.serverResponse, 'text/html');
-      const state = fragment.querySelector('[data-sim-slot]');
-      if (!state) return;
-      event.detail.shouldSwap = false;
-      const fields = ['[data-sim-reading]', '[data-sim-time]', '[data-sim-message]'];
-      const recovered = state.dataset.canSwitch === 'true' && target.parentElement.querySelector('[data-sim-action-error] [data-clear-when-ready]');
-      if (event.detail.requestConfig.verb === 'post' || recovered) fields.push('[data-sim-action-error]');
-      for (const selector of fields) {
-        const current = target.parentElement.querySelector(selector);
-        const next = fragment.querySelector(selector);
-        if (current.innerHTML !== next.innerHTML) current.replaceChildren(...next.childNodes);
-      }
-      for (const button of target.parentElement.querySelectorAll('button[name="slot"]')) {
-        const slot = button.value;
-        const label = slot === state.dataset.simSlot ? `Set SIM ${slot} as default` : `Switch to SIM ${slot}`;
-        if (button.textContent !== label) button.textContent = label;
-        const disabled = state.dataset.canSwitch !== 'true' || (state.dataset.canActivate === 'false' && slot !== state.dataset.simSlot);
-        if (button.disabled !== disabled) button.disabled = disabled;
-      }
-      return;
-    }
     // Period buttons and live refreshes can finish out of order.
     if (supersededComparison(event.detail)) {
       event.detail.shouldSwap = false;
@@ -153,12 +147,12 @@
       feedback(target, pausedReason(target));
     }
   });
-  document.addEventListener('htmx:afterRequest', event => {
+  const finishRefresh = event => {
     const source = event.detail.target.id === 'compare-panel' ? event.detail.target : event.detail.elt;
     if (!source.matches('[data-live], [data-initial]')) return;
     if (supersededComparison(event.detail)) return;
     source.removeAttribute('aria-busy');
-    if (abortedSIMPolls.delete(source)) return;
+    if (event.type === 'htmx:sendAbort') return;
     if (event.detail.successful) {
       if (source.matches('[data-initial]') && source.nextElementSibling?.contains(document.activeElement)) {
         source.tabIndex = -1;
@@ -183,8 +177,19 @@
       }
     }
     updateAges();
+  };
+  for (const name of ['htmx:afterOnLoad', 'htmx:sendAbort', 'htmx:sendError', 'htmx:timeout']) {
+    document.addEventListener(name, finishRefresh);
+  }
+  document.addEventListener('htmx:afterSwap', event => {
+    if (event.target.id === 'sim-command') {
+      omitRepeatedSIMMessage(document.getElementById('sim-message'));
+      if (event.target.querySelector('[data-sim-pending]')) {
+        document.querySelectorAll('#sim-control button[name="slot"]').forEach(button => setSIMDisabled(button, true));
+      }
+    }
+    updateAges();
   });
-  document.addEventListener('htmx:afterSwap', updateAges);
   document.addEventListener('toggle', event => {
     if (event.target.matches('details') && !event.target.open && !document.hidden) {
       const panel = event.target.closest('[data-live]');

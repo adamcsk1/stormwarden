@@ -1,17 +1,17 @@
 {{define "sim-panel.html"}}
 {{if supportsDevice "read_modem_state"}}
 <div id="sim-control">
-  <div id="sim-status" data-live hx-get="{{base}}/ui/modem/sim{{if eq .Page "overview"}}?compact=1{{end}}" hx-trigger="load, every 5s, refresh-view from:body" hx-sync="this:abort">
-    <div role="status" data-sim-reading><p class="loading">Loading SIM status...</p></div>
-    <div data-sim-time></div>
-    <div role="status" data-sim-message></div>
+  <div id="sim-status" data-live hx-get="{{base}}/ui/modem/sim{{if eq .Page "overview"}}?compact=1{{end}}" hx-target="#sim-time" hx-trigger="load, every 5s, refresh-view from:body, sim-command-finished from:body" hx-sync="this:abort">
+    <div role="status"><div id="sim-reading" data-sim-reading><p class="loading">Loading SIM status...</p></div></div>
+    <div id="sim-time"></div>
+    <div role="status"><div id="sim-message"></div></div>
   </div>
   {{if and (eq .Page "diagnostics") (supportsDevice "read_sim_state" "set_default_sim")}}
-  <div role="status" data-sim-action-error></div>
-  <form method="post" action="{{base}}/ui/modem/sim" hx-post="{{base}}/ui/modem/sim" hx-target="#sim-status" hx-sync="#sim-status:drop">
+  <div id="sim-command" role="status" aria-label="SIM switch status" tabindex="-1" data-sim-action-error></div>
+  <form method="post" action="{{base}}/ui/modem/sim" hx-post="{{base}}/ui/modem/sim" hx-target="#sim-command" hx-sync="#sim-status:drop">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <button type="submit" name="slot" value="1" disabled>Switch to SIM 1</button>
-    <button type="submit" name="slot" value="2" disabled>Switch to SIM 2</button>
+    <button id="sim-slot-1" type="submit" name="slot" value="1" disabled>Switch to SIM 1</button>
+    <button id="sim-slot-2" type="submit" name="slot" value="2" disabled>Switch to SIM 2</button>
     <span class="sim-request-status" role="status">Sending switch request...</span>
   </form>
   <p class="muted">Switching also sets the default SIM and briefly interrupts mobile connectivity. Router automatic SIM-switch rules still apply. Read-only router accounts can view status; switching requires write access.</p>
@@ -21,11 +21,16 @@
 {{end}}
 
 {{define "sim.html"}}
-{{if .LegacyPanel}}<p>The SIM controls have moved. <a href="{{base}}/diagnostics">Reload Diagnostics</a> to use them.</p>{{end}}
-<div data-sim-reading role="status">{{if not .Configured}}<p class="muted">Device not configured.</p>{{else}}<p><strong>{{if .Fresh}}Active SIM: {{if .State.Status.SIM}}SIM {{.State.Status.SIM}}{{else}}Unknown{{end}}{{else}}Active SIM: Unknown{{if .State.Status.SIM}} (last observed: SIM {{.State.Status.SIM}}){{end}}{{end}}</strong>
+<div id="sim-reading" data-sim-reading hx-swap-oob="true">{{if not .Configured}}<p class="muted">Device not configured.</p>{{else}}<p><strong>{{if .Fresh}}Active SIM: {{if .State.Status.SIM}}SIM {{.State.Status.SIM}}{{else}}Unknown{{end}}{{else}}Active SIM: Unknown{{if .State.Status.SIM}} (last observed: SIM {{.State.Status.SIM}}){{end}}{{end}}</strong>
   {{if .Fresh}}<span class="badge info">{{if .State.Status.Connected}}Connected{{else if .State.Status.Safe}}Not connected{{else}}Connection state unavailable or modem busy{{end}}</span>{{else}}<span class="badge warning">stale</span>{{end}}</p>{{end}}</div>
-<div data-sim-time>{{if not .State.CheckedAt.IsZero}}<p class="muted">Last checked <time datetime="{{isoTime .State.CheckedAt}}">{{localTime .State.CheckedAt}}</time></p>{{end}}</div>
-<div data-sim-message role="status">{{if and (not .Compact) .State.Message}}<p>{{.State.Message}}</p>{{end}}{{if .State.Error}}<p class="alert error">{{.State.Error}}</p>{{end}}</div>
-<div data-sim-action-error>{{if .ActionError}}<p class="alert error"{{if .ClearWhenReady}} data-clear-when-ready{{end}}>{{.ActionError}}</p>{{end}}</div>
-<span hidden data-sim-slot="{{.State.Status.SIM}}" data-can-switch="{{.CanSwitch}}" data-can-activate="{{supportsDevice "activate_sim"}}"></span>
+{{if not .State.CheckedAt.IsZero}}<p class="muted">Last checked <time datetime="{{isoTime .State.CheckedAt}}">{{localTime .State.CheckedAt}}</time></p>{{end}}
+<div id="sim-message" hx-swap-oob="true">{{if and (not .Compact) .State.Message}}<p data-sim-observation>{{.State.Message}}</p>{{end}}{{if .State.Error}}<p class="alert error">{{.State.Error}}</p>{{end}}</div>
+{{if and (not .Compact) (supportsDevice "read_sim_state" "set_default_sim")}}{{range .Slots}}
+<button id="sim-slot-{{.}}" hx-swap-oob="true" type="submit" name="slot" value="{{.}}"{{if or (not $.CanSwitch) (and (ne . $.State.Status.SIM) (not (supportsDevice "activate_sim")))}} disabled{{end}}>{{if eq . $.State.Status.SIM}}Set SIM {{.}} as default{{else}}Switch to SIM {{.}}{{end}}</button>
+{{end}}{{end}}
+{{end}}
+
+{{define "sim-reload.html"}}<p>The SIM controls have moved. <a href="{{base}}/diagnostics">Reload Diagnostics</a> to use them.</p>{{end}}
+{{define "sim-command.html"}}
+{{if .ActionError}}<p class="alert error"{{if .Verifying}} data-sim-pending{{end}}{{if .ClearWhenReady}} data-clear-when-ready{{end}}>{{.ActionError}}</p>{{else}}<p data-sim-pending data-clear-when-ready>Switch request accepted.</p>{{end}}
 {{end}}

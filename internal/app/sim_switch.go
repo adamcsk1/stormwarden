@@ -102,6 +102,11 @@ func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
 
 var errSIMNotReady = errors.New("Modem is busy or its SIM state is unknown. Retry when ready.")
 
+// The write may have reached the router; observation continues without retrying it.
+type unconfirmedSIMWrite string
+
+func (e unconfirmedSIMWrite) Error() string { return string(e) }
+
 func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	if target != "1" && target != "2" {
 		return errors.New("Choose SIM 1 or SIM 2.")
@@ -179,23 +184,34 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	writeCancel()
 	if err != nil {
 		a.simMu.Lock()
-		a.sim.Message = "Switch request unconfirmed: " + deviceErrorCategory(err) + ". Checking router status; the command will not be repeated."
+		defer a.simMu.Unlock()
 		var httpErr deviceHTTPError
 		if errors.As(err, &httpErr) && (httpErr == 401 || httpErr == 403) {
 			a.sim.Target = ""
 			a.sim.Message = "Switch denied. Router credentials need SIM configuration write and modem switch action permissions."
+			if a.sim.DefaultAttempted {
+				a.sim.Message = "SIM " + target + " was observed active. Default SIM write denied. Check router write permissions."
+			}
+			return errors.New(a.sim.Message)
 		}
+		a.sim.Message = "Switch request unconfirmed: " + deviceErrorCategory(err) + ". Checking router status; the command will not be repeated."
 		if a.sim.DefaultAttempted {
 			a.sim.DefaultError = "The default setting is unconfirmed: " + deviceErrorCategory(err) + ". Check SIM configuration write permission on the router."
 			a.sim.Message = "SIM " + target + " was observed active. " + a.sim.DefaultError
 		}
-		a.simMu.Unlock()
+		return unconfirmedSIMWrite(a.sim.Message)
 	}
 	return nil
 }
 
-func (a *App) simFragment(w http.ResponseWriter, r *http.Request) {
-	a.writeSIM(w, r, nil)
+func (a *App) replaceLegacySIMPanel(w http.ResponseWriter, r *http.Request) bool {
+	target := r.Header.Get("HX-Target")
+	if target != "sim-control" && target != "sim-status" {
+		return false
+	}
+	w.Header().Set("HX-Refresh", "true")
+	a.render(w, "sim-reload.html", nil)
+	return true
 }
 
 func (a *App) switchSIM(w http.ResponseWriter, r *http.Request) {
@@ -204,28 +220,39 @@ func (a *App) switchSIM(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusForbidden)
 		return
 	}
+	if a.replaceLegacySIMPanel(w, r) {
+		return
+	}
 	err := a.startSIMSwitch(r.Context(), r.FormValue("slot"))
+	var uncertain unconfirmedSIMWrite
+	verifying := errors.As(err, &uncertain)
 	if r.Header.Get("HX-Request") != "true" {
-		if err != nil {
+		if err != nil && !verifying {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		http.Redirect(w, r, a.withBase("/diagnostics#mobile-radio"), http.StatusSeeOther)
 		return
 	}
-	a.writeSIM(w, r, err)
+	w.Header().Set("HX-Trigger-After-Settle", "sim-command-finished")
+	a.render(w, "sim-command.html", map[string]any{
+		"ActionError": err, "ClearWhenReady": verifying || errors.Is(err, errSIMNotReady),
+		"Verifying": verifying,
+	})
 }
 
-func (a *App) writeSIM(w http.ResponseWriter, r *http.Request, actionError error) {
+func (a *App) simFragment(w http.ResponseWriter, r *http.Request) {
+	if a.replaceLegacySIMPanel(w, r) {
+		return
+	}
 	a.simMu.Lock()
 	s := a.sim
 	a.simMu.Unlock()
 	fresh := s.Error == "" && !s.CheckedAt.IsZero() && time.Since(s.CheckedAt) <= time.Minute
 	a.render(w, "sim.html", map[string]any{
 		"Configured": a.device != nil, "State": s, "Compact": r.URL.Query().Get("compact") == "1",
-		"Fresh": fresh, "CanSwitch": a.supportsDevice("read_sim_state", "set_default_sim") && fresh && s.Status.SwitchSafe && s.Target == "", "ActionError": actionError,
-		"ClearWhenReady": errors.Is(actionError, errSIMNotReady),
-		"LegacyPanel":    r.Header.Get("HX-Target") == "sim-control",
+		"Fresh": fresh, "CanSwitch": a.supportsDevice("read_sim_state", "set_default_sim") && fresh && s.Status.SwitchSafe && s.Target == "",
+		"Slots": [2]string{"1", "2"},
 	})
 }
 
