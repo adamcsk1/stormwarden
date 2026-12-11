@@ -1,1 +1,19 @@
-{{define "dns-paths.html"}}<div class="dns-path-grid">{{range .Paths}}<article class="dns-path"><span>{{.Label}}</span>{{if .Sample}}<strong>{{f1 .Sample.DurationMS}} ms</strong>{{if .Stale}}<span class="badge warning">stale</span>{{else}}<span class="badge {{.Sample.Severity}}">{{.Sample.Severity}}</span>{{end}}{{if eq .Sample.Target "direct-doh"}}<small>Network: {{.Sample.NetworkLabel}}</small>{{if .Sample.ProbeStage}}<small>Stage: {{.Sample.ProbeStage}}</small>{{end}}<small>Probe cleanup: {{.Sample.ControlLabel}}</small>{{if .Sample.IsProbeHealth}}<small>Classification: Stormwarden probe-health issue</small>{{end}}{{end}}<small>{{.Sample.Message}}</small><small>{{template "sample-time.html" .Sample.CreatedAt}}</small>{{else}}<strong>Waiting</strong><small>No measurement yet</small>{{end}}</article>{{end}}</div>{{end}}
+{{define "dns-paths.html"}}
+<table class="dns-readings">
+  <caption class="sr-only">DNS path measurements</caption>
+  <thead><tr><th scope="col">Path</th><th scope="col">Result</th><th scope="col">Latency</th><th scope="col">Sample age</th></tr></thead>
+  <tbody>{{range .Paths}}
+    <tr>
+      <th scope="row">{{.Label}}</th>
+      {{if .Sample}}
+      <td>{{if .Stale}}<span class="badge warning">stale</span>{{else}}<span class="badge {{.Sample.Severity}}">{{.Sample.Severity}}</span>{{end}}</td>
+      <td>{{f1 .Sample.DurationMS}} ms</td><td>{{template "sample-time.html" .Sample.CreatedAt}}</td>
+      {{else}}<td>Waiting</td><td colspan="2">No measurement yet</td>{{end}}
+    </tr>
+    {{if .Sample}}<tr><td colspan="4"><details><summary>Evidence<span class="sr-only"> for {{.Label}}</span></summary>
+      {{if eq .Sample.Target "direct-doh"}}<p>Network: {{.Sample.NetworkLabel}}</p>{{if .Sample.ProbeStage}}<p>Stage: {{.Sample.ProbeStage}}</p>{{end}}<p>Probe cleanup: {{.Sample.ControlLabel}}</p>{{if .Sample.IsProbeHealth}}<p>Classification: Stormwarden probe-health issue</p>{{end}}{{end}}
+      <p>{{.Sample.Message}}</p>
+    </details></td></tr>{{end}}
+  {{end}}</tbody>
+</table>
+{{end}}

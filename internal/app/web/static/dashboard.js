@@ -166,7 +166,7 @@
       }
       const reason = source.matches('[data-live]') ? pausedReason(source) : '';
       feedback(source, reason, reason ? undefined : false);
-      if (!reason && status) status.textContent = `View refreshed at ${new Date().toLocaleTimeString()}. Sample times show measurement age.`;
+      if (!reason && status) status.textContent = `View refreshed ${new Date().toLocaleTimeString()}`;
     } else {
       const expired = event.detail.xhr.status === 401;
       const initial = source.matches('[data-initial]');

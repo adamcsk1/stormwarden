@@ -12,22 +12,23 @@
 </head>
 <body class="app-layout">
   <a class="skip-link" href="#main">Skip to content</a>
-  <header>
-    <div class="brand"><img src="{{base}}/static/stormwarden-logo.svg" alt="" width="48" height="48"><div><p class="eyebrow">LIVE NETWORK TELEMETRY</p><h1>Stormwarden</h1></div></div>
-    <form method="post" action="{{base}}/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>
-  </header>
+  <header class="app-bar">
+    <div class="wordmark"><img src="{{base}}/static/stormwarden-logo.svg" alt="" width="26" height="26"><span>Stormwarden</span></div>
   <nav class="page-nav" aria-label="Main">
     <a href="{{base}}/"{{if eq .Page "overview"}} aria-current="page"{{end}}>Overview</a>
     <a href="{{base}}/diagnostics"{{if eq .Page "diagnostics"}} aria-current="page"{{end}}>Diagnostics</a>
     <a href="{{base}}/history"{{if eq .Page "history"}} aria-current="page"{{end}}>History</a>
     <a href="{{base}}/settings"{{if eq .Page "settings"}} aria-current="page"{{end}}>Settings</a>
   </nav>
+    <form method="post" action="{{base}}/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>
+  </header>
   {{template "pwa-tools.html" .}}
   {{if .DeviceLinks}}<nav aria-label="Device diagnostics"><a href="{{.Root}}/diagnostics">{{.PrimaryName}}</a>{{range $id,$device := .DeviceLinks}} · <a href="{{$.Root}}/devices/{{$id}}/diagnostics">{{$device.DisplayName}}</a>{{end}}</nav>{{end}}
-  <main id="main" tabindex="-1">
-    <div class="page-heading"><div><h2>{{.Title}}</h2><p>{{if eq .Page "overview"}}Current health and problems that need attention.{{else if eq .Page "diagnostics"}}Measurements and evidence, without changing your probes.{{else if eq .Page "history"}}Past incidents, comparisons, and downloadable reports.{{else}}Configuration and maintenance. Changes apply when saved.{{end}}</p></div>
-    {{if ne .Page "settings"}}<button type="button" class="quiet" id="refresh-view">Refresh view</button>{{end}}</div>
-    <p id="view-status" class="muted">{{if ne .Page "settings"}}Live data updates automatically while this tab is visible. Refresh view does not run probes.{{else}}Settings are not automatically reloaded while you edit.{{end}}</p>
+  <main id="main" tabindex="-1" class="{{.Page}}-page">
+    <div class="page-heading"><h1>{{.Title}}</h1>
+      <p id="view-status">{{if ne .Page "settings"}}View updates automatically{{else}}Settings stay put while you edit.{{end}}</p>
+      {{if ne .Page "settings"}}<button type="button" class="quiet" id="refresh-view" title="Refresh displayed data without running probes">Refresh</button>{{end}}
+    </div>
     {{if eq .Page "diagnostics"}}{{template "diagnostics-page.html" .}}{{else if eq .Page "history"}}{{template "history-page.html" .}}{{else if eq .Page "settings"}}{{template "settings-page.html" .}}{{else}}{{template "overview-page.html" .}}{{end}}
     {{if and .Plugins (eq .Page "history")}}<section aria-labelledby="device-history-title"><h3 id="device-history-title">Device observations and events</h3><div data-live hx-get="{{base}}/ui/device-history" hx-trigger="load, every 15s, refresh-view from:body">Loading device history...</div></section>{{end}}
   </main>

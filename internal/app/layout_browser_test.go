@@ -216,6 +216,8 @@ const layoutBrowserScript = `
         }
         assert(!d.querySelector('[data-live] form input[type="date"]'), 'Live refresh contains report form');
         if (path === '') {
+          const healthTop = d.querySelector('section[aria-label="Network health"]').getBoundingClientRect().top;
+          assert(healthTop <= (width >= 768 ? 110 : 160), 'Header pushes Overview below compact layout target: ' + healthTop);
           assert(d.querySelector('#incidents-list').textContent.includes('Active test problem') && !d.querySelector('#incidents-list').textContent.includes('Recovered problem'), 'Overview includes recovered incidents');
           assert(!d.querySelector('[data-stale-badge]').hidden, 'Old sample presented as fresh');
           assert(!d.querySelector('#probe-settings'), 'Overview still contains settings');
