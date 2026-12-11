@@ -62,7 +62,7 @@ func TestPiHoleCorrelationUsesOneTemporarySession(t *testing.T) {
 			if r.Header.Get("X-FTL-SID") != "test-sid" || r.URL.Query().Get("domain") != "abc.example.com" {
 				t.Error("query request missing correlation filters")
 			}
-			_, _ = io.WriteString(w, `{"queries":[{"domain":"abc.example.com","status":"FORWARDED","upstream":"1.1.1.1#53","reply":{"type":"NXDOMAIN","time":12.3}}]}`)
+			_, _ = io.WriteString(w, `{"queries":[{"domain":"abc.example.com","status":"FORWARDED","upstream":"1.1.1.1#53","reply":{"type":"NXDOMAIN","time":0.0123}}]}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/info/messages":
 			_, _ = io.WriteString(w, `{"messages":[{"timestamp":`+strconv.FormatInt(time.Now().Unix(), 10)+`,"type":"DNSMASQ_WARN","plain":"upstream warning\ncontinued"}]}`)
 		default:
@@ -93,6 +93,37 @@ func TestPiHoleCorrelationUsesOneTemporarySession(t *testing.T) {
 	wait.Wait()
 	if auths.Load() != 1 || logouts.Load() != 1 || active.Load() != 0 {
 		t.Fatalf("sessions: auth=%d logout=%d active=%d", auths.Load(), logouts.Load(), active.Load())
+	}
+}
+
+func TestPiHoleMalformedReplyKeepsDiagnosticsAndAllowsHealthCheck(t *testing.T) {
+	var logouts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth":
+			_, _ = io.WriteString(w, `{"session":{"valid":true,"sid":"test-sid"}}`)
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/auth":
+			logouts.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/api/queries":
+			_, _ = io.WriteString(w, `{"queries":[{"domain":"probe.example","reply":"invalid"}]}`)
+		case r.URL.Path == "/api/info/messages":
+			_, _ = io.WriteString(w, `{"messages":[{"timestamp":`+strconv.FormatInt(time.Now().Unix(), 10)+`,"type":"DNSMASQ_WARN"}]}`)
+		case r.URL.Path == "/api/info/ftl":
+			_, _ = io.WriteString(w, `{"ftl":{"pid":321,"uptime":65000}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := testDNSClient(t, server.URL+"/api", "app-password")
+	ctx := context.Background()
+	evidence, err := client.correlate(ctx, time.Now(), "probe.example")
+	if err == nil || !strings.Contains(evidence, "query=unavailable") || !strings.Contains(evidence, "diagnostic_types=DNSMASQ_WARN") || logouts.Load() != 1 {
+		t.Fatalf("malformed reply: evidence=%q error=%v logouts=%d", evidence, err, logouts.Load())
+	}
+	if _, err := client.checkHealth(ctx); err != nil || logouts.Load() != 2 {
+		t.Fatalf("subsequent health check: error=%v logouts=%d", err, logouts.Load())
 	}
 }
 

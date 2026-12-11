@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import math
 import os
 import re
 import sys
@@ -50,6 +51,14 @@ class APIError(Exception):
         self.status = status
 
 
+def query_text(value):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("invalid query text")
+    return value[:200]
+
+
 def correlate(api, args, result):
     probe = args["probe_ms"] / 1000
     name = args["query"]
@@ -66,15 +75,31 @@ def correlate(api, args, result):
             }
         )
         rows = api.read("/queries?" + params)["queries"]
+        if not isinstance(rows, list):
+            raise ValueError("invalid query list")
         for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("domain"), str):
+                raise ValueError("invalid query row")
             if row["domain"] == name:
-                reply = row.get("reply") or {}
+                reply = row.get("reply")
+                if reply is None:
+                    reply = {}
+                if not isinstance(reply, dict):
+                    raise ValueError("invalid query reply")
+                seconds = reply.get("time")
+                if seconds is None:
+                    seconds = 0
+                if type(seconds) not in (int, float) or seconds < 0:
+                    raise ValueError("invalid reply time")
+                milliseconds = seconds * 1000.0
+                if not math.isfinite(milliseconds):
+                    raise ValueError("invalid reply time")
                 result.update(
                     query="observed",
-                    status=(row.get("status") or "")[:200],
-                    upstream=(row.get("upstream") or "")[:200],
-                    reply=(reply.get("type") or "")[:200],
-                    reply_time=reply.get("time") or 0,
+                    status=query_text(row.get("status")),
+                    upstream=query_text(row.get("upstream")),
+                    reply=query_text(reply.get("type")),
+                    reply_time=milliseconds,
                 )
                 break
         else:
@@ -86,6 +111,7 @@ def correlate(api, args, result):
         ValueError,
         TypeError,
         KeyError,
+        OverflowError,
     ):
         result["failure"] = "queries"
     types = []
