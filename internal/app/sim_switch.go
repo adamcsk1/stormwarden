@@ -194,8 +194,9 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	return nil
 }
 
-func (a *App) simFragment(w http.ResponseWriter, r *http.Request) {
-	a.writeSIM(w, r, nil)
+func legacySIMPanel(r *http.Request) bool {
+	target := r.Header.Get("HX-Target")
+	return target == "sim-control" || target == "sim-status"
 }
 
 func (a *App) switchSIM(w http.ResponseWriter, r *http.Request) {
@@ -213,19 +214,23 @@ func (a *App) switchSIM(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, a.withBase("/diagnostics#mobile-radio"), http.StatusSeeOther)
 		return
 	}
-	a.writeSIM(w, r, err)
+	w.Header().Set("HX-Trigger-After-Settle", "sim-command-finished")
+	a.render(w, "sim-command.html", map[string]any{
+		"ActionError": err, "ClearWhenReady": errors.Is(err, errSIMNotReady),
+		"LegacyPanel": legacySIMPanel(r),
+	})
 }
 
-func (a *App) writeSIM(w http.ResponseWriter, r *http.Request, actionError error) {
+func (a *App) simFragment(w http.ResponseWriter, r *http.Request) {
 	a.simMu.Lock()
 	s := a.sim
 	a.simMu.Unlock()
 	fresh := s.Error == "" && !s.CheckedAt.IsZero() && time.Since(s.CheckedAt) <= time.Minute
 	a.render(w, "sim.html", map[string]any{
 		"Configured": a.device != nil, "State": s, "Compact": r.URL.Query().Get("compact") == "1",
-		"Fresh": fresh, "CanSwitch": a.supportsDevice("read_sim_state", "set_default_sim") && fresh && s.Status.SwitchSafe && s.Target == "", "ActionError": actionError,
-		"ClearWhenReady": errors.Is(actionError, errSIMNotReady),
-		"LegacyPanel":    r.Header.Get("HX-Target") == "sim-control",
+		"Fresh": fresh, "CanSwitch": a.supportsDevice("read_sim_state", "set_default_sim") && fresh && s.Status.SwitchSafe && s.Target == "",
+		"Slots":       [2]string{"1", "2"},
+		"LegacyPanel": legacySIMPanel(r),
 	})
 }
 

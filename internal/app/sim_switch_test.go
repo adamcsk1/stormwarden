@@ -128,8 +128,8 @@ func TestManualSIMCanLeaveFailedOrLockedSIM(t *testing.T) {
 				t.Fatalf("eligibility=%+v", a.sim.Status)
 			}
 			w := httptest.NewRecorder()
-			a.writeSIM(w, httptest.NewRequest("GET", "/ui/modem/sim", nil), nil)
-			if !strings.Contains(w.Body.String(), `data-can-switch="true"`) {
+			a.simFragment(w, httptest.NewRequest("GET", "/ui/modem/sim", nil))
+			if !strings.Contains(w.Body.String(), `value="2">Switch to SIM 2`) {
 				t.Fatal("manual controls disabled for SIM failure")
 			}
 			if err := a.startSIMSwitch(context.Background(), "2"); err != nil {
@@ -224,7 +224,7 @@ func TestManualSIMDefaultDenied(t *testing.T) {
 		t.Fatalf("timeout lost default-setting failure: %+v writes=%d", a.sim, router.defaults)
 	}
 	w := httptest.NewRecorder()
-	a.writeSIM(w, httptest.NewRequest("GET", "/ui/modem/sim", nil), nil)
+	a.simFragment(w, httptest.NewRequest("GET", "/ui/modem/sim", nil))
 	if !strings.Contains(w.Body.String(), "http_403") || !strings.Contains(w.Body.String(), "write permission") {
 		t.Fatal(w.Body.String())
 	}
@@ -266,7 +266,7 @@ func TestManualSIMAlreadyActiveDefaultFailureSurvivesTimeout(t *testing.T) {
 				t.Fatalf("error lost or write repeated: state=%+v switches=%d defaults=%d", a.sim, router.switches, router.defaults)
 			}
 			w := httptest.NewRecorder()
-			a.writeSIM(w, httptest.NewRequest("GET", "/ui/modem/sim", nil), nil)
+			a.simFragment(w, httptest.NewRequest("GET", "/ui/modem/sim", nil))
 			if !strings.Contains(w.Body.String(), category) {
 				t.Fatal(w.Body.String())
 			}
@@ -427,18 +427,18 @@ func TestSIMRoutesAuthCSRFBasePathAndStaleStatus(t *testing.T) {
 	}
 	a.pollSIMStatus(context.Background(), time.Now())
 	w := request("GET", "/storm/ui/modem/sim", "", true)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "Active SIM: SIM 1") || !strings.Contains(w.Body.String(), `data-can-switch="true"`) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Active SIM: SIM 1") || !strings.Contains(w.Body.String(), `value="2">Switch to SIM 2`) {
 		t.Fatal(w.Body.String())
 	}
 	router.statusFailed = true
 	a.pollSIMStatus(context.Background(), time.Now().Add(time.Minute))
 	w = request("GET", "/storm/ui/modem/sim", "", true)
-	if !strings.Contains(w.Body.String(), "Active SIM: Unknown") || !strings.Contains(w.Body.String(), `data-can-switch="false"`) {
+	if !strings.Contains(w.Body.String(), "Active SIM: Unknown") || !strings.Contains(w.Body.String(), `value="2" disabled>Switch to SIM 2`) {
 		t.Fatal(w.Body.String())
 	}
 	router.statusFailed = false
 	w = request("POST", "/storm/ui/modem/sim", url.Values{"slot": {"2"}, "csrf": {session.CSRF}}.Encode(), true)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "Switching to SIM 2") || router.switches != 1 {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Switch request accepted.") || w.Header().Get("HX-Trigger-After-Settle") != "sim-command-finished" || router.switches != 1 {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 }

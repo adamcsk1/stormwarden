@@ -104,7 +104,7 @@ const simBrowserScript = `
     let indicatorDuringPoll, indicatorDuringPost;
     let switchPosts = 0;
     doc.addEventListener('htmx:beforeSend', event => {
-      if (event.detail.target.id !== 'sim-status') return;
+      if (!event.detail.elt.closest('#sim-control')) return;
       if (event.detail.requestConfig.verb === 'post') {
         switchPosts++;
         indicatorDuringPost = visible();
@@ -123,15 +123,17 @@ const simBrowserScript = `
     const actionError = panel().querySelector('[data-sim-action-error]');
     for (const state of ['busy', 'denied']) {
       await fetch('/sim-test/state/' + state, {method:'POST'});
+      const observed = new Promise(resolve => doc.querySelector('#sim-status').addEventListener('htmx:afterRequest', resolve, {once:true}));
       idleButton.click();
       await wait(() => actionError.textContent.includes(state === 'busy' ? 'Modem is busy' : 'permissions'));
+      await observed;
       await fetch('/sim-test/state/ready', {method:'POST'});
       await fetch('/sim-test/tick', {method:'POST'});
       const refreshed = new Promise(resolve => doc.querySelector('#sim-status').addEventListener('htmx:afterRequest', resolve, {once:true}));
       frame.contentWindow.htmx.trigger(doc.body, 'refresh-view');
       await refreshed;
       assert(!idleButton.disabled, 'Recovered modem still disabled');
-      assert(state === 'busy' ? !actionError.textContent : actionError.textContent.includes('permissions'), 'Wrong error lifetime for ' + state);
+      assert(state === 'busy' ? !actionError.textContent.trim() : actionError.textContent.includes('permissions'), 'Wrong error lifetime for ' + state + ': ' + actionError.textContent);
     }
     for (const slot of ['2', '1']) {
       stage = 'requesting SIM ' + slot;
@@ -148,8 +150,10 @@ const simBrowserScript = `
       assert(!simStatus.classList.contains('live-stale') && !panel().textContent.includes('Refresh failed'), 'Canceled poll reported a failure');
       button.click();
       frame.contentWindow.htmx.trigger(doc.body, 'refresh-view');
+      await wait(() => actionError.textContent.includes('Switch request accepted.'));
+      button.click(); // Acceptance arrived; the confirming status read is still in flight.
       await wait(() => panel().textContent.includes('Switching to SIM ' + slot));
-      assert(switchPosts === postsBefore + 1 && !actionError.textContent, 'Second click replaced the switch request');
+      assert(switchPosts === postsBefore + 1 && actionError.textContent.includes('Switch request accepted.'), 'Missing acceptance or duplicate switch request');
       assert(indicatorDuringPost === true, 'Switch request missing progress indicator');
       assert([...panel().querySelectorAll('button')].every(button => button.disabled), 'Pending switch allows duplicate action');
       assert(panel().querySelector('[role="status"]'), 'Missing accessible status');
