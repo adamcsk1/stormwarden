@@ -28,7 +28,7 @@
   <main id="main" tabindex="-1" class="{{.Page}}-page">
     <div class="page-heading"><h1>{{.Title}}</h1>
       <p id="view-status">{{if ne .Page "settings"}}View updates automatically{{else}}Settings stay put while you edit.{{end}}</p>
-      {{if ne .Page "settings"}}<button type="button" class="quiet" id="refresh-view" title="Refresh displayed data without running probes">Refresh</button>{{end}}
+      {{if eq .Page "settings"}}<span hidden id="pwa-update"><button type="button" class="quiet" id="pwa-update-button">Update available · Reload</button></span>{{else}}<button type="button" class="quiet" id="refresh-view" title="Refresh displayed data without running probes">Refresh</button>{{end}}
     </div>
     {{if eq .Page "diagnostics"}}{{template "diagnostics-page.html" .}}{{else if eq .Page "history"}}{{template "history-page.html" .}}{{else if eq .Page "settings"}}{{template "settings-page.html" .}}{{else}}{{template "overview-page.html" .}}{{end}}
     {{if and .Plugins (eq .Page "history")}}<section aria-labelledby="device-history-title"><h3 id="device-history-title">Device observations and events</h3><div data-live hx-get="{{base}}/ui/device-history" hx-trigger="load, every 15s, refresh-view from:body">Loading device history...</div></section>{{end}}

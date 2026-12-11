@@ -5,12 +5,11 @@
   const connection = document.getElementById('connection-status');
   const message = document.getElementById('connection-message');
   const update = document.getElementById('pwa-update');
-  const syncTools = () => { tools.hidden = Array.from(tools.children).every(element => element.hidden); };
   const showOffline = event => {
     if (event?.defaultPrevented) return;
     message.textContent = 'Connection unavailable. Displayed measurements may be outdated. Reload to check live data.';
     connection.hidden = false;
-    syncTools();
+    tools.hidden = false;
   };
   window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
   if (!navigator.onLine) showOffline();
@@ -29,9 +28,11 @@
   let requestedUpdate = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (requestedUpdate) location.reload();
+    else if (update) update.hidden = true;
   });
   navigator.serviceWorker.register(baseHref + 'sw.js', {scope: baseHref, updateViaCache: 'none'}).then(registration => {
-    const showUpdate = () => { if (registration.waiting) { update.hidden = false; syncTools(); } };
+    if (!update) return;
+    const showUpdate = () => { update.hidden = !registration.waiting; };
     showUpdate();
     registration.addEventListener('updatefound', () => {
       const worker = registration.installing;
