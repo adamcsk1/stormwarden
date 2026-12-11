@@ -49,10 +49,6 @@ type ModemSample struct {
 	Message     string    `json:"message,omitempty"`
 }
 
-func (c Config) teltonikaEnabled() bool {
-	return c.managedDevice() != nil || (c.TeltonikaURL != "" && c.TeltonikaPassword != "")
-}
-
 type deviceHTTPError int
 
 func (e deviceHTTPError) Error() string { return fmt.Sprintf("device HTTP %d", int(e)) }

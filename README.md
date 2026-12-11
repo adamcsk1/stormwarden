@@ -149,11 +149,12 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 | `SMTP_STARTTLS` | `1` | STARTTLS on 587 |
 | `SMTP_SSL` | `0` | SMTPS (port 465); set `SMTP_STARTTLS=0` with this |
 | `SMTP_INSECURESKIPVERIFY` | `false` | Skip TLS cert verify (self-signed SMTP) |
-| `TELTONIKA_URL` | empty (off) | Router WebUI origin, e.g. `https://192.168.1.1` |
-| `TELTONIKA_USER` | `admin` | WebUI user. Prefer a read-only `user`-group account |
-| `TELTONIKA_PASSWORD` | | WebUI password (required with URL) |
-| `TELTONIKA_ALLOW_INSECURE_HTTP` | `false` | Allow `http://` on a trusted LAN |
-| `TELTONIKA_INSECURESKIPVERIFY` | `false` | Skip TLS cert verify (self-signed HTTPS) |
+| `STORMWARDEN_PLUGINS_FILE` | empty (off) | Device manifest; see [Device plugins](#device-plugins-polling-push-and-optional-controls) |
+| `STORMWARDEN_PLUGIN_TARGET_URL` | | Device API origin |
+| `STORMWARDEN_PLUGIN_TARGET_USERNAME`, `STORMWARDEN_PLUGIN_TARGET_PASSWORD` | | Device credentials for password login |
+| `STORMWARDEN_PLUGIN_TARGET_TOKEN` | | Device API token instead of password login |
+| `STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP` | `false` | Allow HTTP on a trusted LAN |
+| `STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY` | `false` | Skip TLS certificate verification for a self-signed device |
 
 ## Email alerts
 
@@ -185,9 +186,11 @@ Gone → cadence resets after that alert was sent. An unsent alert is kept and s
 
 ## Device plugins: polling, push, and optional controls
 
-Stormwarden ships the Python [Teltonika plugin](examples/plugins/teltonika/) in the image. Existing `TELTONIKA_*` settings select it automatically. No configuration change is needed on upgrade. Existing samples, recovery settings, pending observations, and email belong to the stable source ID `teltonika`. Use that ID when explicitly configuring the same router. Give a replacement device a new ID so it cannot inherit another router's recovery policy.
+Stormwarden ships the Python [Teltonika plugin](plugins/teltonika/) in the image. Select the [bundled manifest](plugins/teltonika/devices.json) with `STORMWARDEN_PLUGINS_FILE=/opt/stormwarden/plugins/teltonika/devices.json`. No mount is needed. The manifest enables all six capabilities; automatic recovery requires a separate opt-in. The Docker image includes Python. Standalone binaries accept the same manifest path and use the embedded plugin if it is not installed there; put Python 3.10 or later on `PATH`.
 
-To use generic credential names with your current Teltonika, set `STORMWARDEN_PLUGINS_FILE=/opt/stormwarden/plugins/teltonika/devices.json`, `STORMWARDEN_PLUGIN_TARGET_URL`, and either `STORMWARDEN_PLUGIN_TARGET_USERNAME` and `STORMWARDEN_PLUGIN_TARGET_PASSWORD`, or `STORMWARDEN_PLUGIN_TARGET_TOKEN`. The [bundled configuration](examples/plugins/teltonika/devices.json) enables all six capabilities; automatic recovery still requires its separate opt-in. The Docker image includes Python. For a standalone binary, put Python 3.10 or later on `PATH`; legacy settings use the embedded copy of these scripts.
+**Upgrading:** `TELTONIKA_*` variables are no longer read. Before recreating the container, update your Compose environment and select the manifest above. Rename `TELTONIKA_URL`, `TELTONIKA_USER`, and `TELTONIKA_PASSWORD` to `STORMWARDEN_PLUGIN_TARGET_URL`, `STORMWARDEN_PLUGIN_TARGET_USERNAME`, and `STORMWARDEN_PLUGIN_TARGET_PASSWORD`. Set the username explicitly (use `admin` if you relied on the old default), or use `STORMWARDEN_PLUGIN_TARGET_TOKEN` instead of username/password. Carry `TELTONIKA_ALLOW_INSECURE_HTTP` and `TELTONIKA_INSECURESKIPVERIFY` over to `STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP` and `STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY` if needed. Keep the data volume and bundled ID `teltonika` to retain history and recovery settings. Give replacement devices new IDs.
+
+Entries that use the shipped Teltonika scripts receive the same startup checks in any manifest. Supply an HTTPS URL with a host and without credentials, query, or fragment; HTTP requires an explicit opt-in. The HTTP and TLS flags accept `true`/`false`, `t`/`f` (case-insensitive), and `1`/`0`. An unset or empty flag defaults to false. These rules do not apply to entries using only custom scripts.
 
 To add another manufacturer without rebuilding, mount a directory of trusted scripts and a JSON configuration read-only, and pass the secrets needed by those instances to the container. For example, in `compose.override.yaml`:
 
@@ -221,7 +224,7 @@ services:
 
 `target_env` maps settings to **environment variable names**, not secret values. Each script sees only its mapped `STORMWARDEN_PLUGIN_TARGET_URL`, `STORMWARDEN_PLUGIN_TARGET_USERNAME`, `STORMWARDEN_PLUGIN_TARGET_PASSWORD`, `STORMWARDEN_PLUGIN_TARGET_TOKEN`, `STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP`, or `STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY`, plus private runtime storage in `STORMWARDEN_PLUGIN_STATE_DIR`. The directory lasts for the service process lifetime. Scripts run as the service user; the environment filter is not a sandbox.
 
-Configure the router carrying the **Stormwarden host's route** as the first managed device. It supplies the main dashboard and WAN incident evidence and is the only router eligible for automatic connection recovery. Secondary devices can monitor carrier fallback, but cannot automatically restart: host traffic cannot distinguish an idle secondary 5G carrier from genuine fallback. Additional managed devices have their own diagnostics and SIM controls. An explicit managed device takes precedence over the implicit legacy configuration. Non-managed instances can poll radio readings or events, or receive pushes with no script. Records from every source appear in History and `device-records.jsonl`.
+Configure the router carrying the **Stormwarden host's route** as the first managed device. It supplies the main dashboard and WAN incident evidence and is the only router eligible for automatic connection recovery. Secondary devices can monitor carrier fallback, but cannot automatically restart: host traffic cannot distinguish an idle secondary 5G carrier from genuine fallback. Additional managed devices have their own diagnostics and SIM controls. Non-managed instances can poll radio readings or events, or receive pushes with no script. Records from every source appear in History and `device-records.jsonl`.
 
 Enabling monitoring on a secondary router does not authorize restarts if it later becomes primary. When upgrading from shared plugin settings, Stormwarden retains those settings as monitoring preferences regardless of device order. Enable automatic recovery explicitly on the intended primary router. Upgrades directly from the pre-plugin Teltonika database retain its existing recovery authorization.
 
@@ -261,15 +264,16 @@ Send one record via HTTPS `POST <BASE_HREF>/api/v1/plugin-records` with `Authori
 
 Optional. Stormwarden polls RutOS Web API (`POST /api/login`, `GET /api/modems/status`) every 5 minutes for RSSI, RSRP, RSRQ, SINR, band, cell, operator, and carrier aggregation. Opening a WAN/DNS incident also fetches once, unless a poll already ran in that 5-minute window. One in-flight request, 5s timeout. Failures are logged and never change probe severity.
 
-Request diagnostics record connection stage, TCP/TLS timing, time to first byte, HTTP status, connection reuse, lock wait, and a safe error category. They appear in console logs and persist in SQLite for 30 days, including across restarts. Manual checks are labeled `manual`; scheduled and incident-triggered checks are labeled `poll`. Diagnostics use allowlisted fields, never credentials, headers, bodies, or raw error text. Exported endpoint settings contain only scheme, hostname/IP, and port. To investigate a failure, run a manual modem check and export that period; old failures cannot be reconstructed.
+Request diagnostics record connection stage, TCP/TLS timing, time to first byte, HTTP status, connection reuse, lock wait, and a safe error category. They appear in console logs and persist in SQLite for 30 days, including across restarts. Manual checks are labeled `manual`; scheduled and incident-triggered checks are labeled `poll`. Diagnostics use allowlisted fields, never credentials, headers, bodies, or raw error text. Plugin credentials and target URLs are omitted from exported settings. To investigate a failure, run a manual modem check and export that period; old failures cannot be reconstructed.
 
 Self-signed HTTPS:
 
 ```
-TELTONIKA_URL=https://192.168.1.1
-TELTONIKA_USER=stormwarden
-TELTONIKA_PASSWORD=...
-TELTONIKA_INSECURESKIPVERIFY=true
+STORMWARDEN_PLUGINS_FILE=/opt/stormwarden/plugins/teltonika/devices.json
+STORMWARDEN_PLUGIN_TARGET_URL=https://192.168.1.1
+STORMWARDEN_PLUGIN_TARGET_USERNAME=stormwarden
+STORMWARDEN_PLUGIN_TARGET_PASSWORD=...
+STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY=true
 ```
 
 ### Manual SIM switching (RUTX50)

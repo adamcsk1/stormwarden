@@ -53,8 +53,7 @@ func recoveryTestApp(t *testing.T) (*App, *recoveryRouter) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	a.cfg.TeltonikaURL, a.cfg.TeltonikaPassword = srv.URL, "test-password"
-	a.device = newTeltonikaClient(a.cfg)
+	a.device = newTeltonikaClient(fixtureRouterConfig{URL: srv.URL, Password: "test-password"})
 	a.device.(*teltonikaClient).recordDiagnostic = a.recordDeviceDiagnostic
 	a.recoveryProbe = func(context.Context) []Sample { return recoverySamples(false) }
 	if err := setSetting(context.Background(), a.db, recoverySettingsKey, `{"enabled":true,"cooldown_minutes":30}`); err != nil {
@@ -601,7 +600,7 @@ func TestRecoveryQueuedEmailSurvivesReopenAndCleanup(t *testing.T) {
 func TestReadOnlySecondaryCarrierMonitoring(t *testing.T) {
 	host := newTestApp(t)
 	device, router := recoveryTestApp(t)
-	p := installTestDevice(t, device, device.cfg.TeltonikaURL)
+	p := installTestDevice(t, device, device.device.(*teltonikaClient).baseURL)
 	p.ID = "backup"
 	p.Scripts = map[string]string{"read_modem_state": p.Scripts["read_modem_state"]}
 	if device.supportsRecoveryMonitoring() {
@@ -633,7 +632,7 @@ func TestReadOnlySecondaryCarrierMonitoring(t *testing.T) {
 
 func TestCarrierMonitoringDoesNotAuthorizeRecoveryAfterPromotion(t *testing.T) {
 	fixture, router := recoveryTestApp(t)
-	backup := installTestDevice(t, fixture, fixture.cfg.TeltonikaURL)
+	backup := installTestDevice(t, fixture, fixture.device.(*teltonikaClient).baseURL)
 	backup.ID = "backup"
 	cfg := fixture.cfg
 	cfg.Plugins = []*devicePlugin{{ID: "primary", Managed: true}, backup}
@@ -692,7 +691,7 @@ func TestCarrierMonitoringDoesNotAuthorizeRecoveryAfterPromotion(t *testing.T) {
 
 func TestSharedSettingsDoNotAuthorizePromotedRouterOnUpgrade(t *testing.T) {
 	a, router := recoveryTestApp(t)
-	p := installTestDevice(t, a, a.cfg.TeltonikaURL)
+	p := installTestDevice(t, a, a.device.(*teltonikaClient).baseURL)
 	p.ID = "backup"
 	cfg := a.cfg
 	cfg.Plugins = []*devicePlugin{p}
@@ -789,7 +788,7 @@ func TestRecoveryUIHiddenUntilConnected(t *testing.T) {
 	if a.modemRecoveryView(context.Background()).Visible {
 		t.Fatal("visible without Teltonika")
 	}
-	a.device = newTeltonikaClient(Config{TeltonikaURL: "https://example.test"})
+	a.device = newTeltonikaClient(fixtureRouterConfig{URL: "https://example.test"})
 	if a.modemRecoveryView(context.Background()).Visible {
 		t.Fatal("visible before connected")
 	}

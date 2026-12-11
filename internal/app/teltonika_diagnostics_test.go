@@ -34,7 +34,7 @@ func TestTeltonikaDiagnosticsPersistOutsideLocks(t *testing.T) {
 	for _, operation := range []string{"fetch", "manual", "recovery_status", "restart_connection", "incident"} {
 		t.Run(operation, func(t *testing.T) {
 			a, router := recoveryTestApp(t)
-			p := installTestDevice(t, a, a.cfg.TeltonikaURL)
+			p := installTestDevice(t, a, a.device.(*teltonikaClient).baseURL)
 			router.status.Store(strings.Replace(recoveryLTE, `"id":`, `"rsrp":-80,"id":`, 1))
 			var calls int
 			a.logger = slog.New(diagnosticLockHandler{Handler: slog.NewTextHandler(io.Discard, nil), check: func() {
@@ -158,7 +158,7 @@ func TestTeltonikaDiagnosticTimeoutStage(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer srv.Close()
-	c := newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaInsecureSkipVerify: true})
+	c := newTeltonikaClient(fixtureRouterConfig{URL: srv.URL, InsecureSkipVerify: true})
 	var got deviceDiagnostic
 	c.recordDiagnostic = func(d deviceDiagnostic) { got = d }
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -174,9 +174,7 @@ func TestTeltonikaDiagnosticsSafeExportAndRetention(t *testing.T) {
 	var logs bytes.Buffer
 	a.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	const secret = "SENTINEL-credential"
-	a.cfg.TeltonikaURL = "https://" + secret + ":" + secret + "@example.test/private/" + secret + "?token=" + secret + "#" + secret
-	a.cfg.TeltonikaPassword = secret
-	a.device = newTeltonikaClient(a.cfg)
+	a.device = newTeltonikaClient(fixtureRouterConfig{URL: "https://" + secret + ":" + secret + "@example.test/private/" + secret + "?token=" + secret + "#" + secret, Password: secret})
 	a.device.(*teltonikaClient).http.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("token=" + secret)
 	})
