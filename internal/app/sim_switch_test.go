@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -183,8 +184,10 @@ func TestManualSIMFailuresNeverReplay(t *testing.T) {
 		t.Run(fmt.Sprint(code), func(t *testing.T) {
 			a, router := simTestApp(t)
 			router.activateCode = code
-			if err := a.startSIMSwitch(context.Background(), "2"); err != nil {
-				t.Fatal(err)
+			err := a.startSIMSwitch(context.Background(), "2")
+			var uncertain unconfirmedSIMWrite
+			if err == nil || errors.As(err, &uncertain) != (code == 500) || err.Error() != a.sim.Message {
+				t.Fatalf("write outcome: %v, state: %+v", err, a.sim)
 			}
 			for i := 0; i < 3; i++ {
 				a.pollSIMStatus(context.Background(), time.Now().Add(time.Duration(i)*time.Minute))
@@ -254,8 +257,9 @@ func TestManualSIMAlreadyActiveDefaultFailureSurvivesTimeout(t *testing.T) {
 					return response, err
 				})
 			}
-			if err := a.startSIMSwitch(context.Background(), "1"); err != nil {
-				t.Fatal(err)
+			var uncertain unconfirmedSIMWrite
+			if err := a.startSIMSwitch(context.Background(), "1"); !errors.As(err, &uncertain) {
+				t.Fatalf("expected unconfirmed write, got %v", err)
 			}
 			if !strings.Contains(a.sim.DefaultError, category) {
 				t.Fatalf("default write error not retained: %+v", a.sim)
@@ -294,8 +298,9 @@ func TestManualSIMLostResponseUsesObservedState(t *testing.T) {
 		}
 		return response, err
 	})
-	if err := a.startSIMSwitch(context.Background(), "2"); err != nil {
-		t.Fatal(err)
+	var uncertain unconfirmedSIMWrite
+	if err := a.startSIMSwitch(context.Background(), "2"); !errors.As(err, &uncertain) {
+		t.Fatalf("expected unconfirmed write, got %v", err)
 	}
 	if !strings.Contains(a.sim.Message, "timeout") {
 		t.Fatal(a.sim.Message)

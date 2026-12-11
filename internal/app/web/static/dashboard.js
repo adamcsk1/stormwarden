@@ -104,13 +104,24 @@
     requests.set(event.detail.xhr, source);
   });
   // Keep idle readings silent and update focused controls in place.
+  const setSIMDisabled = (button, disabled) => {
+    if (disabled && button === document.activeElement) document.getElementById('sim-command').focus();
+    button.disabled = disabled;
+  };
+  const omitRepeatedSIMMessage = region => {
+    const observation = region?.querySelector('[data-sim-observation]');
+    if (observation && observation.textContent === document.querySelector('#sim-command p')?.textContent) {
+      observation.remove();
+    }
+  };
   document.addEventListener('htmx:oobBeforeSwap', event => {
     const {target, fragment} = event.detail;
     if (!target.closest('#sim-control')) return;
     const next = fragment.firstElementChild;
+    if (target.id === 'sim-message') omitRepeatedSIMMessage(next);
     if (target.matches('button[name="slot"]')) {
       if (target.textContent !== next.textContent) target.textContent = next.textContent;
-      target.disabled = next.disabled;
+      setSIMDisabled(target, next.disabled);
       if (!next.disabled) document.querySelector('#sim-command [data-clear-when-ready]')?.remove();
       event.preventDefault();
     } else if (target.isEqualNode(next)) event.preventDefault();
@@ -171,8 +182,11 @@
     document.addEventListener(name, finishRefresh);
   }
   document.addEventListener('htmx:afterSwap', event => {
-    if (event.target.id === 'sim-command' && event.target.querySelector('[data-sim-accepted]')) {
-      document.querySelectorAll('#sim-control button[name="slot"]').forEach(button => { button.disabled = true; });
+    if (event.target.id === 'sim-command') {
+      omitRepeatedSIMMessage(document.getElementById('sim-message'));
+      if (event.target.querySelector('[data-sim-pending]')) {
+        document.querySelectorAll('#sim-control button[name="slot"]').forEach(button => setSIMDisabled(button, true));
+      }
     }
     updateAges();
   });

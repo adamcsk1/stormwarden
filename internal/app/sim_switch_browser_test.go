@@ -27,13 +27,19 @@ func TestManualSIMBrowser(t *testing.T) {
 			router.stage = 4
 		}
 		router.configFailed = r.PathValue("state") == "denied"
+		router.activateCode = http.StatusOK
+		if r.PathValue("state") == "write-denied" {
+			router.activateCode = http.StatusForbidden
+		}
 	})
 	mux.HandleFunc("GET /sim-test", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		io.WriteString(w, `<!doctype html><html><body><p id="browser-result">RUNNING</p><script>`+simBrowserScript+`</script></body></html>`)
 	})
 	mux.HandleFunc("POST /sim-test/tick", func(w http.ResponseWriter, r *http.Request) {
-		now := time.Now().Add(30 * time.Second)
+		a.simMu.Lock()
+		now := a.sim.AttemptedAt.Add(30 * time.Second)
+		a.simMu.Unlock()
 		a.pollSIMStatus(r.Context(), now)
 		a.pollSIMStatus(r.Context(), now)
 	})
@@ -58,7 +64,7 @@ func TestManualSIMBrowser(t *testing.T) {
 	runChromeWorkerTest(t, srv.URL+"/sim-test")
 	router.mu.Lock()
 	defer router.mu.Unlock()
-	if router.switches != 2 || router.defaults != 2 || router.active != "1" || router.primary != "1" {
+	if router.switches != 3 || router.defaults != 2 || router.active != "1" || router.primary != "1" {
 		t.Fatalf("switches=%d defaults=%d active=%s primary=%s", router.switches, router.defaults, router.active, router.primary)
 	}
 }
@@ -121,11 +127,20 @@ const simBrowserScript = `
       assert(Math.abs(idleButton.getBoundingClientRect().top - position) < 1, 'Idle refresh shifted controls');
     }
     const actionError = panel().querySelector('[data-sim-action-error]');
-    for (const state of ['busy', 'denied']) {
+    for (const state of ['busy', 'ready']) {
+      await fetch('/sim-test/state/' + state, {method:'POST'});
+      await fetch('/sim-test/tick', {method:'POST'});
+      frame.contentWindow.htmx.trigger(doc.body, 'refresh-view');
+      await wait(() => idleButton.disabled === (state === 'busy'));
+      assert(doc.activeElement === actionError && actionError.getAttribute('aria-label') === 'SIM switch status', 'Passive poll lost the named focus destination');
+      assert(switchPosts === 0, 'Passive poll sent a switch request');
+    }
+    for (const state of ['busy', 'denied', 'write-denied']) {
       await fetch('/sim-test/state/' + state, {method:'POST'});
       const observed = new Promise(resolve => doc.querySelector('#sim-status').addEventListener('htmx:afterRequest', resolve, {once:true}));
       idleButton.click();
-      await wait(() => actionError.textContent.includes(state === 'busy' ? 'Modem is busy' : 'permissions'));
+      const message = state === 'busy' ? 'Modem is busy' : state === 'write-denied' ? 'Switch denied.' : 'read permissions';
+      await wait(() => actionError.textContent.includes(message));
       await observed;
       await fetch('/sim-test/state/ready', {method:'POST'});
       await fetch('/sim-test/tick', {method:'POST'});
@@ -134,6 +149,9 @@ const simBrowserScript = `
       await refreshed;
       assert(!idleButton.disabled, 'Recovered modem still disabled');
       assert(state === 'busy' ? !actionError.textContent.trim() : actionError.textContent.includes('permissions'), 'Wrong error lifetime for ' + state + ': ' + actionError.textContent);
+      if (state === 'write-denied') {
+        assert(panel().textContent.split(actionError.textContent.trim()).length === 2, 'Write denial displayed more than once');
+      }
     }
     for (const slot of ['2', '1']) {
       stage = 'requesting SIM ' + slot;
@@ -150,7 +168,10 @@ const simBrowserScript = `
       assert(!simStatus.classList.contains('live-stale') && !panel().textContent.includes('Refresh failed'), 'Canceled poll reported a failure');
       button.click();
       frame.contentWindow.htmx.trigger(doc.body, 'refresh-view');
+      const expectedFocus = slot === '2' ? actionError : doc.querySelector('#refresh-view');
+      if (slot === '1') expectedFocus.focus();
       await wait(() => actionError.textContent.includes('Switch request accepted.'));
+      assert(doc.activeElement === expectedFocus, 'Command response lost or stole keyboard focus');
       button.click(); // Acceptance arrived; the confirming status read is still in flight.
       await wait(() => panel().textContent.includes('Switching to SIM ' + slot));
       assert(switchPosts === postsBefore + 1 && actionError.textContent.includes('Switch request accepted.'), 'Missing acceptance or duplicate switch request');
@@ -162,7 +183,16 @@ const simBrowserScript = `
       frame.contentWindow.htmx.trigger(doc.body, 'refresh-view');
       await wait(() => panel().textContent.includes('SIM ' + slot + ' was active and default.') && !panel().classList.contains('htmx-settling'));
       assert(panel().textContent.includes('Active SIM: SIM ' + slot), 'Active label not refreshed');
+      assert(doc.activeElement === expectedFocus, 'Verification moved keyboard focus');
     }
+    // A pre-upgrade tab submits to the status region while its form sits outside it.
+    const oldForm = panel().querySelector('form');
+    oldForm.setAttribute('hx-target', '#sim-status');
+    const reloaded = new Promise(resolve => frame.onload = resolve);
+    oldForm.querySelector('[value="2"]').click();
+    await reloaded;
+    await wait(() => frame.contentDocument.querySelector('#sim-status')?.textContent.includes('Active SIM: SIM 1'));
+    assert(frame.contentDocument.querySelector('#sim-control form').getAttribute('hx-target') === '#sim-command', 'Legacy form survived reload');
     document.querySelector('#browser-result').textContent = 'PASS';
   } catch (error) {
     document.querySelector('#browser-result').textContent = 'FAIL: ' + error.message;
