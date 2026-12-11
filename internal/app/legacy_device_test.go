@@ -1,5 +1,6 @@
 package app
 
+// Reference adapter for the pre-plugin RutOS behavior and transport fixtures.
 import (
 	"bytes"
 	"context"
@@ -9,50 +10,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
-
-const (
-	teltonikaPollInterval = 5 * time.Minute
-	teltonikaHTTPTimeout  = 5 * time.Second
-)
-
-var modemEvidenceCategories = map[string]bool{
-	"internet_outage":        true,
-	"wan_or_isp_packet_loss": true,
-	"dns_resolution_failure": true,
-	"external_dns":           true,
-}
-
-type ModemSample struct {
-	ID          int64     `json:"id"`
-	CreatedAt   time.Time `json:"created_at"`
-	RSSI        *float64  `json:"rssi,omitempty"`
-	RSRP        *float64  `json:"rsrp,omitempty"`
-	RSRQ        *float64  `json:"rsrq,omitempty"`
-	SINR        *float64  `json:"sinr,omitempty"`
-	RSCP        *float64  `json:"rscp,omitempty"`
-	EcIo        *float64  `json:"ecio,omitempty"`
-	CACount     int       `json:"ca_count"`
-	Band        string    `json:"band,omitempty"`
-	CABands     string    `json:"ca_bands,omitempty"`
-	Operator    string    `json:"operator,omitempty"`
-	NetworkType string    `json:"network_type,omitempty"`
-	CellID      string    `json:"cell_id,omitempty"`
-	TAC         string    `json:"tac,omitempty"`
-	LTEPCI      string    `json:"lte_pci,omitempty"`
-	NRPCI       string    `json:"nr_pci,omitempty"`
-	EARFCN      string    `json:"earfcn,omitempty"`
-	NRARFCN     string    `json:"nr_arfcn,omitempty"`
-	MCC         string    `json:"mcc,omitempty"`
-	MNC         string    `json:"mnc,omitempty"`
-	Message     string    `json:"message,omitempty"`
-}
 
 type teltonikaClient struct {
 	baseURL          string
@@ -62,11 +26,7 @@ type teltonikaClient struct {
 	mu               sync.Mutex
 	session          string
 	until            time.Time
-	recordDiagnostic func(teltonikaDiagnostic)
-}
-
-func (c Config) teltonikaEnabled() bool {
-	return c.TeltonikaURL != "" && c.TeltonikaPassword != ""
+	recordDiagnostic func(deviceDiagnostic)
 }
 
 func newTeltonikaClient(cfg Config) *teltonikaClient {
@@ -82,7 +42,7 @@ func newTeltonikaClient(cfg Config) *teltonikaClient {
 		user:     cfg.TeltonikaUser,
 		password: cfg.TeltonikaPassword,
 		http: &http.Client{
-			Timeout:   teltonikaHTTPTimeout,
+			Timeout:   deviceTimeout,
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
@@ -92,7 +52,7 @@ func newTeltonikaClient(cfg Config) *teltonikaClient {
 }
 
 func (c *teltonikaClient) fetch(ctx context.Context) (ModemSample, error) {
-	ctx, flush := collectTeltonikaDiagnostics(ctx, "poll", c.recordDiagnostic)
+	ctx, flush := collectDeviceDiagnostics(ctx, "poll", c.recordDiagnostic)
 	defer flush()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -219,10 +179,6 @@ func firstRadioSample(data any) (ModemSample, bool) {
 	return ModemSample{}, false
 }
 
-type teltonikaHTTPError int
-
-func (e teltonikaHTTPError) Error() string { return fmt.Sprintf("teltonika HTTP %d", int(e)) }
-
 func (c *teltonikaClient) do(ctx context.Context, method, path string, body []byte, auth bool) (raw []byte, err error) {
 	operation := "stats"
 	if path == "/api/login" {
@@ -238,7 +194,7 @@ func (c *teltonikaClient) do(ctx context.Context, method, path string, body []by
 	status := 0
 	defer func() {
 		d := finish(status, err)
-		if attempt, ok := ctx.Value(teltonikaAttemptKey{}).(*teltonikaAttempt); ok {
+		if attempt, ok := ctx.Value(deviceAttemptKey{}).(*deviceAttempt); ok {
 			attempt.records = append(attempt.records, d)
 		} else if c.recordDiagnostic != nil {
 			c.recordDiagnostic(d)
@@ -267,158 +223,9 @@ func (c *teltonikaClient) do(ctx context.Context, method, path string, body []by
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, teltonikaHTTPError(resp.StatusCode)
+		return nil, deviceHTTPError(resp.StatusCode)
 	}
 	return raw, nil
-}
-
-func (s ModemSample) hasRadio() bool {
-	return s.RSSI != nil || s.RSRP != nil || s.RSRQ != nil || s.SINR != nil || s.RSCP != nil
-}
-
-var (
-	nrCarrierBand  = regexp.MustCompile(`(?i)^(?:5G\s+)?(?:NR\s+)?N[1-9][0-9]{0,2}$`)
-	lteCarrierBand = regexp.MustCompile(`(?i)^(?:4G\s+)?(?:LTE\s+)?B[1-9][0-9]{0,2}$`)
-)
-
-// CarrierNetwork uses radio evidence, not the router's advertised connection mode.
-func (s ModemSample) CarrierNetwork() string {
-	if validRadioChannel(s.NRARFCN, 1, 3279165) {
-		return "5G NR"
-	}
-	hasLTE := validRadioChannel(s.EARFCN, 0, 262143)
-	for _, band := range strings.FieldsFunc(s.Band+"+"+s.CABands, func(r rune) bool { return r == '+' || r == ',' }) {
-		band = strings.TrimSpace(band)
-		if nrCarrierBand.MatchString(band) {
-			return "5G NR"
-		}
-		hasLTE = hasLTE || lteCarrierBand.MatchString(band)
-	}
-	if hasLTE {
-		return "LTE"
-	}
-	return "Unknown"
-}
-
-func validRadioChannel(value string, min, max uint64) bool {
-	n, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
-	return err == nil && n >= min && n <= max
-}
-
-func (s ModemSample) evidenceLine() string {
-	if !s.hasRadio() && s.Operator == "" && s.NetworkType == "" {
-		return ""
-	}
-	parts := []string{"modem"}
-	if s.RSRP != nil {
-		parts = append(parts, fmt.Sprintf("rsrp=%.0fdBm", *s.RSRP))
-	}
-	if s.RSRQ != nil {
-		parts = append(parts, fmt.Sprintf("rsrq=%.0fdB", *s.RSRQ))
-	}
-	if s.SINR != nil {
-		parts = append(parts, fmt.Sprintf("sinr=%.1fdB", *s.SINR))
-	}
-	if s.RSSI != nil {
-		parts = append(parts, fmt.Sprintf("rssi=%.0fdBm", *s.RSSI))
-	}
-	if s.Band != "" {
-		parts = append(parts, "band="+s.Band)
-	}
-	if s.CACount > 0 {
-		ca := fmt.Sprintf("ca=%d", s.CACount)
-		if s.CABands != "" {
-			ca += "(" + s.CABands + ")"
-		}
-		parts = append(parts, ca)
-	}
-	if s.Operator != "" {
-		parts = append(parts, "operator="+s.Operator)
-	}
-	if s.NetworkType != "" {
-		parts = append(parts, "type="+s.NetworkType)
-	}
-	if s.CellID != "" {
-		parts = append(parts, "cell="+s.CellID)
-	}
-	if g := radioGrade(s); g != "" {
-		parts = append(parts, "grade="+g)
-	}
-	return strings.Join(parts, " ")
-}
-
-func gradeRank(g string) int {
-	switch g {
-	case "good":
-		return 1
-	case "fair":
-		return 2
-	case "poor":
-		return 3
-	default:
-		return 0
-	}
-}
-
-func rsrpGrade(v float64) string {
-	switch {
-	case v >= -80:
-		return "excellent"
-	case v >= -90:
-		return "good"
-	case v >= -100:
-		return "fair"
-	default:
-		return "poor"
-	}
-}
-
-func rsrqGrade(v float64) string {
-	switch {
-	case v >= -10:
-		return "excellent"
-	case v >= -15:
-		return "good"
-	case v > -20:
-		return "fair"
-	default:
-		return "poor"
-	}
-}
-
-func sinrGrade(v float64) string {
-	switch {
-	case v >= 20:
-		return "excellent"
-	case v >= 13:
-		return "good"
-	case v > 0:
-		return "fair"
-	default:
-		return "poor"
-	}
-}
-
-func radioGrade(s ModemSample) string {
-	worst := ""
-	consider := func(g string) {
-		if g == "" {
-			return
-		}
-		if worst == "" || gradeRank(g) > gradeRank(worst) {
-			worst = g
-		}
-	}
-	if s.RSRP != nil {
-		consider(rsrpGrade(*s.RSRP))
-	}
-	if s.RSRQ != nil {
-		consider(rsrqGrade(*s.RSRQ))
-	}
-	if s.SINR != nil {
-		consider(sinrGrade(*s.SINR))
-	}
-	return worst
 }
 
 func parseModemStats(v any) ModemSample {
@@ -631,126 +438,277 @@ func walkJSON(v any, depth int, fn func(key string, val any, depth int) bool) bo
 	return true
 }
 
-func (a *App) modemLoop(ctx context.Context) {
-	if a.teltonika == nil {
-		return
+// Match both physical slots on one modem; never guess with eSIMs or duplicate profiles.
+func parseSIMCards(raw []byte, modem string) ([2]deviceSIMCard, error) {
+	var envelope struct {
+		Success bool            `json:"success"`
+		Data    []deviceSIMCard `json:"data"`
 	}
-	a.pollModem(ctx)
-	ticker := time.NewTicker(teltonikaPollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			a.pollModem(ctx)
+	var cards [2]deviceSIMCard
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return cards, errors.New("invalid SIM configuration")
+	}
+	if !envelope.Success {
+		return cards, errors.New("SIM configuration rejected")
+	}
+	for _, card := range envelope.Data {
+		if card.Modem != modem {
+			continue
+		}
+		if (card.Position != "1" && card.Position != "2") || card.ESIMProfile != "" || !validRecoveryModemID(card.ID) || (card.Primary != "0" && card.Primary != "1") {
+			return cards, errors.New("unsupported SIM configuration")
+		}
+		i := int(card.Position[0] - '1')
+		if cards[i].ID != "" {
+			return cards, errors.New("ambiguous SIM configuration")
+		}
+		cards[i] = card
+	}
+	if cards[0].ID == "" || cards[1].ID == "" || cards[0].ID == cards[1].ID || cards[0].Primary == cards[1].Primary {
+		return cards, errors.New("expected two physical SIM slots and one default")
+	}
+	return cards, nil
+}
+
+func (c *teltonikaClient) simCards(ctx context.Context, modem string) ([2]deviceSIMCard, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.ensureSession(ctx); err != nil {
+		return [2]deviceSIMCard{}, err
+	}
+	raw, err := c.do(ctx, http.MethodGet, "/api/sim_cards/config", nil, true)
+	if isTeltonikaAuthErr(err) {
+		c.session = ""
+		if err = c.ensureSession(ctx); err == nil {
+			raw, err = c.do(ctx, http.MethodGet, "/api/sim_cards/config", nil, true)
 		}
 	}
-}
-
-func (a *App) pollModem(ctx context.Context) {
-	if a.teltonika == nil {
-		return
-	}
-	sample, skipped, err := a.takeModemSample(ctx, false)
-	if skipped {
-		return
-	}
 	if err != nil {
-		a.logger.Error("teltonika modem poll failed", "error", teltonikaErrorCategory(err))
-		return
+		return [2]deviceSIMCard{}, err
 	}
-	a.updateRadioIncident(ctx, sample)
+	return parseSIMCards(raw, modem)
 }
 
-func (a *App) takeModemSample(ctx context.Context, force bool) (ModemSample, bool, error) {
-	if a.teltonika == nil {
-		return ModemSample{}, true, nil
+// Activation cycles the two physical slots; setting the default is a separate write.
+func (c *teltonikaClient) selectSIM(ctx context.Context, card deviceSIMCard, activate bool) error {
+	if !validRecoveryModemID(card.ID) || !validRecoveryModemID(card.Modem) || (card.Position != "1" && card.Position != "2") {
+		return errors.New("invalid SIM target")
 	}
-	trigger := "poll"
-	if force {
-		trigger = "manual"
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.ensureSession(ctx); err != nil {
+		return err
 	}
-	ctx, flush := collectTeltonikaDiagnostics(ctx, trigger, a.recordTeltonikaDiagnostic)
+	method, path, body := http.MethodPut, "/api/sim_cards/config/"+url.PathEscape(card.ID), []byte(`{"data":{"primary":"1"}}`)
+	if activate {
+		method, path, body = http.MethodPost, "/api/modems/"+url.PathEscape(card.Modem)+"/actions/switch_sim", nil
+	}
+	// Never replay a write, including after authentication or transport errors.
+	raw, err := c.do(ctx, method, path, body, true)
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Success bool `json:"success"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return errors.New("invalid SIM switch response")
+	}
+	if !result.Success {
+		return errors.New("SIM switch rejected")
+	}
+	return nil
+}
+
+// Status may be a bulk envelope. Never pick an arbitrary modem to restart.
+func parseRecoveryModemStatus(raw []byte) (recoveryModemStatus, error) {
+	var envelope struct {
+		Success *bool `json:"success"`
+		Data    any   `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return recoveryModemStatus{}, err
+	}
+	if envelope.Success == nil || !*envelope.Success {
+		return recoveryModemStatus{}, errors.New("modem status rejected")
+	}
+	var modems []map[string]any
+	incomplete := false
+	var visit func(any)
+	visit = func(v any) {
+		switch v := v.(type) {
+		case []any:
+			for _, child := range v {
+				visit(child)
+			}
+		case map[string]any:
+			if value, exists := v["success"]; exists {
+				if success, ok := value.(bool); !ok || !success {
+					incomplete = true
+					return
+				}
+			}
+			if data, ok := v["data"]; ok {
+				visit(data)
+				return
+			}
+			if _, ok := v["id"]; ok {
+				modems = append(modems, v)
+			} else {
+				for _, key := range []string{"active_sim", "data_conn_state", "conntype", "rssi", "rsrp"} {
+					if _, exists := v[key]; exists {
+						incomplete = true
+					}
+				}
+			}
+		}
+	}
+	visit(envelope.Data)
+	if incomplete || len(modems) != 1 {
+		return recoveryModemStatus{}, errors.New("recovery requires exactly one modem")
+	}
+	m := modems[0]
+	id, _ := m["id"].(string)
+	if !validRecoveryModemID(id) {
+		return recoveryModemStatus{}, errors.New("invalid modem ID")
+	}
+	s := recoveryModemStatus{ID: id}
+	if sim, ok := asFloat(m["active_sim"]); ok && (sim == 1 || sim == 2) {
+		s.SIM = strconv.Itoa(int(sim))
+	}
+	network := parseModemStats(m).CarrierNetwork()
+	s.FiveG, s.Fallback = network == "5G NR", network == "LTE"
+	state, _ := m["data_conn_state"].(string)
+	s.Connected = state == "Connected"
+	s.Safe = s.SIM != "" && (state == "Connected" || state == "Disconnected")
+	s.SwitchSafe = s.Safe
+	if stage, exists := m["mobile_stage"]; exists {
+		n, ok := asFloat(stage)
+		if !ok || (n != 3 && n != 19) {
+			s.Safe = false
+			s.SwitchSafe = false
+		}
+		// A failed, absent, or locked SIM can be switched away from, but not restarted.
+		if ok && (n == 1 || n == 2 || n == 5 || n == 6 || n == 7) {
+			s.SwitchSafe = s.SIM != "" && (state == "Connected" || state == "Disconnected" || state == "Unknown")
+		}
+	}
+	for _, key := range []string{"is_busy", "data_off", "offline", "disabled", "blocked"} {
+		if value, exists := m[key]; exists && !recoveryFalse(value) {
+			s.Safe, s.SwitchSafe = false, false
+		}
+	}
+	return s, nil
+}
+
+func recoveryFalse(v any) bool {
+	switch v := v.(type) {
+	case bool:
+		return !v
+	case float64:
+		return v == 0
+	case string:
+		return v == "0" || v == "false"
+	}
+	return false
+}
+
+func (c *teltonikaClient) recoveryStatus(ctx context.Context) (recoveryModemStatus, error) {
+	ctx, flush := collectDeviceDiagnostics(ctx, "recovery", c.recordDiagnostic)
 	defer flush()
-	lockStart := time.Now()
-	if force {
-		a.modemMu.Lock()
-	} else if !a.modemMu.TryLock() {
-		return ModemSample{}, true, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.ensureSession(ctx); err != nil {
+		return recoveryModemStatus{}, err
 	}
-	defer a.modemMu.Unlock()
-	attempt := ctx.Value(teltonikaAttemptKey{}).(*teltonikaAttempt)
-	attempt.lockWait = time.Since(lockStart)
-	if !force && !a.lastModemAttempt.IsZero() && time.Since(a.lastModemAttempt) < teltonikaPollInterval {
-		return ModemSample{}, true, nil
+	raw, err := c.do(ctx, http.MethodGet, "/api/modems/status", nil, true)
+	if isTeltonikaAuthErr(err) {
+		c.session = ""
+		if err = c.ensureSession(ctx); err == nil {
+			raw, err = c.do(ctx, http.MethodGet, "/api/modems/status", nil, true)
+		}
 	}
-	a.lastModemAttempt = time.Now()
-	pollCtx, cancel := context.WithTimeout(ctx, teltonikaHTTPTimeout)
-	defer cancel()
-	sample, err := a.teltonika.fetch(pollCtx)
-	attempt.records = append(attempt.records, teltonikaDiagnostic{
-		CreatedAt: a.lastModemAttempt.UTC(), Operation: "fetch", Trigger: trigger,
-		Stage: "complete", Result: teltonikaErrorCategory(err),
-		ElapsedMS:  float64(time.Since(a.lastModemAttempt)) / float64(time.Millisecond),
-		LockWaitMS: float64(attempt.lockWait) / float64(time.Millisecond),
-		TimeoutMS:  float64(teltonikaHTTPTimeout.Milliseconds()),
-	})
 	if err != nil {
-		return ModemSample{}, false, err
+		return recoveryModemStatus{}, err
 	}
-	sample.CreatedAt = time.Now()
-	if err := insertModemSample(ctx, a.db, sample); err != nil {
-		a.logger.Error("modem sample persistence failed", "error", err)
-	}
-	return sample, false, nil
+	return parseRecoveryModemStatus(raw)
 }
 
-func (a *App) updateRadioIncident(ctx context.Context, s ModemSample) {
-	observed := map[string]bool{"radio_poor": true}
-	if radioGrade(s) != "poor" {
-		a.updateIncidents(ctx, nil, observed)
-		return
+func (c *teltonikaClient) restartConnection(ctx context.Context, id string) error {
+	if !validRecoveryModemID(id) {
+		return errors.New("invalid modem ID")
 	}
-	issue := Sample{
-		CreatedAt:       time.Now(),
-		ProbeType:       "aggregate",
-		Target:          "radio_poor",
-		Severity:        Error,
-		Message:         "Teltonika radio poor: " + s.evidenceLine(),
-		incidentContext: s.evidenceLine(),
+	ctx, flush := collectDeviceDiagnostics(ctx, "recovery", c.recordDiagnostic)
+	defer flush()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.ensureSession(ctx); err != nil {
+		return err
 	}
-	a.updateIncidents(ctx, []Sample{issue}, observed)
+	// Never replay a write: a timeout may mean the command already ran.
+	raw, err := c.do(ctx, http.MethodPost, "/api/modems/"+url.PathEscape(id)+"/actions/restart_connection", nil, true)
+	if err != nil {
+		return err
+	}
+	var result struct {
+		Success bool `json:"success"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return err
+	}
+	if !result.Success {
+		return errors.New("restart connection rejected")
+	}
+	return nil
 }
 
-func wantsModemEvidence(issue Sample) bool {
-	if modemEvidenceCategories[issue.Target] {
-		return true
+// Trace callbacks may run concurrently, including after Do returns.
+func traceTeltonika(ctx context.Context, operation string) (context.Context, func(int, error) deviceDiagnostic) {
+	start := time.Now()
+	d := deviceDiagnostic{CreatedAt: start.UTC(), Operation: operation, Stage: "connection", TimeoutMS: float64(deviceTimeout.Milliseconds())}
+	if attempt, ok := ctx.Value(deviceAttemptKey{}).(*deviceAttempt); ok {
+		d.Trigger, d.LockWaitMS = attempt.trigger, float64(attempt.lockWait)/float64(time.Millisecond)
 	}
-	return issue.diagnosis != nil && modemEvidenceCategories[issue.diagnosis.Classification]
-}
-
-func (a *App) attachModemEvidence(ctx context.Context, issue *Sample) {
-	if issue == nil || !wantsModemEvidence(*issue) {
-		return
+	if deadline, ok := ctx.Deadline(); ok {
+		d.TimeoutMS = min(d.TimeoutMS, max(0, float64(time.Until(deadline))/float64(time.Millisecond)))
 	}
-	line := a.modemEvidenceLine(ctx)
-	if line == "" {
-		return
+	var mu sync.Mutex
+	var tcpStart, tlsStart time.Time
+	set := func(f func()) { mu.Lock(); defer mu.Unlock(); f() }
+	duration := func(start time.Time) *float64 { v := float64(time.Since(start)) / float64(time.Millisecond); return &v }
+	trace := &httptrace.ClientTrace{
+		DNSStart:          func(httptrace.DNSStartInfo) { set(func() { d.Stage = "dns" }) },
+		ConnectStart:      func(_, _ string) { set(func() { d.Stage = "tcp_connect"; tcpStart = time.Now() }) },
+		ConnectDone:       func(_, _ string, _ error) { set(func() { d.TCPMS = duration(tcpStart) }) },
+		TLSHandshakeStart: func() { set(func() { d.Stage = "tls_handshake"; tlsStart = time.Now() }) },
+		TLSHandshakeDone:  func(_ tls.ConnectionState, _ error) { set(func() { d.TLSMS = duration(tlsStart) }) },
+		GotConn:           func(info httptrace.GotConnInfo) { set(func() { d.Reused = info.Reused; d.Stage = "write_request" }) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			set(func() {
+				if info.Err == nil {
+					d.Stage = "response_headers"
+				}
+			})
+		},
+		GotFirstResponseByte: func() { set(func() { d.FirstByteMS = duration(start) }) },
 	}
-	if issue.incidentContext == "" {
-		issue.incidentContext = line
-		return
+	return httptrace.WithClientTrace(ctx, trace), func(status int, err error) deviceDiagnostic {
+		mu.Lock()
+		defer mu.Unlock()
+		result := d
+		result.Status, result.Result = status, deviceErrorCategory(err)
+		result.ElapsedMS = float64(time.Since(start)) / float64(time.Millisecond)
+		if status != 0 {
+			result.Stage = "response_body"
+		}
+		var httpErr deviceHTTPError
+		if errors.As(err, &httpErr) {
+			result.Result = "http_error"
+			result.Stage = "complete"
+		}
+		if err == nil {
+			result.Stage = "complete"
+		}
+		return result
 	}
-	if !strings.Contains(issue.incidentContext, line) {
-		issue.incidentContext += "\n" + line
-	}
-}
-
-func (a *App) modemEvidenceLine(ctx context.Context) string {
-	sample, err := latestModemSample(ctx, a.db)
-	if err != nil || sample == nil {
-		return ""
-	}
-	return sample.evidenceLine()
 }

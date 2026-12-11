@@ -1,0 +1,23 @@
+[
+  {
+    "id": "teltonika",
+    "name": "Teltonika",
+    "managed": true,
+    "scripts": {
+      "read_radio": "/opt/stormwarden/plugins/teltonika/read_radio.py",
+      "read_modem_state": "/opt/stormwarden/plugins/teltonika/read_modem_state.py",
+      "read_sim_state": "/opt/stormwarden/plugins/teltonika/read_sim_state.py",
+      "activate_sim": "/opt/stormwarden/plugins/teltonika/activate_sim.py",
+      "set_default_sim": "/opt/stormwarden/plugins/teltonika/set_default_sim.py",
+      "restart_connection": "/opt/stormwarden/plugins/teltonika/restart_connection.py"
+    },
+    "target_env": {
+      "URL": "STORMWARDEN_PLUGIN_TARGET_URL",
+      "USERNAME": "STORMWARDEN_PLUGIN_TARGET_USERNAME",
+      "PASSWORD": "STORMWARDEN_PLUGIN_TARGET_PASSWORD",
+      "TOKEN": "STORMWARDEN_PLUGIN_TARGET_TOKEN",
+      "ALLOW_INSECURE_HTTP": "STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP",
+      "INSECURE_SKIP_VERIFY": "STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY"
+    }
+  }
+]

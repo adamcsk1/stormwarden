@@ -47,6 +47,10 @@ func openDB(path string) (*sql.DB, error) {
 }
 
 func migrate(db *sql.DB) error {
+	// Check the original schema before creating plugin_records below.
+	if err := migrateCarrierMonitoring(db); err != nil {
+		return err
+	}
 	_, err := db.Exec(`
 CREATE TABLE IF NOT EXISTS samples (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,7 +85,9 @@ CREATE TABLE IF NOT EXISTS incidents (
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_started ON incidents(started_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_active_category ON incidents(category) WHERE ended_at IS NULL;
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS plugin_records(source TEXT NOT NULL, observed_at TEXT NOT NULL, record_id TEXT, record TEXT NOT NULL, UNIQUE(source,record_id));
+CREATE INDEX IF NOT EXISTS idx_plugin_records_time ON plugin_records(observed_at);
+CREATE TABLE IF NOT EXISTS radio_evidence(source TEXT PRIMARY KEY, observed_at TEXT NOT NULL, counted_at TEXT NOT NULL, poor BOOLEAN NOT NULL, cycles INTEGER NOT NULL, first_evidence TEXT NOT NULL);
 INSERT OR IGNORE INTO settings(key, value) VALUES ('profile', 'low');
 CREATE TABLE IF NOT EXISTS exports (
   id TEXT PRIMARY KEY,
@@ -209,6 +215,14 @@ CREATE TABLE IF NOT EXISTS daily_rollups_v2 (
   last_mail_attempt TEXT NOT NULL DEFAULT '',
   mailed_at TEXT NOT NULL DEFAULT ''
 )`); err != nil {
+		return err
+	}
+	for _, table := range []string{"modem_samples", "modem_recovery_attempts"} {
+		if err := ensureColumn(db, table, "source", "TEXT NOT NULL DEFAULT 'teltonika'"); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_modem_samples_source_time ON modem_samples(source,created_at DESC,id DESC)`); err != nil {
 		return err
 	}
 	if value, _ := setting(context.Background(), db, "fixed_timestamps_v1"); value != "done" {
@@ -522,7 +536,7 @@ func openIncident(ctx context.Context, db *sql.DB, s Sample) error {
 	return openIncidentWithPeak(ctx, db, s, s)
 }
 
-func openIncidentWithPeak(ctx context.Context, db *sql.DB, current, peak Sample) error {
+func openIncidentWithPeak(ctx context.Context, db sampleWriter, current, peak Sample) error {
 	doc := evidenceFromSample(peak)
 	if current.Severity != peak.Severity || current.Message != peak.Message || current.DurationMS != peak.DurationMS {
 		doc.Events = append(doc.Events, incidentEvidence(current))
@@ -540,12 +554,17 @@ func openIncidentWithPeak(ctx context.Context, db *sql.DB, current, peak Sample)
 	return err
 }
 
-func closeIncident(ctx context.Context, db *sql.DB, id int64) error {
+func closeIncident(ctx context.Context, db sampleWriter, id int64) error {
 	_, err := db.ExecContext(ctx, `UPDATE incidents SET ended_at=? WHERE id=? AND ended_at IS NULL`, dbTime(time.Now()), id)
 	return err
 }
 
-func updateIncident(ctx context.Context, db *sql.DB, id int64, s Sample, peakSeverity Severity, promotePeak bool) error {
+type incidentWriter interface {
+	sampleWriter
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func updateIncident(ctx context.Context, db incidentWriter, id int64, s Sample, peakSeverity Severity, promotePeak bool) error {
 	var existing string
 	if err := db.QueryRowContext(ctx, `SELECT evidence FROM incidents WHERE id=? AND ended_at IS NULL`, id).Scan(&existing); err != nil {
 		return err
@@ -719,16 +738,23 @@ func scanNullFloat(n sql.NullFloat64) *float64 {
 	return &v
 }
 
-func insertModemSample(ctx context.Context, db *sql.DB, s ModemSample) error {
-	_, err := db.ExecContext(ctx, `INSERT INTO modem_samples(created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+type sampleWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func insertModemSample(ctx context.Context, db sampleWriter, s ModemSample) error {
+	if s.Source == "" {
+		s.Source = "teltonika"
+	}
+	_, err := db.ExecContext(ctx, `INSERT INTO modem_samples(created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message,source)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?)`,
 		dbTime(s.CreatedAt), nullFloat(s.RSSI), nullFloat(s.RSRP), nullFloat(s.RSRQ), nullFloat(s.SINR), nullFloat(s.RSCP), nullFloat(s.EcIo),
-		s.CACount, s.Band, s.CABands, s.Operator, s.NetworkType, s.CellID, s.TAC, s.LTEPCI, s.NRPCI, s.EARFCN, s.NRARFCN, s.MCC, s.MNC, s.Message)
+		s.CACount, s.Band, s.CABands, s.Operator, s.NetworkType, s.CellID, s.TAC, s.LTEPCI, s.NRPCI, s.EARFCN, s.NRARFCN, s.MCC, s.MNC, s.Message, s.Source)
 	return err
 }
 
-func latestModemSample(ctx context.Context, db *sql.DB) (*ModemSample, error) {
-	row := db.QueryRowContext(ctx, `SELECT id, created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message FROM modem_samples ORDER BY id DESC LIMIT 1`)
+func latestModemSample(ctx context.Context, db *sql.DB, source ...string) (*ModemSample, error) {
+	row := db.QueryRowContext(ctx, `SELECT id, created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message,source FROM modem_samples WHERE source=? ORDER BY created_at DESC,id DESC LIMIT 1`, sourceID(source))
 	s, err := scanModemSample(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -740,7 +766,7 @@ func latestModemSample(ctx context.Context, db *sql.DB) (*ModemSample, error) {
 }
 
 func modemSamplesBetween(ctx context.Context, db *sql.DB, from, to time.Time, limit int) ([]ModemSample, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id, created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message
+	rows, err := db.QueryContext(ctx, `SELECT id, created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message,source
 FROM modem_samples WHERE created_at>=? AND created_at<? ORDER BY created_at LIMIT ?`, dbTime(from), dbTime(to), limit)
 	if err != nil {
 		return nil, err
@@ -762,10 +788,10 @@ type modemDayStats struct {
 	MinRSRP, MaxRSRP, MinRSRQ, MaxRSRQ, MinSINR, MaxSINR, MinRSSI, MaxRSSI sql.NullFloat64
 }
 
-func modemStatsSince(ctx context.Context, db *sql.DB, since time.Time) (modemDayStats, error) {
+func modemStatsSince(ctx context.Context, db *sql.DB, since time.Time, source ...string) (modemDayStats, error) {
 	var s modemDayStats
 	err := db.QueryRowContext(ctx, `SELECT COUNT(*), MIN(rsrp), MAX(rsrp), MIN(rsrq), MAX(rsrq), MIN(sinr), MAX(sinr), MIN(rssi), MAX(rssi)
-FROM modem_samples WHERE created_at>=?`, dbTime(since)).Scan(&s.Samples, &s.MinRSRP, &s.MaxRSRP, &s.MinRSRQ, &s.MaxRSRQ, &s.MinSINR, &s.MaxSINR, &s.MinRSSI, &s.MaxRSSI)
+FROM modem_samples WHERE created_at>=? AND source=?`, dbTime(since), sourceID(source)).Scan(&s.Samples, &s.MinRSRP, &s.MaxRSRP, &s.MinRSRQ, &s.MaxRSRQ, &s.MinSINR, &s.MaxSINR, &s.MinRSSI, &s.MaxRSSI)
 	return s, err
 }
 
@@ -777,7 +803,7 @@ func scanModemSample(row modemRow) (ModemSample, error) {
 	var s ModemSample
 	var created string
 	var rssi, rsrp, rsrq, sinr, rscp, ecio sql.NullFloat64
-	err := row.Scan(&s.ID, &created, &rssi, &rsrp, &rsrq, &sinr, &rscp, &ecio, &s.CACount, &s.Band, &s.CABands, &s.Operator, &s.NetworkType, &s.CellID, &s.TAC, &s.LTEPCI, &s.NRPCI, &s.EARFCN, &s.NRARFCN, &s.MCC, &s.MNC, &s.Message)
+	err := row.Scan(&s.ID, &created, &rssi, &rsrp, &rsrq, &sinr, &rscp, &ecio, &s.CACount, &s.Band, &s.CABands, &s.Operator, &s.NetworkType, &s.CellID, &s.TAC, &s.LTEPCI, &s.NRPCI, &s.EARFCN, &s.NRARFCN, &s.MCC, &s.MNC, &s.Message, &s.Source)
 	if err != nil {
 		return ModemSample{}, err
 	}
@@ -793,7 +819,7 @@ func clearRecordedData(ctx context.Context, db *sql.DB) error {
 	}
 	defer tx.Rollback()
 	for _, table := range []string{
-		"samples", "incidents", "modem_samples", "teltonika_diagnostics",
+		"samples", "incidents", "modem_samples", "teltonika_diagnostics", "plugin_records", "radio_evidence",
 		"quarter_hour_rollups", "hourly_rollups", "daily_rollups",
 		"quarter_hour_rollups_v2", "hourly_rollups_v2", "daily_rollups_v2",
 	} {
@@ -835,13 +861,16 @@ avg_mbps=((avg_mbps*samples)+(excluded.avg_mbps*excluded.samples))/(samples+excl
 	if _, err := tx.ExecContext(ctx, `DELETE FROM samples WHERE created_at < ?`, cutoff); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_records WHERE observed_at < ?`, cutoff); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM teltonika_diagnostics WHERE created_at < ?`, cutoff); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM modem_samples WHERE created_at < ?`, cutoff); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM modem_recovery_attempts WHERE created_at < ? AND mailed_at <> '' AND id <> (SELECT MAX(id) FROM modem_recovery_attempts)`, cutoff); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM modem_recovery_attempts WHERE created_at < ? AND mailed_at <> '' AND id NOT IN (SELECT MAX(id) FROM modem_recovery_attempts GROUP BY source)`, cutoff); err != nil {
 		return err
 	}
 	return tx.Commit()

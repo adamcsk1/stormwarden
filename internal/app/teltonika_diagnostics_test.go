@@ -24,7 +24,7 @@ type diagnosticLockHandler struct {
 }
 
 func (h diagnosticLockHandler) Handle(ctx context.Context, record slog.Record) error {
-	if record.Message == "teltonika request" {
+	if record.Message == "device request" {
 		h.check()
 	}
 	return h.Handler.Handle(ctx, record)
@@ -34,11 +34,18 @@ func TestTeltonikaDiagnosticsPersistOutsideLocks(t *testing.T) {
 	for _, operation := range []string{"fetch", "manual", "recovery_status", "restart_connection", "incident"} {
 		t.Run(operation, func(t *testing.T) {
 			a, router := recoveryTestApp(t)
+			p := installTestDevice(t, a, a.cfg.TeltonikaURL)
 			router.status.Store(strings.Replace(recoveryLTE, `"id":`, `"rsrp":-80,"id":`, 1))
 			var calls int
 			a.logger = slog.New(diagnosticLockHandler{Handler: slog.NewTextHandler(io.Discard, nil), check: func() {
 				calls++
-				for name, mu := range map[string]*sync.Mutex{"client": &a.teltonika.mu, "modem": &a.modemMu, "incident": &a.incidentMu} {
+				select {
+				case p.gate <- struct{}{}:
+					<-p.gate
+				default:
+					t.Error("diagnostic persisted during script invocation")
+				}
+				for name, mu := range map[string]*sync.Mutex{"modem": &a.modemMu, "incident": &a.incidentMu} {
 					if !mu.TryLock() {
 						t.Errorf("diagnostic persisted under %s lock", name)
 					} else {
@@ -49,13 +56,13 @@ func TestTeltonikaDiagnosticsPersistOutsideLocks(t *testing.T) {
 			ctx := context.Background()
 			switch operation {
 			case "fetch":
-				_, _ = a.teltonika.fetch(ctx)
+				_, _ = a.device.fetch(ctx)
 			case "manual":
 				_, _, _ = a.takeModemSample(ctx, true)
 			case "recovery_status":
-				_, _ = a.teltonika.recoveryStatus(ctx)
+				_, _ = a.device.recoveryStatus(ctx)
 			case "restart_connection":
-				_ = a.teltonika.restartConnection(ctx, "1-1.4")
+				_ = a.device.restartConnection(ctx, "1-1.4")
 			case "incident":
 				issue := Sample{ProbeType: "aggregate", Target: "internet_outage", Severity: Error, Message: "test outage"}
 				a.updateIncident(ctx, issue)
@@ -79,7 +86,7 @@ func TestTeltonikaRecoveryDiagnosticsAndClearCompleteConcurrently(t *testing.T) 
 	for _, work := range []func(){
 		func() {
 			for range 10 {
-				_, _ = a.teltonika.recoveryStatus(ctx)
+				_, _ = a.device.recoveryStatus(ctx)
 			}
 		},
 		func() {
@@ -130,7 +137,7 @@ func TestTeltonikaDiagnosticStagesAndLateCallbacks(t *testing.T) {
 	if got := finish(200, context.DeadlineExceeded); got.Stage != "response_body" {
 		t.Fatalf("body: %+v", got)
 	}
-	if got := finish(403, teltonikaHTTPError(403)); got.Result != "http_error" || got.Stage != "complete" || got.Status != 403 {
+	if got := finish(403, deviceHTTPError(403)); got.Result != "http_error" || got.Stage != "complete" || got.Status != 403 {
 		t.Fatalf("HTTP: %+v", got)
 	}
 	done := make(chan struct{})
@@ -152,8 +159,8 @@ func TestTeltonikaDiagnosticTimeoutStage(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := newTeltonikaClient(Config{TeltonikaURL: srv.URL, TeltonikaInsecureSkipVerify: true})
-	var got teltonikaDiagnostic
-	c.recordDiagnostic = func(d teltonikaDiagnostic) { got = d }
+	var got deviceDiagnostic
+	c.recordDiagnostic = func(d deviceDiagnostic) { got = d }
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	_, err := c.do(ctx, http.MethodPost, "/api/login", nil, false)
@@ -169,19 +176,19 @@ func TestTeltonikaDiagnosticsSafeExportAndRetention(t *testing.T) {
 	const secret = "SENTINEL-credential"
 	a.cfg.TeltonikaURL = "https://" + secret + ":" + secret + "@example.test/private/" + secret + "?token=" + secret + "#" + secret
 	a.cfg.TeltonikaPassword = secret
-	a.teltonika = newTeltonikaClient(a.cfg)
-	a.teltonika.http.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+	a.device = newTeltonikaClient(a.cfg)
+	a.device.(*teltonikaClient).http.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("token=" + secret)
 	})
 	a.pollModem(context.Background())
 	// A hostile API response must not leak through the poll error either.
-	a.teltonika.http.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+	a.device.(*teltonikaClient).http.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"success":false,"errors":[{"error":"` + secret + `"}]}`)), Header: make(http.Header)}, nil
 	})
 	a.lastModemAttempt = time.Time{}
 	a.pollModem(context.Background())
 	calls := 0
-	a.teltonika.http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+	a.device.(*teltonikaClient).http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
 		body := `{"success":true,"data":{"token":"` + secret + `","expires":300}}`
 		if calls > 1 {
@@ -195,8 +202,8 @@ func TestTeltonikaDiagnosticsSafeExportAndRetention(t *testing.T) {
 	if _, skipped, err := a.takeModemSample(context.Background(), true); err != nil || skipped {
 		t.Fatalf("manual fetch: skipped=%v err=%v", skipped, err)
 	}
-	old := teltonikaDiagnostic{CreatedAt: time.Now().Add(-40 * 24 * time.Hour), Operation: "login", Result: "timeout", Stage: "tcp_connect"}
-	a.recordTeltonikaDiagnostic(old)
+	old := deviceDiagnostic{CreatedAt: time.Now().Add(-40 * 24 * time.Hour), Operation: "login", Result: "timeout", Stage: "tcp_connect"}
+	a.recordDeviceDiagnostic(old)
 	if strings.Contains(logs.String(), secret) {
 		t.Fatal("credential in console logs")
 	}
@@ -232,7 +239,7 @@ func TestTeltonikaDiagnosticsSafeExportAndRetention(t *testing.T) {
 			if len(lines) != 7 {
 				t.Fatalf("want 7 records, got %d", len(lines))
 			}
-			var d teltonikaDiagnostic
+			var d deviceDiagnostic
 			if err := json.Unmarshal([]byte(lines[0]), &d); err != nil {
 				t.Fatal(err)
 			}

@@ -1,0 +1,1 @@
+{{define "plugin-history.html"}}{{if .}}<ul>{{range .}}<li><time datetime="{{isoTime .Record.ObservedAt}}">{{localTime .Record.ObservedAt}}</time> · {{.Name}} · {{.Record.Summary}}</li>{{end}}</ul>{{else}}<p>No device records yet.</p>{{end}}{{end}}

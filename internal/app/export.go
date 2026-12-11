@@ -227,7 +227,7 @@ func (a *App) writeExport(ctx context.Context, zw *zip.Writer, from, to time.Tim
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(json_extract(record, '$.result') <> 'ok'), 0) FROM teltonika_diagnostics WHERE created_at>=? AND created_at<?`, fromText, toText).Scan(&diagnosticCount, &diagnosticFailures); err != nil {
 		return err
 	}
-	summary += fmt.Sprintf("\n## Teltonika diagnostics\n\n- Records: %d (requests and fetch outcomes)\n- Non-OK records: %d\n- See teltonika-diagnostics.jsonl for connection stages and timing. Diagnostics begin with the instrumented version; older failures cannot be reconstructed.\n", diagnosticCount, diagnosticFailures)
+	summary += fmt.Sprintf("\n## Device diagnostics\n\n- Records: %d (requests and fetch outcomes)\n- Non-OK records: %d\n- See device-diagnostics.jsonl for connection stages and timing. Diagnostics begin with the instrumented version; older failures cannot be reconstructed.\n", diagnosticCount, diagnosticFailures)
 	if err := zipText(zw, "README.md", "Use summary.md for an overview and the JSONL files for detailed analysis. JSONL contains one JSON object per line. Raw data retains 30 days; rollups preserve older trends.\n"); err != nil {
 		return err
 	}
@@ -243,7 +243,13 @@ func (a *App) writeExport(ctx context.Context, zw *zip.Writer, from, to time.Tim
 	if err := a.zipModemSamples(ctx, tx, zw, fromText, toText); err != nil {
 		return err
 	}
-	if err := zipTeltonikaDiagnostics(ctx, tx, zw, fromText, toText); err != nil {
+	if err := zipDeviceDiagnostics(ctx, tx, zw, fromText, toText, "device-diagnostics.jsonl", ""); err != nil {
+		return err
+	}
+	if err := zipDeviceDiagnostics(ctx, tx, zw, fromText, toText, "teltonika-diagnostics.jsonl", "teltonika"); err != nil {
+		return err
+	}
+	if err := zipPluginHistory(ctx, tx, zw, fromText, toText); err != nil {
 		return err
 	}
 	dnsPaths, err := loadDNSPathSummaries(ctx, tx, fromText, toText)
@@ -266,7 +272,12 @@ func (a *App) writeExport(ctx context.Context, zw *zip.Writer, from, to time.Tim
 	if endpoint, err := url.Parse(a.cfg.TeltonikaURL); err == nil && endpoint.Host != "" {
 		settings["teltonika_endpoint"] = endpoint.Scheme + "://" + endpoint.Host
 	}
-	settings["teltonika_timeout_ms"] = teltonikaHTTPTimeout.Milliseconds()
+	settings["teltonika_timeout_ms"] = deviceTimeout.Milliseconds()
+	devices := map[string]string{}
+	for _, p := range a.cfg.Plugins {
+		devices[p.ID] = p.Name
+	}
+	settings["devices"] = devices
 	if err := zipJSON(zw, "settings-redacted.json", settings); err != nil {
 		return err
 	}
@@ -360,7 +371,7 @@ func (a *App) zipModemSamples(ctx context.Context, tx *sql.Tx, zw *zip.Writer, f
 	if err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message
+	rows, err := tx.QueryContext(ctx, `SELECT id, created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message,source
 FROM modem_samples WHERE created_at>=? AND created_at<? ORDER BY id`, from, to)
 	if err != nil {
 		return err

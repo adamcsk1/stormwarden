@@ -29,6 +29,14 @@ jobs:
           cache: true
       - run: go vet ./...
 
+  python-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m pip install ruff==0.14.8
+      - run: ruff check .
+      - run: ruff format --check examples/plugins internal/app/testdata/device-plugin
+
   ui-lint:
     runs-on: ubuntu-latest
     steps:
@@ -42,7 +50,7 @@ jobs:
       - run: node --test scripts/pwa.test.mjs
 
   publish:
-    needs: [test, backend-lint, ui-lint]
+    needs: [test, backend-lint, python-lint, ui-lint]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

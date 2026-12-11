@@ -47,7 +47,7 @@ func simTestApp(t *testing.T) (*App, *simTestRouter) {
 				http.Error(w, "denied", 403)
 				return
 			}
-			cards := []teltonikaSIMCard{{ID: "sim1", Modem: "1-1.4", Position: "1", Primary: "0"}, {ID: "sim2", Modem: "1-1.4", Position: "2", Primary: "0"}}
+			cards := []deviceSIMCard{{ID: "sim1", Modem: "1-1.4", Position: "1", Primary: "0"}, {ID: "sim2", Modem: "1-1.4", Position: "2", Primary: "0"}}
 			cards[int(router.primary[0]-'1')].Primary = "1"
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": cards})
 		case r.URL.Path == "/api/modems/1-1.4/actions/switch_sim":
@@ -84,8 +84,8 @@ func simTestApp(t *testing.T) (*App, *simTestRouter) {
 	}))
 	t.Cleanup(srv.Close)
 	a.cfg.TeltonikaURL, a.cfg.TeltonikaPassword = srv.URL, "test-password"
-	a.teltonika = newTeltonikaClient(a.cfg)
-	a.teltonika.recordDiagnostic = a.recordTeltonikaDiagnostic
+	a.device = newTeltonikaClient(a.cfg)
+	a.device.(*teltonikaClient).recordDiagnostic = a.recordDeviceDiagnostic
 	return a, router
 }
 
@@ -244,9 +244,9 @@ func TestManualSIMAlreadyActiveDefaultFailureSurvivesTimeout(t *testing.T) {
 		t.Run(category, func(t *testing.T) {
 			a, router := simTestApp(t)
 			router.primary, router.defaultCode = "2", 500
-			transport := a.teltonika.http.Transport
+			transport := a.device.(*teltonikaClient).http.Transport
 			if category == "timeout" {
-				a.teltonika.http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				a.device.(*teltonikaClient).http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 					response, err := transport.RoundTrip(r)
 					if r.Method == http.MethodPut && err == nil {
 						response.Body.Close()
@@ -271,7 +271,7 @@ func TestManualSIMAlreadyActiveDefaultFailureSurvivesTimeout(t *testing.T) {
 			if !strings.Contains(w.Body.String(), category) {
 				t.Fatal(w.Body.String())
 			}
-			a.teltonika.http.Transport = transport
+			a.device.(*teltonikaClient).http.Transport = transport
 			router.defaultCode = 200
 			if err := a.startSIMSwitch(context.Background(), "1"); err != nil {
 				t.Fatal(err)
@@ -286,8 +286,8 @@ func TestManualSIMAlreadyActiveDefaultFailureSurvivesTimeout(t *testing.T) {
 
 func TestManualSIMLostResponseUsesObservedState(t *testing.T) {
 	a, router := simTestApp(t)
-	transport := a.teltonika.http.Transport
-	a.teltonika.http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+	transport := a.device.(*teltonikaClient).http.Transport
+	a.device.(*teltonikaClient).http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		response, err := transport.RoundTrip(r)
 		if strings.HasSuffix(r.URL.Path, "/actions/switch_sim") && err == nil {
 			response.Body.Close()
@@ -318,9 +318,9 @@ func TestManualSIMConcurrentRequestsAndReadOnlyAccount(t *testing.T) {
 		t.Fatal("write with unreadable configuration")
 	}
 	router.configFailed = false
-	transport := a.teltonika.http.Transport
+	transport := a.device.(*teltonikaClient).http.Transport
 	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
-	a.teltonika.http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+	a.device.(*teltonikaClient).http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/actions/switch_sim") {
 			close(started)
 			<-release

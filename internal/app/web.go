@@ -147,6 +147,8 @@ func (a *App) withBase(path string) string {
 
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/plugin-records", a.pushPluginRecord)
+	mux.Handle("GET /ui/device-history", a.requireAuth(http.HandlerFunc(a.deviceHistoryFragment)))
 	staticFS, _ := fs.Sub(webFiles, "web/static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
 	mux.HandleFunc("GET /manifest.webmanifest", a.servePWAFile("/manifest.webmanifest", "application/manifest+json"))
@@ -186,6 +188,19 @@ func (a *App) routes() http.Handler {
 	mux.Handle("POST /ui/exports", a.requireAuth(http.HandlerFunc(a.createExport)))
 	mux.Handle("POST /ui/exports/{id}/delete", a.requireAuth(http.HandlerFunc(a.deleteExport)))
 	mux.Handle("GET /exports/{id}/download", a.requireAuth(http.HandlerFunc(a.downloadExport)))
+	for id, device := range a.devices {
+		prefix := "/devices/" + id
+		panel := http.NewServeMux()
+		panel.HandleFunc("GET /diagnostics", device.devicePage)
+		panel.HandleFunc("GET /ui/modem", device.modemFragment)
+		panel.HandleFunc("POST /ui/modem/fetch", device.fetchModem)
+		panel.HandleFunc("GET /ui/modem/sim", device.simFragment)
+		panel.HandleFunc("POST /ui/modem/sim", device.switchSIM)
+		panel.HandleFunc("GET /ui/modem-recovery", device.modemRecoveryFragment)
+		panel.HandleFunc("POST /ui/modem-recovery", device.saveModemRecovery)
+		panel.HandleFunc("POST /ui/teltonika-health", device.checkTeltonikaHealth)
+		mux.Handle(prefix+"/", a.requireAuth(http.StripPrefix(prefix, panel)))
+	}
 	if prefix := a.withBase(""); prefix != "" {
 		root := http.NewServeMux()
 		root.HandleFunc("GET /healthz", a.health)
@@ -193,6 +208,10 @@ func (a *App) routes() http.Handler {
 		return a.securityHeaders(root)
 	}
 	return a.securityHeaders(mux)
+}
+func (a *App) devicePage(w http.ResponseWriter, r *http.Request) {
+	s := r.Context().Value(sessionContextKey).(session)
+	a.render(w, "device-page.html", map[string]any{"CSRF": s.CSRF, "Page": "diagnostics", "Root": a.host.withBase(""), "SIM": a.supportsDevice("read_modem_state"), "Health": a.teltonikaHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context())})
 }
 
 func (a *App) securityHeaders(next http.Handler) http.Handler {
@@ -319,7 +338,11 @@ func (a *App) dashboard(w http.ResponseWriter, r *http.Request) {
 	case "/settings":
 		page, title = "settings", "Settings"
 	}
-	a.render(w, "dashboard.html", map[string]any{"CSRF": s.CSRF, "Modem": a.cfg.teltonikaEnabled(), "Page": page, "Title": title})
+	root := a
+	if a.host != nil {
+		root = a.host
+	}
+	a.render(w, "dashboard.html", map[string]any{"CSRF": s.CSRF, "Modem": a.cfg.teltonikaEnabled(), "Page": page, "Title": title, "Plugins": len(a.cfg.Plugins) > 0, "DeviceLinks": root.devices, "Root": root.withBase(""), "PrimaryName": root.deviceName(root.deviceID())})
 }
 
 func (a *App) summaryFragment(w http.ResponseWriter, r *http.Request) {
@@ -480,7 +503,12 @@ func (a *App) toIncidentView(incident Incident, withTimeline bool) incidentView 
 		}
 		samples, _ := samplesBetween(context.Background(), a.db, incident.StartedAt.Add(-30*time.Second), end, 80)
 		modem, _ := modemSamplesBetween(context.Background(), a.db, incident.StartedAt.Add(-10*time.Minute), end, 20)
-		view.Timeline = formatIncidentTimeline(samples, modem, a.cfg.Timezone)
+		history, _ := a.recordHistory(context.Background(), incident.StartedAt.Add(-30*time.Second), end, 80, true)
+		var events []timelineEntry
+		for _, item := range history {
+			events = append(events, timelineEntry{item.Record.ObservedAt, item.Name + ": " + item.Record.Summary()})
+		}
+		view.Timeline = formatIncidentTimeline(samples, modem, a.cfg.Timezone, events...)
 	}
 	return view
 }
@@ -490,11 +518,12 @@ type timelineEntry struct {
 	line string
 }
 
-func formatIncidentTimeline(samples []Sample, modem []ModemSample, loc *time.Location) []string {
+func formatIncidentTimeline(samples []Sample, modem []ModemSample, loc *time.Location, events ...timelineEntry) []string {
 	if loc == nil {
 		loc = time.UTC
 	}
 	entries := make([]timelineEntry, 0, len(samples)+len(modem))
+	entries = append(entries, events...)
 	for _, s := range samples {
 		state := strings.ToUpper(string(s.Severity))
 		if s.Success && s.Severity == Info {
@@ -519,6 +548,9 @@ func formatIncidentTimeline(samples []Sample, modem []ModemSample, loc *time.Loc
 		}
 		if line == "" {
 			line = "no radio metrics"
+		}
+		if s.Source != "" {
+			line += " [" + s.Source + "]"
 		}
 		entries = append(entries, timelineEntry{at: s.CreatedAt, line: "mobile radio           INFO     " + line})
 	}
@@ -600,12 +632,12 @@ func (a *App) fetchModem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusForbidden)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*teltonikaHTTPTimeout+2*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 2*deviceTimeout+2*time.Second)
 	defer cancel()
 	sample, skipped, err := a.takeModemSample(ctx, true)
 	fetchErr := ""
 	if err != nil {
-		fetchErr = "Fetch failed: " + teltonikaErrorCategory(err)
+		fetchErr = "Fetch failed: " + deviceErrorCategory(err)
 	} else if !skipped {
 		a.updateRadioIncident(ctx, sample)
 	}
@@ -645,12 +677,12 @@ func (a *App) writeModem(w http.ResponseWriter, r *http.Request, fetchErr string
 		a.render(w, templateName, map[string]any{"Configured": false, "Error": fetchErr})
 		return
 	}
-	sample, err := latestModemSample(r.Context(), a.db)
+	sample, err := latestModemSample(r.Context(), a.db, a.deviceID())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	stats, err := modemStatsSince(r.Context(), a.db, time.Now().Add(-24*time.Hour))
+	stats, err := modemStatsSince(r.Context(), a.db, time.Now().Add(-24*time.Hour), a.deviceID())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -671,7 +703,7 @@ func (a *App) writeModem(w http.ResponseWriter, r *http.Request, fetchErr string
 		view["MaxSINR"] = nullRadio(stats.MaxSINR, "dB", 1)
 		grade := radioGrade(*sample)
 		view["Grade"] = grade
-		view["Stale"] = time.Since(sample.CreatedAt) > 2*teltonikaPollInterval
+		view["Stale"] = time.Since(sample.CreatedAt) > 2*devicePollInterval
 		switch grade {
 		case "poor":
 			view["GradeSeverity"] = "error"
@@ -840,8 +872,8 @@ func (a *App) checkPiHoleAPIHealth(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) teltonikaHealthView(csrf string) piHoleHealthView {
 	view := piHoleHealthView{CSRF: csrf}
-	if a.teltonika == nil {
-		view.State, view.Severity, view.Message = "Not configured", "warning", "Set TELTONIKA_URL and TELTONIKA_PASSWORD, then restart Stormwarden."
+	if !a.supportsDevice("read_radio") {
+		view.State, view.Severity, view.Message = "Not configured", "warning", "Configure a device plugin with read_radio, or set TELTONIKA_URL and TELTONIKA_PASSWORD for the bundled adapter."
 		return view
 	}
 	a.teltonikaHealthMu.RLock()
@@ -856,7 +888,7 @@ func (a *App) teltonikaHealthViewForStatus(csrf string, status piHoleHealthStatu
 	switch status.State {
 	case "checking":
 		view.Checking = true
-		view.State, view.Severity, view.Message = "Checking", "warning", "Contacting Teltonika..."
+		view.State, view.Severity, view.Message = "Checking", "warning", "Contacting "+a.DisplayName()+"..."
 	case "healthy":
 		view.State, view.Severity, view.Message = "Healthy", "info", status.Message
 	case "failed":
@@ -868,20 +900,22 @@ func (a *App) teltonikaHealthViewForStatus(csrf string, status piHoleHealthStatu
 }
 
 func (a *App) runTeltonikaHealth(ctx context.Context) (string, error) {
-	if a.teltonika == nil {
+	if a.device == nil {
 		return "", errors.New("not configured")
 	}
 	sample, skipped, err := a.takeModemSample(ctx, true)
 	if err != nil {
 		return "", err
 	}
-	if skipped {
+	if skipped && !sample.hasRadio() {
 		return "", errors.New("not configured")
 	}
-	a.updateRadioIncident(ctx, sample)
+	if !skipped {
+		a.updateRadioIncident(ctx, sample)
+	}
 	line := sample.evidenceLine()
 	if line == "" {
-		return "Teltonika login ok; no radio metrics yet", nil
+		return "Device check succeeded; no radio metrics yet", nil
 	}
 	return line, nil
 }
@@ -893,7 +927,7 @@ func (a *App) checkTeltonikaHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := r.Context().Value(sessionContextKey).(session)
-	if a.teltonika == nil {
+	if a.device == nil {
 		a.render(w, "teltonika-api-health-content.html", a.teltonikaHealthView(s.CSRF))
 		return
 	}
@@ -902,7 +936,7 @@ func (a *App) checkTeltonikaHealth(w http.ResponseWriter, r *http.Request) {
 	message, err := a.runTeltonikaHealth(checkCtx)
 	status := piHoleHealthStatus{State: "healthy", Message: message, CheckedAt: time.Now()}
 	if err != nil {
-		status.State, status.Message = "failed", "Teltonika check failed: "+teltonikaErrorCategory(err)
+		status.State, status.Message = "failed", a.DisplayName()+" check failed: "+deviceErrorCategory(err)
 	}
 	a.teltonikaHealthMu.Lock()
 	a.teltonikaHealth = status
@@ -1024,6 +1058,8 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) render(w http.ResponseWriter, name string, data any) {
 	funcs := template.FuncMap{
+		"supportsDevice": a.supportsDevice,
+		"deviceName":     func() string { return a.deviceName(a.deviceID()) },
 		"dashboardAsset": func(path string) string { return a.withBase(dashboardAssetURLs[path]) },
 		"base":           func() string { return a.withBase("") },
 		"isoTime":        func(t time.Time) string { return t.UTC().Format(time.RFC3339) },

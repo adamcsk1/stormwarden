@@ -16,6 +16,7 @@ type TCPControl struct {
 }
 
 type Config struct {
+	Plugins                     []*devicePlugin
 	BaseHref                    string
 	ListenAddr                  string
 	Password                    string
@@ -181,29 +182,46 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	teltonikaURL := strings.TrimRight(os.Getenv("TELTONIKA_URL"), "/")
-	teltonikaPassword := os.Getenv("TELTONIKA_PASSWORD")
-	if (teltonikaURL == "") != (teltonikaPassword == "") {
-		return Config{}, errors.New("TELTONIKA_URL and TELTONIKA_PASSWORD must be set together")
-	}
-	allowInsecureTeltonikaHTTP, err := envBool("TELTONIKA_ALLOW_INSECURE_HTTP", false)
+	plugins, err := loadDevicePlugins(os.Getenv("STORMWARDEN_PLUGINS_FILE"))
 	if err != nil {
 		return Config{}, err
 	}
-	teltonikaSkipVerify, err := envBool("TELTONIKA_INSECURESKIPVERIFY", false)
-	if err != nil {
-		return Config{}, err
-	}
-	if teltonikaURL != "" {
-		parsed, err := url.Parse(teltonikaURL)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return Config{}, errors.New("TELTONIKA_URL must be an HTTP(S) URL without credentials, query, or fragment")
+	var teltonikaURL, teltonikaPassword string
+	var teltonikaSkipVerify, allowInsecureTeltonikaHTTP bool
+	if (Config{Plugins: plugins}).managedDevice() == nil {
+		teltonikaURL = strings.TrimRight(os.Getenv("TELTONIKA_URL"), "/")
+		teltonikaPassword = os.Getenv("TELTONIKA_PASSWORD")
+		if (teltonikaURL == "") != (teltonikaPassword == "") {
+			return Config{}, errors.New("TELTONIKA_URL and TELTONIKA_PASSWORD must be set together")
 		}
-		if parsed.Scheme == "http" && !allowInsecureTeltonikaHTTP {
-			return Config{}, errors.New("HTTP TELTONIKA_URL requires TELTONIKA_ALLOW_INSECURE_HTTP=true")
+		allowInsecureTeltonikaHTTP, err = envBool("TELTONIKA_ALLOW_INSECURE_HTTP", false)
+		if err != nil {
+			return Config{}, err
+		}
+		teltonikaSkipVerify, err = envBool("TELTONIKA_INSECURESKIPVERIFY", false)
+		if err != nil {
+			return Config{}, err
+		}
+		if teltonikaURL != "" {
+			parsed, err := url.Parse(teltonikaURL)
+			if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+				return Config{}, errors.New("TELTONIKA_URL must be an HTTP(S) URL without credentials, query, or fragment")
+			}
+			if parsed.Scheme == "http" && !allowInsecureTeltonikaHTTP {
+				return Config{}, errors.New("HTTP TELTONIKA_URL requires TELTONIKA_ALLOW_INSECURE_HTTP=true")
+			}
+		}
+		if teltonikaURL != "" {
+			for _, p := range plugins {
+				if p.ID == "teltonika" {
+					return Config{}, errors.New("duplicate legacy device ID")
+				}
+			}
+			plugins = append(plugins, legacyPlugin(teltonikaURL, env("TELTONIKA_USER", "admin"), teltonikaPassword, teltonikaSkipVerify, allowInsecureTeltonikaHTTP))
 		}
 	}
 	return Config{
+		Plugins:                     plugins,
 		BaseHref:                    baseHref,
 		ListenAddr:                  env("APP_LISTEN_ADDR", ":8080"),
 		Password:                    password,

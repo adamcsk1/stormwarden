@@ -2,14 +2,14 @@
 <div id="modem-recovery" hx-get="{{base}}/ui/modem-recovery" hx-trigger="teltonika-checked from:body" hx-swap="outerHTML">
 {{if .Visible}}
 <section class="pihole-health" aria-labelledby="modem-recovery-heading">
-  <strong id="modem-recovery-heading">Teltonika degradation recovery</strong>
+  <strong id="modem-recovery-heading">{{deviceName}} degradation recovery</strong>
   {{if .Error}}<p class="alert error" role="alert">{{.Error}}</p>{{end}}
   {{if .SaveError}}<p class="alert error" role="alert">{{.SaveError}}</p>{{end}}
   {{if .Saved}}<p class="alert success" role="status">Recovery settings saved.</p>{{end}}
-  <p class="muted">Restart the mobile connection after 10 minutes of LTE-only carrier observations, even when 4G internet works, or after 2 minutes of independently confirmed internet loss. An observed 5G NR carrier or missing carrier evidence clears the fallback timer. The router's reported mode alone never triggers or cancels that timer. No router reboot.</p>
+  <p class="muted">{{if .CarrierOnly}}Monitor LTE-only carrier observations. Automatic restart is blocked because host traffic cannot verify fallback on this secondary device.{{else}}Restart the mobile connection after 10 minutes of LTE-only carrier observations, even when 4G internet works, or after 2 minutes of independently confirmed internet loss.{{end}} An observed 5G NR carrier or missing carrier evidence clears the fallback timer. The router's reported mode alone never triggers or cancels that timer. No router reboot.</p>
   <form hx-post="{{base}}/ui/modem-recovery" hx-target="#modem-recovery" hx-swap="outerHTML" hx-disabled-elt="find button">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <label class="checkbox-label"><input type="checkbox" name="enabled" {{if .FormSettings.Enabled}}checked{{end}}> Enable automatic connection recovery (5G expected)</label>
+    <label class="checkbox-label"><input type="checkbox" name="enabled" {{if .FormSettings.Enabled}}checked{{end}}> {{if .CarrierOnly}}Enable carrier fallback monitoring{{else}}Enable automatic connection recovery{{end}} (5G expected)</label>
     <label>Minimum time between attempts
       <select name="cooldown_minutes">
         <option value="30" {{if eq .FormSettings.CooldownMinutes 30}}selected{{end}}>30 minutes</option>
