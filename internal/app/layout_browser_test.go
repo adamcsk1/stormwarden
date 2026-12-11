@@ -215,7 +215,8 @@ const layoutBrowserScript = `
           assert(box.height >= 44 && box.width >= 44, 'Navigation touch target too small');
         }
         if (width === 360) {
-          const controls = [...d.querySelectorAll('.app-bar a[href], .app-bar button')];
+          const controls = [...d.querySelectorAll('.app-bar a[href], .app-bar button')].filter(el => el.getClientRects().length);
+          assert(controls.length === 5 && controls[0].form === d.querySelector('#signout'), 'Mobile sign out must precede navigation and submit the logout form');
           for (let i = 0; i < controls.length; i++) {
             assert(controls[i].tabIndex === 0, 'Header control is outside natural tab order');
             if (i > 0) {

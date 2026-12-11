@@ -2,6 +2,7 @@
 .app-layout .app-bar { position: sticky; top: 0; z-index: 5; padding: 0 24px; gap: 28px; min-height: 48px; background: var(--bg); border-bottom: 1px solid var(--line); }
 .wordmark { display: flex; align-items: center; gap: 8px; font-size: 1rem; font-weight: 750; letter-spacing: -.025em; }
 .app-bar form { margin-left: auto; }
+.mobile-signout { display: none; }
 .app-bar .quiet, .page-heading .quiet { padding: 0 8px; border: 0; border-radius: 0; font-size: .85rem; }
 .app-bar .quiet:hover, .page-heading .quiet:hover { color: var(--text); text-decoration: underline; }
 .app-layout a { color: var(--accent); text-underline-offset: 3px; }
@@ -94,8 +95,9 @@ form.htmx-request > .sim-request-status { display: inline; }
 }
 @media (max-width: 700px) {
   .app-layout .app-bar { position: static; display: grid; grid-template-columns: 1fr auto; padding: 0 12px; gap: 0; }
-  .wordmark { grid-column: 1 / -1; min-height: 36px; }
-  .page-nav { gap: 0; }
+  .app-bar .mobile-signout { display: block; }
+  .app-bar form { display: none; }
+  .page-nav { grid-column: 1 / -1; gap: 0; }
   .app-layout .page-nav a { flex: 1; padding-inline: 4px; font-size: .85rem; }
 }
 @media (max-width: 520px) {

@@ -14,13 +14,14 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="app-bar">
     <div class="wordmark"><img src="{{base}}/static/stormwarden-logo.svg" alt="" width="26" height="26"><span>Stormwarden</span></div>
+    <button class="quiet mobile-signout" form="signout" type="submit">Sign out</button>
   <nav class="page-nav" aria-label="Main">
     <a href="{{base}}/"{{if eq .Page "overview"}} aria-current="page"{{end}}>Overview</a>
     <a href="{{base}}/diagnostics"{{if eq .Page "diagnostics"}} aria-current="page"{{end}}>Diagnostics</a>
     <a href="{{base}}/history"{{if eq .Page "history"}} aria-current="page"{{end}}>History</a>
     <a href="{{base}}/settings"{{if eq .Page "settings"}} aria-current="page"{{end}}>Settings</a>
   </nav>
-    <form method="post" action="{{base}}/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>
+    <form id="signout" method="post" action="{{base}}/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>
   </header>
   {{template "pwa-tools.html" .}}
   {{if .DeviceLinks}}<nav aria-label="Device diagnostics"><a href="{{.Root}}/diagnostics">{{.PrimaryName}}</a>{{range $id,$device := .DeviceLinks}} · <a href="{{$.Root}}/devices/{{$id}}/diagnostics">{{$device.DisplayName}}</a>{{end}}</nav>{{end}}
