@@ -192,35 +192,60 @@ Stormwarden ships the Python [Teltonika plugin](plugins/teltonika/) in the image
 
 Entries that use the shipped Teltonika scripts receive the same startup checks in any manifest. Supply an HTTPS URL with a host and without credentials, query, or fragment; HTTP requires an explicit opt-in. The HTTP and TLS flags accept `true`/`false`, `t`/`f` (case-insensitive), and `1`/`0`. An unset or empty flag defaults to false. These rules do not apply to entries using only custom scripts.
 
-To add another manufacturer without rebuilding, mount a directory of trusted scripts and a JSON configuration read-only, and pass the secrets needed by those instances to the container. For example, in `compose.override.yaml`:
+### Mount a folder now, keep using built-in Teltonika
+
+You can prepare a folder for custom scripts without activating them. From the directory containing `compose.yaml`, run `mkdir -p plugins` and add this to `compose.override.yaml`:
 
 ```yaml
 services:
   stormwarden:
     volumes:
       - ./plugins:/plugins:ro
-    environment:
-      STORMWARDEN_PLUGINS_FILE: /plugins/devices.json
-      ROUTER_URL: ${ROUTER_URL:?set ROUTER_URL}
-      ROUTER_USER: ${ROUTER_USER:?set ROUTER_USER}
-      ROUTER_PASSWORD: ${ROUTER_PASSWORD:?set ROUTER_PASSWORD}
-      ROUTER_PUSH_SECRET: ${ROUTER_PUSH_SECRET:?set ROUTER_PUSH_SECRET}
 ```
 
-`plugins/devices.json`, showing the bundled reader (replace its path with `/plugins/read_radio.py` for your own):
+Keep `STORMWARDEN_PLUGINS_FILE=/opt/stormwarden/plugins/teltonika/devices.json` and your Teltonika credentials in `.env`, then run `docker compose up -d stormwarden`. `./plugins` is the folder on your host; `/plugins` is its read-only location in the container. Stormwarden runs only scripts listed in the selected manifest. Do not mount over `/opt/stormwarden/plugins`, which would hide the shipped files.
 
-```json
-[
-  {
-    "id": "home-router",
-    "name": "Home router",
-    "managed": true,
-    "scripts": {"read_radio": "/opt/stormwarden/plugins/teltonika/read_radio.py"},
-    "target_env": {"URL": "ROUTER_URL", "USERNAME": "ROUTER_USER", "PASSWORD": "ROUTER_PASSWORD"},
-    "push_token_env": "ROUTER_PUSH_SECRET"
-  }
-]
-```
+### Run Teltonika and a custom reader together
+
+1. Copy the manifest from the running container to your host. You do not need to copy the Teltonika scripts:
+
+   ```sh
+   mkdir -p plugins/my-router
+   docker compose cp stormwarden:/opt/stormwarden/plugins/teltonika/devices.json ./plugins/devices.json
+   ```
+
+2. Put your [Python radio reader](#write-a-script) at `./plugins/my-router/read_radio.py`. In `./plugins/devices.json`, keep the entire `teltonika` entry first. Add a comma after that object and append the following second object before the closing `]`. This preserves the first router's controls, history, and recovery settings.
+
+   ```json
+   {
+     "id": "my-router",
+     "name": "My custom router",
+     "scripts": {"read_radio": "/plugins/my-router/read_radio.py"},
+     "target_env": {"URL": "MY_ROUTER_URL"}
+   }
+   ```
+
+3. Keep the mount and forward the new reader's URL in `compose.override.yaml`:
+
+   ```yaml
+   services:
+     stormwarden:
+       volumes:
+         - ./plugins:/plugins:ro
+       environment:
+         MY_ROUTER_URL: ${MY_ROUTER_URL:?set MY_ROUTER_URL in .env}
+   ```
+
+   In `.env`, change `STORMWARDEN_PLUGINS_FILE` to `/plugins/devices.json` and set `MY_ROUTER_URL` to your second router's URL. Keep the existing Teltonika credentials. The custom script receives `MY_ROUTER_URL` as `STORMWARDEN_PLUGIN_TARGET_URL`; its script and manifest paths are both **container paths**.
+
+4. Apply the configuration and verify both devices:
+
+   ```sh
+   docker compose config --quiet
+   docker compose up -d --force-recreate stormwarden
+   ```
+
+   Fetch a fresh Teltonika reading in Diagnostics, then check History for a reading from `my-router`. To return to Teltonika only, select the bundled manifest in `.env` and recreate the service; the folder can stay mounted.
 
 `target_env` maps settings to **environment variable names**, not secret values. Each script sees only its mapped `STORMWARDEN_PLUGIN_TARGET_URL`, `STORMWARDEN_PLUGIN_TARGET_USERNAME`, `STORMWARDEN_PLUGIN_TARGET_PASSWORD`, `STORMWARDEN_PLUGIN_TARGET_TOKEN`, `STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP`, or `STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY`, plus private runtime storage in `STORMWARDEN_PLUGIN_STATE_DIR`. The directory lasts for the service process lifetime. Scripts run as the service user; the environment filter is not a sandbox.
 
