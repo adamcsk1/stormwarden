@@ -85,12 +85,13 @@ test('static files work offline without adding runtime responses to cache', asyn
 });
 
 const clientSource = readFileSync(new URL('../internal/app/web/static/pwa.js', import.meta.url), 'utf8');
-function client({online = true, secure = true, base = '/'} = {}) {
+function client({online = true, secure = true, base = '/', settings = false} = {}) {
   const events = {}, documentEvents = {}, workerEvents = {};
   const element = () => ({hidden: true, textContent: '', handlers: {}, addEventListener(name, handler) { this.handlers[name] = handler; }});
   const connection = element(), message = element(), update = element(), button = element();
-  const tools = {...element(), children: [connection, update]};
-  const elements = {'connection-status': connection, 'connection-message': message, 'pwa-update': update, 'pwa-update-button': button};
+  const tools = element();
+  const elements = {'connection-status': connection, 'connection-message': message};
+  if (settings) Object.assign(elements, {'pwa-update': update, 'pwa-update-button': button});
   const messages = [];
   const registrations = [];
   let reloads = 0;
@@ -165,10 +166,15 @@ test('HTMX server errors warn about stale data without treating client errors as
 });
 
 test('browser installation stays native and update activation requires explicit consent', async () => {
-  const c = client();
+  const overview = client();
+  const c = client({settings: true});
   assert.equal(c.events.beforeinstallprompt, undefined);
   assert.equal(c.events.appinstalled, undefined);
   await Promise.resolve();
+  overview.workerEvents.controllerchange();
+  assert.equal(overview.tools.hidden, true);
+  assert.equal(overview.reloads(), 0);
+  assert.equal(c.tools.hidden, true);
   assert.equal(c.update.hidden, false);
   assert.equal(c.reloads(), 0);
   assert.equal(c.messages.length, 0);
