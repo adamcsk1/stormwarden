@@ -18,6 +18,9 @@
 {{end}}
 
 {{define "history-page.html"}}
+<section class="panel" aria-labelledby="sim-history-title"><h2 id="sim-history-title">SIM switches</h2>
+  <div data-live hx-get="{{base}}/ui/sim-history" hx-trigger="load, every 15s, refresh-view from:body">Loading SIM history…</div>
+</section>
 <div class="page-grid">
   <section class="panel full"><div class="section-title"><h2>Problem log</h2></div><p class="muted">Newest page updates every 30 seconds. Updates pause while details are open or older pages are selected.</p><div id="incidents-list" data-live data-incident-list hx-get="{{base}}/ui/incidents" hx-trigger="load, every 30s, refresh-view from:body, refresh-probes from:body"><p class="loading">Loading incidents...</p></div></section>
   <section class="panel"><div class="section-title"><h2>A/B comparison</h2></div><div id="compare-panel" data-live hx-get="{{base}}/ui/compare?range=24h" hx-trigger="load, refresh-view from:body"><p class="loading">Loading comparison...</p></div></section>

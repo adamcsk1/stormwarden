@@ -62,6 +62,8 @@ type App struct {
 	recoveryActionMu   sync.Mutex
 	simMu              sync.Mutex
 	sim                simSwitchState
+	failoverMu         sync.Mutex
+	failoverEvidence   simNetworkEvidence
 	recoveryMu         sync.Mutex
 	recovery           recoveryMonitor
 	recoveryProbe      func(context.Context) []Sample
@@ -251,6 +253,10 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		device := &App{cfg: deviceConfig, host: a, db: db, logger: logger, sessions: a.sessions, startedAt: a.startedAt, device: p}
 		p.record = device.recordDeviceDiagnostic
 		a.devices[p.ID] = device
+	}
+	if err := a.reconcileSIMConfiguration(); err != nil {
+		a.Close()
+		return nil, err
 	}
 	return a, nil
 }
@@ -533,11 +539,14 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 			return probeTCP(probeCtx, tcpSampleTarget(control.Name), control.Address)
 		}})
 	}
+	batchStarted := time.Now()
 	samples := runConcurrentProbes(ctx, 10*time.Second, probes)
+	batchFinished := time.Now()
 	if ctx.Err() != nil {
 		return
 	}
-	a.observeRecoveryNetwork(samples, time.Now())
+	a.observeRecoveryNetwork(samples, batchFinished)
+	a.observeSIMNetwork(samples, batchStarted, batchFinished)
 	profile, err := setting(ctx, a.db, "profile")
 	if err != nil {
 		profile = "low"

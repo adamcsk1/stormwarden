@@ -10,8 +10,8 @@ import (
 
 const simSwitchTimeout = 3 * time.Minute
 
-// shortcut: pending operations are in memory; persist intent if switches must survive app restarts.
 type simSwitchState struct {
+	EventID                int64
 	Status                 recoveryModemStatus
 	CheckedAt, AttemptedAt time.Time
 	Target, ModemID        string
@@ -51,7 +51,17 @@ func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
 	a.simMu.Lock()
 	s := a.sim
 	a.simMu.Unlock()
-	if s.Target == "" && now.Sub(s.AttemptedAt) < 30*time.Second {
+	pending, lookupErr := a.pendingSIM(ctx)
+	if lookupErr != nil {
+		a.logger.Error("SIM operation lookup failed")
+		return
+	}
+	if pending.ID != 0 && s.Target == "" && (pending.Kind == "Manual" || pending.Kind == "Manual default") {
+		s.Target, s.ModemID, s.EventID = pending.Target, pending.Modem, pending.ID
+		s.Deadline = time.Unix(pending.Started, 0).Add(simSwitchTimeout)
+		s.DefaultAttempted = true // After restart, observe without replaying writes.
+	}
+	if pending.ID == 0 && s.Target == "" && now.Sub(s.AttemptedAt) < 30*time.Second {
 		return
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 3*deviceTimeout)
@@ -90,9 +100,20 @@ func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
 			s.Target = ""
 		}
 		if s.Target == "" {
+			if s.EventID != 0 {
+				if err := a.finishSIM(ctx, s.EventID, s.Message, now); err != nil {
+					a.logger.Error("SIM result save failed")
+					return
+				}
+				s.EventID = 0
+			}
 			a.recoveryMu.Lock()
 			a.recovery = recoveryMonitor{}
 			a.recoveryMu.Unlock()
+		}
+	} else if a.canFailover() {
+		if autoErr := a.automaticSIM(readCtx, time.Now(), status, err == nil, pending); autoErr != nil {
+			a.logger.Warn("SIM failover observation or command unavailable")
 		}
 	}
 	a.simMu.Lock()
@@ -125,6 +146,9 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	a.simMu.Unlock()
 	if pending {
 		return errors.New("A SIM switch is already being verified.")
+	}
+	if event, err := a.pendingSIM(ctx); err != nil || event.ID != 0 {
+		return errors.New("Waiting for SIM switch verification.")
 	}
 	last, err := latestRecoveryAttempt(ctx, a.db, a.deviceID())
 	if err != nil {
@@ -168,7 +192,16 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	if ctx.Err() != nil {
 		return errors.New("SIM check expired before the switch could start. Retry.")
 	}
+	kind := "Manual"
+	if status.SIM == target {
+		kind = "Manual default"
+	}
+	id, err := a.beginSIM(ctx, status, target, kind, "Operator requested active and default SIM", 0, time.Now())
+	if err != nil {
+		return errors.New("Could not record SIM switch; no command sent.")
+	}
 	a.simMu.Lock()
+	a.sim.EventID = id
 	a.sim.Target, a.sim.ModemID = target, status.ID
 	a.sim.Deadline = time.Now().Add(simSwitchTimeout)
 	a.sim.DefaultAttempted = status.SIM == target
@@ -191,6 +224,9 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 			a.sim.Message = "Switch denied. Router credentials need SIM configuration write and modem switch action permissions."
 			if a.sim.DefaultAttempted {
 				a.sim.Message = "SIM " + target + " was observed active. Default SIM write denied. Check router write permissions."
+			}
+			if saveErr := a.finishSIM(context.WithoutCancel(ctx), id, a.sim.Message, time.Now()); saveErr != nil {
+				return saveErr
 			}
 			return errors.New(a.sim.Message)
 		}
@@ -249,9 +285,13 @@ func (a *App) simFragment(w http.ResponseWriter, r *http.Request) {
 	s := a.sim
 	a.simMu.Unlock()
 	fresh := s.Error == "" && !s.CheckedAt.IsZero() && time.Since(s.CheckedAt) <= time.Minute
+	pending, err := a.pendingSIM(r.Context())
+	if pending.ID != 0 && pending.Kind != "Manual" && pending.Kind != "Manual default" {
+		s.Message = pending.Kind + ": verifying switch to SIM " + pending.Target + "."
+	}
 	a.render(w, "sim.html", map[string]any{
 		"Configured": a.device != nil, "State": s, "Compact": r.URL.Query().Get("compact") == "1",
-		"Fresh": fresh, "CanSwitch": a.supportsDevice("read_sim_state", "set_default_sim") && fresh && s.Status.SwitchSafe && s.Target == "",
+		"Fresh": fresh, "CanSwitch": a.supportsDevice("read_sim_state", "set_default_sim") && fresh && s.Status.SwitchSafe && s.Target == "" && err == nil && pending.ID == 0,
 		"Slots": [2]string{"1", "2"},
 	})
 }

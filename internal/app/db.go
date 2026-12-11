@@ -73,6 +73,18 @@ CREATE TABLE IF NOT EXISTS samples (
   probe_stage TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_samples_created ON samples(created_at DESC);
+CREATE TABLE IF NOT EXISTS sim_failover (
+  source TEXT PRIMARY KEY, binding TEXT NOT NULL, modem TEXT NOT NULL, main TEXT NOT NULL,
+  enabled INTEGER NOT NULL, paused INTEGER NOT NULL, quality INTEGER NOT NULL, switch_back INTEGER NOT NULL,
+  outage_min INTEGER NOT NULL, cooldown_min INTEGER NOT NULL, changed INTEGER NOT NULL, next_try INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sim_switches (
+  id INTEGER PRIMARY KEY, source TEXT NOT NULL, binding TEXT NOT NULL, modem TEXT NOT NULL,
+  started INTEGER NOT NULL, previous TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL,
+  outcome TEXT NOT NULL DEFAULT '', finished INTEGER NOT NULL DEFAULT 0, parent INTEGER NOT NULL DEFAULT 0, active_since INTEGER NOT NULL DEFAULT 0,
+  mail INTEGER NOT NULL DEFAULT 0, last_mail INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS sim_pending ON sim_switches(source) WHERE finished=0;
 CREATE INDEX IF NOT EXISTS idx_samples_severity ON samples(severity, created_at DESC);
 CREATE TABLE IF NOT EXISTS incidents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

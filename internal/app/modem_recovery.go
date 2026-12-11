@@ -313,6 +313,9 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 	if switching {
 		return
 	}
+	if pending, err := a.pendingSIM(ctx); err != nil || pending.ID != 0 {
+		return
+	}
 	last, err := latestRecoveryAttempt(ctx, a.db, a.deviceID())
 	if err != nil {
 		a.logger.Error("modem recovery state unavailable")
@@ -646,7 +649,7 @@ func (a *App) recoverySaveError(w http.ResponseWriter, r *http.Request, draft re
 }
 
 type recoveryModemStatus struct {
-	ID, SIM                          string
+	ID, SIM, HardwareID              string
 	Safe, Connected, FiveG, Fallback bool
 	SwitchSafe                       bool
 }

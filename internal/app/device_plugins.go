@@ -591,14 +591,18 @@ func (p *devicePlugin) recoveryStatus(ctx context.Context) (recoveryModemStatus,
 	var result struct {
 		ID, SIM         string
 		Safe, Connected bool
-		SwitchSafe      bool `json:"switch_safe"`
+		SwitchSafe      bool   `json:"switch_safe"`
+		HardwareID      string `json:"hardware_id"`
 		Radio           pluginRecord
 	}
 	if strictJSON(raw, &result) != nil || !validRecoveryModemID(result.ID) || ((result.Safe || result.SwitchSafe) && result.SIM != "1" && result.SIM != "2") {
 		return recoveryModemStatus{}, errPluginRecord
 	}
 	carrier := result.Radio.sample().CarrierNetwork()
-	return recoveryModemStatus{ID: result.ID, SIM: result.SIM, Safe: result.Safe, SwitchSafe: result.SwitchSafe, Connected: result.Connected, FiveG: carrier == "5G NR", Fallback: carrier == "LTE"}, nil
+	if result.HardwareID != "" && !validRecoveryModemID(result.HardwareID) {
+		return recoveryModemStatus{}, errPluginRecord
+	}
+	return recoveryModemStatus{ID: result.ID, HardwareID: result.HardwareID, SIM: result.SIM, Safe: result.Safe, SwitchSafe: result.SwitchSafe, Connected: result.Connected, FiveG: carrier == "5G NR", Fallback: carrier == "LTE"}, nil
 }
 
 func (p *devicePlugin) simCards(ctx context.Context, id string) ([2]deviceSIMCard, error) {

@@ -135,3 +135,4 @@ form.htmx-request > .sim-request-status { display: inline; }
   .measurement-target { max-width: none; }
 }
 @media (prefers-reduced-motion: reduce) { .app-layout .loading { animation: none; } }
+#sim-failover form:has([name="switch_back"]:not(:checked)) .sim-retry-cooldown { display: none; }
