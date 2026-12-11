@@ -1,0 +1,15 @@
+[
+  {
+    "id": "dns",
+    "name": "Pi-hole",
+    "scripts": {
+      "check_dns_health": "/opt/stormwarden/plugins/pihole/check_dns_health.py",
+      "correlate_dns_query": "/opt/stormwarden/plugins/pihole/correlate_dns_query.py"
+    },
+    "target_env": {
+      "URL": "STORMWARDEN_PLUGIN_DNS_URL",
+      "PASSWORD": "STORMWARDEN_PLUGIN_DNS_PASSWORD",
+      "ALLOW_INSECURE_HTTP": "STORMWARDEN_PLUGIN_DNS_ALLOW_INSECURE_HTTP"
+    }
+  }
+]

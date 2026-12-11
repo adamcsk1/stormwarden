@@ -87,9 +87,9 @@ func classify(s Snapshot) Diagnosis {
 		}
 		return e.finish(Diagnosis{
 			Classification: "local_dns", Confidence: conf, Severity: Error,
-			Evidence:       e.collect("Pi-hole TCP failed", "Pi-hole UDP failed", "external DNS controls succeeded"),
+			Evidence:       e.collect("Local DNS TCP failed", "Local DNS UDP failed", "external DNS controls succeeded"),
 			Contradictions: extra,
-			Summary:        "Pi-hole DNS failed while public DNS and DoH succeeded.",
+			Summary:        "Local DNS failed while public DNS and DoH succeeded.",
 		})
 	}
 
@@ -105,7 +105,7 @@ func classify(s Snapshot) Diagnosis {
 		return e.finish(Diagnosis{
 			Classification: "local_network_or_host", Confidence: "high", Severity: Error,
 			Evidence: e.collect("gateway packet loss "+e.lossText("gateway"), "pihole packet loss "+e.lossText("pihole")),
-			Summary:  "Packet loss to both gateway and Pi-hole. Host, cable, or LAN switching likely. Not distinguished further.",
+			Summary:  "Packet loss to both gateway and local resolver. Host, cable, or LAN switching likely. Not distinguished further.",
 		})
 	}
 
@@ -113,7 +113,7 @@ func classify(s Snapshot) Diagnosis {
 		return e.finish(Diagnosis{
 			Classification: "gateway_or_router", Confidence: "medium", Severity: Critical,
 			Evidence:       e.collect("gateway unreachable (100% packet loss)"),
-			Contradictions: e.contradictIf(e.layerOK("pihole"), "Pi-hole ping remained healthy"),
+			Contradictions: e.contradictIf(e.layerOK("pihole"), "local resolver ping remained healthy"),
 			Summary:        "Default gateway did not answer ICMP. ICMP can be blocked; treat as supporting evidence only.",
 		})
 	}
@@ -122,7 +122,7 @@ func classify(s Snapshot) Diagnosis {
 		return e.finish(Diagnosis{
 			Classification: "gateway_or_router", Confidence: "medium", Severity: Error,
 			Evidence: e.collect("gateway packet loss "+e.lossText("gateway"), "pihole ping healthy"),
-			Summary:  "Gateway ICMP loss with a healthy Pi-hole ping. Router or WAN-facing LAN port possible. ICMP is not proof.",
+			Summary:  "Gateway ICMP loss with a healthy local resolver ping. Router or WAN-facing LAN port possible. ICMP is not proof.",
 		})
 	}
 

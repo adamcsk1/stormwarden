@@ -35,7 +35,7 @@ type App struct {
 	incidentStates     map[string]*incidentState
 	exportJobs         chan exportJob
 	loginLimiter       *loginLimiter
-	piholeAPI          *piHoleAPIClient
+	dnsAPI             *dnsAPIClient
 	piholeHealthMu     sync.RWMutex
 	piholeHealth       piHoleHealthStatus
 	piholeCheck        *piHoleHealthCheck
@@ -215,9 +215,6 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		burst: newBurstLimiter(cfg.BurstCooldown), traceLimit: newBurstLimiter(cfg.TracerouteCooldown),
 	}
 	a.refreshNetInfo()
-	if cfg.PiHoleAPIURL != "" {
-		a.piholeAPI = newPiHoleAPIClient(cfg.PiHoleAPIURL, cfg.PiHoleAPIPassword)
-	}
 	configured := cfg.Plugins
 	a.cfg.Plugins = nil
 	for _, spec := range configured {
@@ -228,6 +225,9 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		if err != nil {
 			a.Close()
 			return nil, err
+		}
+		if p.Scripts["check_dns_health"] != "" || p.Scripts["correlate_dns_query"] != "" {
+			a.dnsAPI = newDNSAPIClient(p)
 		}
 		a.cfg.Plugins = append(a.cfg.Plugins, p)
 		if err := p.prepareBundledScripts(); err != nil {
@@ -519,8 +519,8 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 	}
 
 	probes := []probeFunc{
-		{ProbeType: "dns", Target: "pihole", Run: func(probeCtx context.Context) Sample { return probeDNSTCP(probeCtx, "pihole", a.cfg.PiHoleAddr) }},
-		{ProbeType: "dns", Target: "pihole-udp", Run: func(probeCtx context.Context) Sample { return probeDNS(probeCtx, "pihole-udp", a.cfg.PiHoleAddr) }},
+		{ProbeType: "dns", Target: "pihole", Run: func(probeCtx context.Context) Sample { return probeDNSTCP(probeCtx, "pihole", a.cfg.LocalDNSAddr) }},
+		{ProbeType: "dns", Target: "pihole-udp", Run: func(probeCtx context.Context) Sample { return probeDNS(probeCtx, "pihole-udp", a.cfg.LocalDNSAddr) }},
 		{ProbeType: "dns", Target: "public-dns", Run: func(probeCtx context.Context) Sample { return probeDNS(probeCtx, "public-dns", a.cfg.PublicDNS) }},
 		{ProbeType: "doh", Target: "direct-doh", Run: func(probeCtx context.Context) Sample { return probeDoH(probeCtx, "direct-doh", a.cfg.DoHURL) }},
 		{ProbeType: "http", Target: "http", Run: func(probeCtx context.Context) Sample {
@@ -561,7 +561,7 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 		}
 	}
 	aggregate, issues, observed := a.diagnoseSamples(samples)
-	a.correlatePiHoleIncident(ctx, issues)
+	a.correlateDNSIncident(ctx, issues)
 	if err := insertSample(ctx, a.db, aggregate); err != nil {
 		a.logger.Error("aggregate persistence failed", "error", err)
 		a.healthMu.Lock()
@@ -667,8 +667,8 @@ func (a *App) insertSamples(ctx context.Context, samples []Sample) {
 	}
 }
 
-func (a *App) correlatePiHoleIncident(ctx context.Context, issues []Sample) {
-	if a.piholeAPI == nil {
+func (a *App) correlateDNSIncident(ctx context.Context, issues []Sample) {
+	if a.dnsAPI == nil || a.dnsAPI.plugin.Scripts["correlate_dns_query"] == "" {
 		return
 	}
 	for index := range issues {
@@ -679,9 +679,9 @@ func (a *App) correlatePiHoleIncident(ctx context.Context, issues []Sample) {
 		if probeTime.IsZero() {
 			probeTime = issues[index].CreatedAt
 		}
-		contextText, err := a.piholeAPI.correlate(ctx, probeTime, issues[index].dnsQueryName)
+		contextText, err := a.dnsAPI.correlate(ctx, probeTime, issues[index].dnsQueryName)
 		if err != nil {
-			a.logger.Warn("Pi-hole API correlation failed", "error", err)
+			a.logger.Warn("DNS API correlation failed", "provider", a.dnsAPI.plugin.ID, "error", err)
 		}
 		issues[index].incidentContext = contextText
 		return
@@ -745,12 +745,12 @@ func (a *App) diagnoseSamples(samples []Sample) (Sample, []Sample, map[string]bo
 		issues = append(issues, incidentSample(pihole, category))
 	} else if hasPiHoleUDP && pathDegraded(piholeUDP) {
 		issue := incidentSample(piholeUDP, "pihole_udp_path")
-		issue.Message = "Pi-hole UDP path degraded: " + piholeUDP.Message
+		issue.Message = "Local DNS UDP path degraded: " + piholeUDP.Message
 		issues = append(issues, issue)
 	}
 	if hasPiHole && pathDegraded(pihole) && !(hasPiHoleUDP && confirmedNetworkFailure(pihole) && confirmedNetworkFailure(piholeUDP)) {
 		issue := incidentSample(pihole, "pihole_tcp_path")
-		issue.Message = "Pi-hole TCP path degraded: " + pihole.Message
+		issue.Message = "Local DNS TCP path degraded: " + pihole.Message
 		issues = append(issues, issue)
 	}
 	if hasPublic && pathDegraded(publicDNS) {
@@ -763,8 +763,8 @@ func (a *App) diagnoseSamples(samples []Sample) (Sample, []Sample, map[string]bo
 		issue.Message = "Direct DoH path degraded: " + doh.Message
 		issues = append(issues, issue)
 	}
-	issues = appendProbeHealth(issues, pihole, "Pi-hole TCP")
-	issues = appendProbeHealth(issues, piholeUDP, "Pi-hole UDP")
+	issues = appendProbeHealth(issues, pihole, "Local DNS TCP")
+	issues = appendProbeHealth(issues, piholeUDP, "Local DNS UDP")
 	issues = appendProbeHealth(issues, publicDNS, "Direct UDP DNS")
 	issues = appendProbeHealth(issues, doh, "Direct DoH")
 	if hasTCP && pathDegraded(tcp) {
@@ -809,7 +809,7 @@ func (a *App) diagnoseSamples(samples []Sample) (Sample, []Sample, map[string]bo
 	}
 	if a.criticalCycles >= 2 {
 		critical := incidentSample(tcp, "internet_outage")
-		critical.Severity, critical.Message = Critical, "Pi-hole DNS, direct UDP DNS, DNS-over-HTTPS, and direct TCP failed for consecutive cycles"
+		critical.Severity, critical.Message = Critical, "Local DNS, direct UDP DNS, DNS-over-HTTPS, and direct TCP failed for consecutive cycles"
 		issues = append(issues, critical)
 	}
 	dnsAvailable := (!hasPiHoleUDP && (!hasPiHole || measurementOK(pihole))) || (hasPiHoleUDP && measurementOK(piholeUDP))

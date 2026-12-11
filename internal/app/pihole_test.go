@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +19,25 @@ import (
 	"testing"
 	"time"
 )
+
+func testDNSClient(t *testing.T, url, password string) *dnsAPIClient {
+	t.Helper()
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_URL", url)
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_PASSWORD", password)
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_ALLOW_INSECURE_HTTP", "true")
+	plugins, err := loadDevicePlugins(dnsScriptDir + "devices.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := plugins[0]
+	p.Name = "Office resolver"
+	p.state = t.TempDir()
+	p.gate = make(chan struct{}, 1)
+	if err := p.prepareBundledScripts(); err != nil {
+		t.Fatal(err)
+	}
+	return newDNSAPIClient(p)
+}
 
 func TestPiHoleCorrelationUsesOneTemporarySession(t *testing.T) {
 	var auths, logouts, active atomic.Int32
@@ -49,12 +71,12 @@ func TestPiHoleCorrelationUsesOneTemporarySession(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
+	client := testDNSClient(t, server.URL+"/api", "app-password")
 	evidence, err := client.correlate(context.Background(), time.Now(), "abc.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(evidence, "query=observed status=FORWARDED") || !strings.Contains(evidence, "reply_time=12.3ms") || !strings.Contains(evidence, "diagnostic_types=DNSMASQ_WARN") || strings.Contains(evidence, "upstream warning") {
+	if !strings.Contains(evidence, "Office resolver API query=observed status=FORWARDED") || !strings.Contains(evidence, "reply_time=12.3ms") || !strings.Contains(evidence, "diagnostic_types=DNSMASQ_WARN") || strings.Contains(evidence, "upstream warning") {
 		t.Fatalf("unexpected evidence: %q", evidence)
 	}
 
@@ -99,7 +121,7 @@ func TestPiHoleHealthCheckUsesOneTemporarySession(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
+	client := testDNSClient(t, server.URL+"/api", "app-password")
 	message, err := client.checkHealth(context.Background())
 	if err != nil || !strings.Contains(message, "PID 321") || !strings.Contains(message, "1m5s") {
 		t.Fatalf("health check = %q, %v", message, err)
@@ -129,7 +151,7 @@ func TestPiHoleHealthCheckSupportsSIDlessAPI(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := newPiHoleAPIClient(server.URL+"/api", "unused-password")
+	client := testDNSClient(t, server.URL+"/api", "unused-password")
 	if _, err := client.checkHealth(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +174,7 @@ func TestPiHoleHealthReadFailureStillLogsOut(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
+	client := testDNSClient(t, server.URL+"/api", "app-password")
 	if _, err := client.checkHealth(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 503") {
 		t.Fatalf("health read failure = %v", err)
 	}
@@ -175,7 +197,7 @@ func TestPiHoleHealthLogoutFailureBlocksNewSession(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
+	client := testDNSClient(t, server.URL+"/api", "app-password")
 	if _, err := client.checkHealth(context.Background()); err == nil || !strings.Contains(err.Error(), "logout") {
 		t.Fatalf("health logout failure = %v", err)
 	}
@@ -208,7 +230,7 @@ func TestPiHoleAuthenticationRejectionAllowsImmediateRetryAndCorrelation(t *test
 		}
 	}))
 	defer server.Close()
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
+	client := testDNSClient(t, server.URL+"/api", "app-password")
 	if _, err := client.checkHealth(context.Background()); err == nil || !client.blockedUntil.IsZero() {
 		t.Fatalf("definitive rejection err=%v blockedUntil=%v", err, client.blockedUntil)
 	}
@@ -239,7 +261,7 @@ func TestPiHoleHealthRouteStoresResultUntilRecheck(t *testing.T) {
 	defer server.Close()
 
 	a := newTestApp(t)
-	a.piholeAPI = newPiHoleAPIClient(server.URL+"/api", "app-password")
+	a.dnsAPI = testDNSClient(t, server.URL+"/api", "app-password")
 	cookie := login(t, a)
 	s, ok := a.sessions.get(cookie.Value)
 	if !ok {
@@ -259,7 +281,7 @@ func TestPiHoleHealthRouteStoresResultUntilRecheck(t *testing.T) {
 	settings.AddCookie(cookie)
 	settingsResult := httptest.NewRecorder()
 	a.Handler().ServeHTTP(settingsResult, settings)
-	if settingsResult.Code != http.StatusOK || !strings.Contains(settingsResult.Body.String(), ">Healthy<") || !strings.Contains(settingsResult.Body.String(), "Last checked:") || auths.Load() != 1 {
+	if settingsResult.Code != http.StatusOK || !strings.Contains(settingsResult.Body.String(), ">Healthy<") || !strings.Contains(settingsResult.Body.String(), "Office resolver API") || !strings.Contains(settingsResult.Body.String(), "Last checked:") || auths.Load() != 1 {
 		t.Fatalf("stored health status=%d body=%s auths=%d", settingsResult.Code, settingsResult.Body.String(), auths.Load())
 	}
 }
@@ -272,8 +294,8 @@ func TestPiHoleHealthRouteRequiresCSRF(t *testing.T) {
 	}))
 	defer server.Close()
 	a := newTestApp(t)
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
-	a.piholeAPI = client
+	client := testDNSClient(t, server.URL+"/api", "app-password")
+	a.dnsAPI = client
 	cookie := login(t, a)
 	request := httptest.NewRequest(http.MethodPost, "/ui/pihole-api-health", nil)
 	request.AddCookie(cookie)
@@ -303,7 +325,7 @@ func TestPiHoleHealthRouteAllowsOnlyOneInFlightCheck(t *testing.T) {
 	}))
 	defer server.Close()
 	a := newTestApp(t)
-	a.piholeAPI = newPiHoleAPIClient(server.URL+"/api", "app-password")
+	a.dnsAPI = testDNSClient(t, server.URL+"/api", "app-password")
 	cookie := login(t, a)
 	s, _ := a.sessions.get(cookie.Value)
 	form := url.Values{"csrf": {s.CSRF}}
@@ -357,7 +379,7 @@ func TestPiHoleHealthRouteAllowsOnlyOneInFlightCheck(t *testing.T) {
 
 func TestPiHoleHealthCompletedViewUsesGenerationSnapshot(t *testing.T) {
 	a := newTestApp(t)
-	a.piholeAPI = newPiHoleAPIClient("http://127.0.0.1:1/api", "app-password")
+	a.dnsAPI = testDNSClient(t, "http://127.0.0.1:1/api", "app-password")
 	completed := piHoleHealthStatus{State: "healthy", Message: "first generation", CheckedAt: time.Now()}
 	a.piholeHealth = piHoleHealthStatus{State: "checking", Message: "second generation"}
 	view := a.piHoleHealthViewForStatus("csrf", completed)
@@ -368,7 +390,7 @@ func TestPiHoleHealthCompletedViewUsesGenerationSnapshot(t *testing.T) {
 
 func TestPiHoleSettingsDuringCheckCanJoinResult(t *testing.T) {
 	a := newTestApp(t)
-	a.piholeAPI = newPiHoleAPIClient("http://127.0.0.1:1/api", "app-password")
+	a.dnsAPI = testDNSClient(t, "http://127.0.0.1:1/api", "app-password")
 	a.piholeHealth = piHoleHealthStatus{State: "checking"}
 	a.piholeCheck = &piHoleHealthCheck{done: make(chan struct{})}
 	cookie := login(t, a)
@@ -383,7 +405,7 @@ func TestPiHoleSettingsDuringCheckCanJoinResult(t *testing.T) {
 }
 
 func TestPiHoleClientLockHonorsCancellation(t *testing.T) {
-	client := newPiHoleAPIClient("http://127.0.0.1:1/api", "app-password")
+	client := testDNSClient(t, "http://127.0.0.1:1/api", "app-password")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := client.checkHealth(ctx); !errors.Is(err, context.Canceled) || len(client.gate) != 1 || !client.blockedUntil.IsZero() {
@@ -405,7 +427,7 @@ func TestPiHoleHealthRouteStoresFailureWithoutSecrets(t *testing.T) {
 	}))
 	defer server.Close()
 	a := newTestApp(t)
-	a.piholeAPI = newPiHoleAPIClient(server.URL+"/api", "secret-app-password")
+	a.dnsAPI = testDNSClient(t, server.URL+"/api", "secret-app-password")
 	cookie := login(t, a)
 	s, _ := a.sessions.get(cookie.Value)
 	form := url.Values{"csrf": {s.CSRF}}
@@ -420,7 +442,7 @@ func TestPiHoleHealthRouteStoresFailureWithoutSecrets(t *testing.T) {
 	}
 }
 
-func TestPiHoleHealthRendersDisabledWhenUnconfigured(t *testing.T) {
+func TestDNSHealthCardHiddenWhenUnconfigured(t *testing.T) {
 	a := newTestApp(t)
 	cookie := login(t, a)
 	request := httptest.NewRequest(http.MethodGet, "/ui/settings", nil)
@@ -428,7 +450,7 @@ func TestPiHoleHealthRendersDisabledWhenUnconfigured(t *testing.T) {
 	result := httptest.NewRecorder()
 	a.Handler().ServeHTTP(result, request)
 	body := result.Body.String()
-	if result.Code != http.StatusOK || !strings.Contains(body, ">Not configured<") || !strings.Contains(body, "button class=\"quiet\" type=\"submit\" disabled") {
+	if result.Code != http.StatusOK || strings.Contains(body, `id="pihole-api-health"`) {
 		t.Fatalf("unconfigured health status=%d body=%s", result.Code, body)
 	}
 }
@@ -452,7 +474,7 @@ func TestPiHoleCorrelationLogsOutAfterReadFailure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
+	client := testDNSClient(t, server.URL+"/api", "app-password")
 	evidence, err := client.correlate(context.Background(), time.Now(), "abc.example.com")
 	if err == nil || !strings.Contains(evidence, "query=unavailable") {
 		t.Fatalf("correlation = %q, %v", evidence, err)
@@ -484,13 +506,32 @@ func TestPiHoleCorrelationWithoutRequiredAuthentication(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := newPiHoleAPIClient(server.URL+"/api", "unused-password")
+	client := testDNSClient(t, server.URL+"/api", "unused-password")
 	evidence, err := client.correlate(context.Background(), time.Now(), "abc.example.com")
 	if err != nil || !strings.Contains(evidence, "query=observed") {
 		t.Fatalf("correlation = %q, %v", evidence, err)
 	}
 	if logouts.Load() != 0 {
 		t.Fatalf("logout attempted without session: %d", logouts.Load())
+	}
+}
+
+func TestDNSQueryMissPreservesPartialEvidence(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth":
+			_, _ = io.WriteString(w, `{"session":{"valid":true,"sid":null}}`)
+		case "/api/queries":
+			_, _ = io.WriteString(w, `{"queries":[{"domain":"unrelated.example","status":"private-value"}]}`)
+		default:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	client := testDNSClient(t, server.URL+"/api", "password")
+	evidence, err := client.correlate(context.Background(), time.Now(), "probe.example")
+	if err == nil || evidence != "Office resolver API query=not_observed" {
+		t.Fatalf("partial evidence: %q, %v", evidence, err)
 	}
 }
 
@@ -513,7 +554,7 @@ func TestPiHoleLogoutFailureBlocksNewSession(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
+	client := testDNSClient(t, server.URL+"/api", "app-password")
 	if _, err := client.correlate(context.Background(), time.Now(), "abc.example.com"); err == nil || !strings.Contains(err.Error(), "logout") {
 		t.Fatalf("logout failure not reported: %v", err)
 	}
@@ -539,7 +580,7 @@ func TestPiHoleAPIDoesNotFollowCredentialRedirects(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
+	client := testDNSClient(t, server.URL+"/api", "app-password")
 	if _, err := client.correlate(context.Background(), time.Now(), "abc.example.com"); err == nil {
 		t.Fatal("redirected authentication accepted")
 	}
@@ -565,7 +606,7 @@ func TestPiHoleAuthenticationLogsOutPartiallyDecodedSession(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := newPiHoleAPIClient(server.URL+"/api", "app-password")
+	client := testDNSClient(t, server.URL+"/api", "app-password")
 	if _, err := client.correlate(context.Background(), time.Now(), "abc.example.com"); err == nil {
 		t.Fatal("malformed authentication response accepted")
 	}
@@ -578,10 +619,10 @@ func TestPiHoleAuthenticationLogsOutPartiallyDecodedSession(t *testing.T) {
 }
 
 func TestPiHoleCorrelationIgnoresUnrelatedIncident(t *testing.T) {
-	client := newPiHoleAPIClient("http://127.0.0.1:1/api", "app-password")
-	a := &App{piholeAPI: client, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	client := testDNSClient(t, "http://127.0.0.1:1/api", "app-password")
+	a := &App{dnsAPI: client, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	issues := []Sample{{Target: "tcp_connect", Severity: Warning}}
-	a.correlatePiHoleIncident(context.Background(), issues)
+	a.correlateDNSIncident(context.Background(), issues)
 	if !client.lastAttempt.IsZero() || issues[0].incidentContext != "" {
 		t.Fatal("unrelated incident contacted Pi-hole API")
 	}
@@ -616,24 +657,119 @@ func TestPiHoleContextSurvivesPreIncidentSeverityIncrease(t *testing.T) {
 	}
 }
 
-func TestLoadConfigRequiresCompletePiHoleAPISettings(t *testing.T) {
+func TestLocalDNSConfig(t *testing.T) {
 	t.Setenv("APP_PASSWORD", "test-password")
-	t.Setenv("PIHOLE_API_URL", "http://192.0.2.2/api")
-	t.Setenv("PIHOLE_API_PASSWORD", "")
-	t.Setenv("PIHOLE_API_ALLOW_INSECURE_HTTP", "true")
-	if _, err := LoadConfig(); err == nil {
-		t.Fatal("incomplete Pi-hole API configuration accepted")
-	}
-	t.Setenv("PIHOLE_API_PASSWORD", "app-password")
+	t.Setenv("LOCAL_DNS_ADDR", "192.0.2.2:53")
+	t.Setenv("HTTP_DNS_ADDR", "")
 	cfg, err := LoadConfig()
+	if err != nil || cfg.LocalDNSAddr != "192.0.2.2:53" || cfg.HTTPDNSAddr != cfg.LocalDNSAddr {
+		t.Fatalf("resolver configuration: %s %s %v", cfg.LocalDNSAddr, cfg.HTTPDNSAddr, err)
+	}
+	t.Setenv("PIHOLE_DNS_ADDR", "192.0.2.3:53")
+	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "LOCAL_DNS_ADDR") {
+		t.Fatalf("missing migration error: %v", err)
+	}
+}
+
+func TestDNSAndRouterPluginsCoexist(t *testing.T) {
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_URL", "https://router.example")
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_PASSWORD", "router-example")
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_USERNAME", "operator")
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_URL", "https://dns.example/api")
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_PASSWORD", "dns-example")
+	example := filepath.Join("..", "..", "examples", "plugins", "router-and-dns.json")
+	plugins, err := loadDevicePlugins(example)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.PiHoleAPIURL != "http://192.0.2.2/api" || cfg.PiHoleAPIPassword != "app-password" {
-		t.Fatal("Pi-hole API configuration not loaded")
+	// Inspect what a child actually receives, not just the parsed manifest.
+	dir := t.TempDir()
+	script := filepath.Join(dir, "check_env.py")
+	if err := os.WriteFile(script, []byte(`import json, os, sys
+args = json.load(sys.stdin)["arguments"]
+assert os.getenv("STORMWARDEN_PLUGIN_TARGET_URL") == args["url"]
+assert os.getenv("STORMWARDEN_PLUGIN_TARGET_PASSWORD") == args["password"]
+assert "STORMWARDEN_PLUGIN_DNS_PASSWORD" not in os.environ
+assert (os.getenv("STORMWARDEN_PLUGIN_TARGET_USERNAME") == "operator") == args["router"]
+print('{"result":true}')
+`), 0600); err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("PIHOLE_API_ALLOW_INSECURE_HTTP", "false")
-	if _, err := LoadConfig(); err == nil {
-		t.Fatal("insecure Pi-hole API URL accepted without opt-in")
+	for _, first := range []string{"dns", "teltonika"} {
+		t.Run(first, func(t *testing.T) {
+			cfg := newTestApp(t).cfg
+			cfg.DataPath = filepath.Join(t.TempDir(), "both.db")
+			cfg.Plugins = plugins
+			a, err := New(cfg, slog.Default())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			if a.deviceID() != "teltonika" || a.dnsAPI == nil || a.dnsAPI.plugin.ID != "dns" || a.devices["dns"] != nil {
+				t.Fatal("incorrect provider selection")
+			}
+			for _, p := range a.cfg.Plugins {
+				op, url, password := "check_dns_health", "https://dns.example/api", "dns-example"
+				if p.Managed {
+					op, url, password = "read_radio", "https://router.example", "router-example"
+				}
+				p.Scripts[op] = script
+				if _, err := p.run(context.Background(), op, map[string]any{"url": url, "password": password, "router": p.Managed}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		slices.Reverse(plugins)
+	}
+}
+
+func TestDNSProviderValidation(t *testing.T) {
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_URL", "http://dns.example/api")
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_PASSWORD", "")
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_ALLOW_INSECURE_HTTP", "true")
+	path := dnsScriptDir + "devices.json"
+	if _, err := loadDevicePlugins(path); err == nil {
+		t.Fatal("missing password accepted")
+	}
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_PASSWORD", "password")
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_ALLOW_INSECURE_HTTP", "false")
+	if _, err := loadDevicePlugins(path); err == nil {
+		t.Fatal("insecure transport accepted")
+	}
+	t.Setenv("STORMWARDEN_PLUGIN_DNS_ALLOW_INSECURE_HTTP", "true")
+	specs, err := loadDevicePlugins(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := *specs[0]
+	second.ID = "second-dns"
+	raw, err := json.Marshal(append(specs, &second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(t.TempDir(), "devices.json")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadDevicePlugins(path); err == nil {
+		t.Fatal("ambiguous DNS provider accepted")
+	}
+}
+
+func TestDNSCanceledActiveSessionPausesProvider(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		cancel() // Authentication has reached the resolver; logout cannot be confirmed.
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client := testDNSClient(t, server.URL+"/api", "password")
+	if _, err := client.checkHealth(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("active cancellation: %v", err)
+	}
+	if _, err := client.checkHealth(context.Background()); err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("missing session backoff: %v", err)
 	}
 }
