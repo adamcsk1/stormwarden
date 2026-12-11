@@ -214,6 +214,17 @@ const layoutBrowserScript = `
           const box = link.getBoundingClientRect();
           assert(box.height >= 44 && box.width >= 44, 'Navigation touch target too small');
         }
+        if (width === 360) {
+          const controls = [...d.querySelectorAll('.app-bar a[href], .app-bar button')];
+          for (let i = 0; i < controls.length; i++) {
+            assert(controls[i].tabIndex === 0, 'Header control is outside natural tab order');
+            if (i > 0) {
+              const previous = controls[i-1].getBoundingClientRect();
+              const current = controls[i].getBoundingClientRect();
+              assert(current.top >= previous.bottom || current.left >= previous.right && current.bottom > previous.top, 'Mobile tab order goes backwards');
+            }
+          }
+        }
         assert(!d.querySelector('[data-live] form input[type="date"]'), 'Live refresh contains report form');
         if (path === '') {
           const healthTop = d.querySelector('section[aria-label="Network health"]').getBoundingClientRect().top;

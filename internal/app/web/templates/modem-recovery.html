@@ -1,5 +1,5 @@
 {{define "modem-recovery.html"}}
-<div id="modem-recovery" hx-get="{{base}}/ui/modem-recovery" hx-trigger="teltonika-checked from:body" hx-swap="outerHTML">
+<div id="modem-recovery" {{if not .Visible}}hidden {{end}}hx-get="{{base}}/ui/modem-recovery" hx-trigger="teltonika-checked from:body" hx-swap="outerHTML">
 {{if .Visible}}
 <section class="pihole-health" aria-labelledby="modem-recovery-heading">
   <strong id="modem-recovery-heading">{{deviceName}} degradation recovery</strong>

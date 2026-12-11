@@ -94,8 +94,8 @@ form.htmx-request > .sim-request-status { display: inline; }
 }
 @media (max-width: 700px) {
   .app-layout .app-bar { position: static; display: grid; grid-template-columns: 1fr auto; padding: 0 12px; gap: 0; }
-  .app-bar form { grid-area: 1 / 2; }
-  .page-nav { grid-row: 2; grid-column: 1 / -1; gap: 0; }
+  .wordmark { grid-column: 1 / -1; min-height: 36px; }
+  .page-nav { gap: 0; }
   .app-layout .page-nav a { flex: 1; padding-inline: 4px; font-size: .85rem; }
 }
 @media (max-width: 520px) {

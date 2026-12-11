@@ -788,6 +788,17 @@ func TestRecoveryUIHiddenUntilConnected(t *testing.T) {
 	if a.modemRecoveryView(context.Background()).Visible {
 		t.Fatal("visible without Teltonika")
 	}
+	cookie := login(t, a)
+	requestSettings := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/ui/settings", nil)
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		return w
+	}
+	if w := requestSettings(); w.Code != 200 || !strings.Contains(w.Body.String(), `id="modem-recovery" hidden hx-get=`) || !strings.Contains(w.Body.String(), `id="maintenance-actions"`) {
+		t.Fatal("unconfigured Settings must hide the recovery refresh target and retain Maintenance")
+	}
 	a.device = newTeltonikaClient(fixtureRouterConfig{URL: "https://example.test"})
 	if a.modemRecoveryView(context.Background()).Visible {
 		t.Fatal("visible before connected")
@@ -797,13 +808,9 @@ func TestRecoveryUIHiddenUntilConnected(t *testing.T) {
 	if !a.modemRecoveryView(context.Background()).Visible {
 		t.Fatal("hidden after connected")
 	}
-	cookie := login(t, a)
 	s, _ := a.sessions.get(cookie.Value)
-	r := httptest.NewRequest(http.MethodGet, "/ui/settings", nil)
-	r.AddCookie(cookie)
-	w := httptest.NewRecorder()
-	a.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "Teltonika degradation recovery") || !strings.Contains(w.Body.String(), `name="csrf" value="`+s.CSRF+`"`) {
+	w := requestSettings()
+	if w.Code != 200 || strings.Contains(w.Body.String(), `id="modem-recovery" hidden`) || !strings.Contains(w.Body.String(), "Teltonika degradation recovery") || !strings.Contains(w.Body.String(), `name="csrf" value="`+s.CSRF+`"`) {
 		t.Fatalf("settings status=%d body=%s", w.Code, w.Body.String())
 	}
 }
