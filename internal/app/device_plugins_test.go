@@ -19,6 +19,63 @@ import (
 	"time"
 )
 
+func TestPluginDirectory(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_URL", "https://router.example")
+	t.Setenv("STORMWARDEN_PLUGIN_TARGET_TOKEN", "test-token")
+	t.Setenv("DNS_TEST_URL", "https://dns.example/api")
+	t.Setenv("DNS_TEST_PASSWORD", "test-password")
+	write("ignored.py", "not a manifest")
+	if err := os.Mkdir(filepath.Join(dir, "nested"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("nested/ignored.json", "invalid")
+	if plugins, err := configuredPlugins("", dir); err != nil || len(plugins) != 0 {
+		t.Fatalf("empty directory: %v, %v", plugins, err)
+	}
+	if _, err := configuredPlugins(bundledManifest, dir); err == nil {
+		t.Fatal("accepted both selectors")
+	}
+
+	dns := `{"id":"dns","name":"Office","builtin":"pihole","target_env":{"URL":"DNS_TEST_URL","PASSWORD":"DNS_TEST_PASSWORD"}}`
+	write("dns.json", dns)
+	write("a-router.json", `{"id":"backup","builtin":"teltonika"}`)
+	write("z-router.json", `{"id":"wan","builtin":"teltonika","managed":true,"primary":true}`)
+	plugins, err := configuredPlugins("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Plugins: plugins}
+	if len(plugins) != 3 || cfg.managedDevice().ID != "wan" || cfg.managedDevice().Scripts["restart_connection"] == "" {
+		t.Fatal("incorrect router selection or capabilities")
+	}
+	if plugins[1].Name != "Office" || plugins[1].Scripts["check_dns_health"] == "" || len(plugins[1].env) != 2 || !slices.Contains(plugins[1].env, "STORMWARDEN_PLUGIN_TARGET_PASSWORD=test-password") {
+		t.Fatal("incorrect DNS configuration")
+	}
+	for _, tc := range []struct{ manifest, want string }{
+		{`{"id":"wan","builtin":"teltonika"}`, "mark one router primary"},
+		{`{"id":"backup","builtin":"teltonika"}`, "duplicate plugin ID"},
+		{strings.Replace(dns, `"id":"dns"`, `"id":"other"`, 1), "one non-managed provider"},
+		{`{"id":"bad","builtin":"unknown"}`, "unknown builtin"},
+		{`{"id":"bad","builtin":"teltonika","managed":false}`, `builtin "teltonika" requires managed=true`},
+		{`{"id":"bad","builtin":"pihole","managed":true}`, `builtin "pihole" requires managed=false`},
+		{`{"id":"bad","builtin":"pihole","scripts":{}}`, "choose builtin or scripts"},
+		{`[]`, "invalid plugin manifest"},
+	} {
+		write("z-router.json", tc.manifest)
+		_, err := configuredPlugins("", dir)
+		if err == nil || !strings.Contains(err.Error(), "z-router.json") || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("expected filename and %q, got %v", tc.want, err)
+		}
+	}
+}
+
 func installTestDevice(t *testing.T, a *App, url string) *devicePlugin {
 	t.Helper()
 	t.Setenv("STORMWARDEN_PLUGIN_TARGET_URL", url)

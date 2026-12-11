@@ -150,6 +150,7 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 | `SMTP_SSL` | `0` | SMTPS (port 465); set `SMTP_STARTTLS=0` with this |
 | `SMTP_INSECURESKIPVERIFY` | `false` | Skip TLS cert verify (self-signed SMTP) |
 | `STORMWARDEN_PLUGINS_FILE` | empty (off) | Device manifest; see [Device plugins](#device-plugins-polling-push-and-optional-controls) |
+| `STORMWARDEN_PLUGINS_DIR` | empty (off) | Directory of instance manifests; mutually exclusive with `STORMWARDEN_PLUGINS_FILE` |
 | `STORMWARDEN_PLUGIN_TARGET_URL` | | Device API origin |
 | `STORMWARDEN_PLUGIN_TARGET_USERNAME`, `STORMWARDEN_PLUGIN_TARGET_PASSWORD` | | Device credentials for password login |
 | `STORMWARDEN_PLUGIN_TARGET_TOKEN` | | Device API token instead of password login |
@@ -204,9 +205,27 @@ STORMWARDEN_PLUGIN_DNS_PASSWORD=your-application-password
 
 Compose forwards these variables to the service. Only the DNS instance maps them to its subprocess's generic target settings. HTTPS is the default; set `STORMWARDEN_PLUGIN_DNS_ALLOW_INSECURE_HTTP=true` only on a trusted LAN. Docker ships the scripts and Python. Standalone binaries embed the same scripts and require Python 3.10+ on `PATH` when using this plugin; plain DNS monitoring does not require Python.
 
-**With Teltonika:** mount the [combined manifest](examples/plugins/router-and-dns.json) read-only (e.g. `./examples/plugins/router-and-dns.json:/plugins/devices.json:ro`), set `STORMWARDEN_PLUGINS_FILE=/plugins/devices.json`, and configure both sets of mapped credentials. The non-managed DNS entry can appear before or after the router. Its `name` labels the API card and incident evidence; the core probes remain Local DNS. Configure at most one DNS API provider. Removing its entry removes its features without affecting the router or the core probes.
+**With Teltonika:** use [one file per integration](#load-built-ins-from-a-mounted-manifest-directory), or mount the [combined manifest](examples/plugins/router-and-dns.json) read-only (e.g. `./examples/plugins/router-and-dns.json:/plugins/devices.json:ro`), set `STORMWARDEN_PLUGINS_FILE=/plugins/devices.json`, and configure both sets of mapped credentials. The non-managed DNS entry can appear before or after the router. Its `name` labels the API card and incident evidence; the core probes remain Local DNS. Configure at most one DNS API provider. Removing its entry removes its features without affecting the router or the core probes.
 
 **Upgrading:** rename `PIHOLE_DNS_ADDR` to `LOCAL_DNS_ADDR`, including in custom Compose files. The old resolver key is rejected at startup. `PIHOLE_API_URL`, `PIHOLE_API_PASSWORD`, and `PIHOLE_API_ALLOW_INSECURE_HTTP` no longer enable an integration. To keep the API, select a manifest and move those values to its mapped URL, password, and optional HTTP flag. Existing probe IDs and history remain intact.
+
+### Load built-ins from a mounted manifest directory
+
+Mount `./plugins:/plugins:ro` under the service's `volumes`, clear `STORMWARDEN_PLUGINS_FILE`, and set `STORMWARDEN_PLUGINS_DIR=/plugins` in `.env`. Put these two files in the mounted host directory to enable both built-ins:
+
+`router.json`:
+```json
+{"id":"teltonika","builtin":"teltonika"}
+```
+
+`dns.json`:
+```json
+{"id":"dns","name":"Office Pi-hole","builtin":"pihole"}
+```
+
+Built-ins use their shipped scripts, display name, managed status, and environment mappings. Keep your existing Teltonika and Pi-hole credentials in the environment. To use different variable names, supply a complete `target_env` mapping and forward those variables in Compose. Custom plugins specify `scripts` instead of `builtin`; push-only instances still work.
+
+On startup Stormwarden reads only top-level `*.json` files, one object per file. Scripts alongside them are never discovered automatically. When migrating a combined manifest, preserve instance IDs and move each object into its own file; remove the old array file from this directory. With multiple managed routers, set `"primary": true` on the one carrying the host's route. Filename order does not select the primary. After changing Compose or `.env`, run `docker compose up -d --force-recreate stormwarden`; after editing only the mounted manifests, restart the service.
 
 ### Mount a folder now, keep using built-in Teltonika
 
@@ -265,7 +284,7 @@ Keep `STORMWARDEN_PLUGINS_FILE=/opt/stormwarden/plugins/teltonika/devices.json` 
 
 `target_env` maps settings to **environment variable names**, not secret values. Each script sees only its mapped `STORMWARDEN_PLUGIN_TARGET_URL`, `STORMWARDEN_PLUGIN_TARGET_USERNAME`, `STORMWARDEN_PLUGIN_TARGET_PASSWORD`, `STORMWARDEN_PLUGIN_TARGET_TOKEN`, `STORMWARDEN_PLUGIN_TARGET_ALLOW_INSECURE_HTTP`, or `STORMWARDEN_PLUGIN_TARGET_INSECURE_SKIP_VERIFY`, plus private runtime storage in `STORMWARDEN_PLUGIN_STATE_DIR`. The directory lasts for the service process lifetime. Scripts run as the service user; the environment filter is not a sandbox.
 
-Configure the router carrying the **Stormwarden host's route** as the first managed device. It supplies the main dashboard and WAN incident evidence and is the only router eligible for automatic connection recovery. Secondary devices can monitor carrier fallback, but cannot automatically restart: host traffic cannot distinguish an idle secondary 5G carrier from genuine fallback. Additional managed devices have their own diagnostics and SIM controls. Non-managed instances can poll radio readings or events, or receive pushes with no script. Records from every source appear in History and `device-records.jsonl`.
+Configure the router carrying the **Stormwarden host's route** as primary. In directory mode, set `"primary": true` when using multiple managed routers. In single-file mode the first managed device remains primary unless explicitly overridden. It supplies the main dashboard and WAN incident evidence and is the only router eligible for automatic connection recovery. Secondary devices can monitor carrier fallback, but cannot automatically restart: host traffic cannot distinguish an idle secondary 5G carrier from genuine fallback. Additional managed devices have their own diagnostics and SIM controls. Non-managed instances can poll radio readings or events, or receive pushes with no script. Records from every source appear in History and `device-records.jsonl`.
 
 Enabling monitoring on a secondary router does not authorize restarts if it later becomes primary. When upgrading from shared plugin settings, Stormwarden retains those settings as monitoring preferences regardless of device order. Enable automatic recovery explicitly on the intended primary router. Upgrades directly from the pre-plugin Teltonika database retain its existing recovery authorization.
 
