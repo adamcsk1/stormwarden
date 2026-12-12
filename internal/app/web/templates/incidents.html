@@ -10,13 +10,13 @@
       {{if .EvidenceItems}}<ul class="evidence">{{range .EvidenceItems}}<li>{{.}}</li>{{end}}</ul>{{end}}
       {{if .ContradictionItems}}<p class="muted">Contradictions</p><ul class="contradictions">{{range .ContradictionItems}}<li>{{.}}</li>{{end}}</ul>{{end}}
       {{if .Events}}<code>{{.Events}}</code>{{end}}
-      <button class="quiet" hx-get="{{base}}/ui/incidents/{{.ID}}" hx-target="next .timeline-slot" hx-swap="innerHTML">Load timeline</button><div class="timeline-slot"></div>
+      <button class="quiet" data-source="{{base}}/ui/incidents/{{.ID}}" data-region="next">Load timeline</button><div class="timeline-slot"></div>
     </details>
   </div>
 </article>
 {{end}}
 </div>
-{{if or .Previous .Next}}<nav class="pagination" aria-label="Incident pages">{{if .Previous}}<button hx-get="{{base}}/ui/incidents?page={{.PreviousPage}}" hx-target="#incidents-list">Newer</button>{{end}}<span>Page {{.DisplayPage}}</span>{{if .Next}}<button hx-get="{{base}}/ui/incidents?page={{.NextPage}}" hx-target="#incidents-list">Older</button>{{end}}</nav>{{end}}
+{{if or .Previous .Next}}<nav class="pagination" aria-label="Incident pages">{{if .Previous}}<button data-source="{{base}}/ui/incidents?page={{.PreviousPage}}" data-region="#incidents-list">Newer</button>{{end}}<span>Page {{.DisplayPage}}</span>{{if .Next}}<button data-source="{{base}}/ui/incidents?page={{.NextPage}}" data-region="#incidents-list">Older</button>{{end}}</nav>{{end}}
 {{else}}<p class="empty">{{if .ActiveOnly}}No active problems.{{else}}No incidents recorded. Healthy is quiet.{{end}}</p>{{end}}
 </div>
 {{end}}

@@ -405,7 +405,7 @@ func TestRecoveryUISettingsAndCSRF(t *testing.T) {
 	}
 }
 
-func TestRecoveryHTMXSaveErrorsAreVisibleAndPreserveDraft(t *testing.T) {
+func TestRecoveryAsyncSaveErrorsAreVisibleAndPreserveDraft(t *testing.T) {
 	for _, failure := range []string{"router", "storage"} {
 		t.Run(failure, func(t *testing.T) {
 			a, router := recoveryTestApp(t)
@@ -425,7 +425,7 @@ func TestRecoveryHTMXSaveErrorsAreVisibleAndPreserveDraft(t *testing.T) {
 			form := url.Values{"csrf": {s.CSRF}, "enabled": {"on"}, "cooldown_minutes": {"60"}}
 			r := httptest.NewRequest(http.MethodPost, "/ui/modem-recovery", strings.NewReader(form.Encode()))
 			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			r.Header.Set("HX-Request", "true")
+			r.Header.Set("X-Panel-Request", "true")
 			r.AddCookie(cookie)
 			w := httptest.NewRecorder()
 			a.Handler().ServeHTTP(w, r)
@@ -796,7 +796,7 @@ func TestRecoveryUIHiddenUntilConnected(t *testing.T) {
 		a.Handler().ServeHTTP(w, r)
 		return w
 	}
-	if w := requestSettings(); w.Code != 200 || !strings.Contains(w.Body.String(), `id="modem-recovery" hidden hx-get=`) || !strings.Contains(w.Body.String(), `id="maintenance-actions"`) {
+	if w := requestSettings(); w.Code != 200 || !strings.Contains(w.Body.String(), `id="modem-recovery" hidden data-source=`) || !strings.Contains(w.Body.String(), `id="maintenance-actions"`) {
 		t.Fatal("unconfigured Settings must hide the recovery refresh target and retain Maintenance")
 	}
 	a.device = newTeltonikaClient(fixtureRouterConfig{URL: "https://example.test"})

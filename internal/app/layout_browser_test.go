@@ -18,6 +18,12 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	}
 	a := newTestApp(t)
 	a.cfg.BaseHref = "/stormwarden/"
+	backup, _ := recoveryTestApp(t)
+	provider := installTestDevice(t, backup, backup.device.(*teltonikaClient).baseURL)
+	provider.ID, provider.Name = "backup", "Roof uplink"
+	backup.host = a
+	backup.cfg.BaseHref = "/stormwarden/devices/backup/"
+	a.devices = map[string]*App{"backup": backup}
 	a.device = newTeltonikaClient(fixtureRouterConfig{URL: "https://example.test", Password: "test-password"})
 	ctx := context.Background()
 	if err := setSetting(ctx, a.db, recoverySettingsKey, `{"enabled":true,"cooldown_minutes":30}`); err != nil {
@@ -50,6 +56,8 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	var failSettings, failReports atomic.Bool
 	var failRecovery atomic.Bool
 	var summaries atomic.Int32
+	var holdRadio atomic.Bool
+	radioStarted := make(chan struct{}, 1)
 	comparisonHolds := make(chan string, 1)
 	comparisonGates := map[string]struct{ started, release chan struct{} }{}
 	for _, name := range []string{"refresh-first", "selection-first", "superseded-failure", "selection-failure", "superseded-drop", "selection-drop", "superseded-timeout", "selection-timeout"} {
@@ -57,11 +65,26 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	}
 	app := a.Handler()
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /layout-control/helpers.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		io.WriteString(w, `import {loadPanel} from '/stormwarden`+dashboardAssetURLs["/static/panels.js"]+`'; import {updateAges} from '/stormwarden`+dashboardAssetURLs["/static/readings.js"]+`'; window.testView = {loadPanel, updateAges};`)
+	})
+	mux.HandleFunc("GET /layout-control/measurement", func(w http.ResponseWriter, r *http.Request) {
+		t.Logf("first dashboard: %s", r.URL.RawQuery)
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("GET /layout-test", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = io.WriteString(w, `<!doctype html><html><body><p id="browser-result">RUNNING</p><script>`+layoutBrowserScript+`</script></body></html>`)
 	})
 	mux.HandleFunc("POST /layout-control/fail", func(w http.ResponseWriter, r *http.Request) { failSummary.Store(true) })
+	mux.HandleFunc("POST /layout-control/radio/hold", func(w http.ResponseWriter, r *http.Request) { holdRadio.Store(true) })
+	mux.HandleFunc("GET /layout-control/radio/started", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-radioStarted:
+		case <-r.Context().Done():
+		}
+	})
 	mux.HandleFunc("POST /layout-control/recover", func(w http.ResponseWriter, r *http.Request) { failSummary.Store(false) })
 	mux.HandleFunc("POST /layout-control/recovery/{state}", func(w http.ResponseWriter, r *http.Request) {
 		failRecovery.Store(r.PathValue("state") == "fail")
@@ -106,6 +129,14 @@ func TestResponsivePagesBrowser(t *testing.T) {
 		close(comparisonGates[r.PathValue("name")].release)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stormwarden/ui/modem" && holdRadio.Swap(false) {
+			radioStarted <- struct{}{}
+			select {
+			case <-time.After(10 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if failRecovery.Load() && (r.URL.Path == "/stormwarden/ui/modem" || r.URL.Path == "/stormwarden/ui/modem-recovery") {
 			http.Error(w, "test recovery status outage", http.StatusServiceUnavailable)
 			return
@@ -163,7 +194,11 @@ func TestResponsivePagesBrowser(t *testing.T) {
 			}
 		}
 		w.WriteHeader(result.Code)
-		_, _ = w.Write(result.Body.Bytes())
+		if strings.Contains(result.Body.String(), "</head>") {
+			io.WriteString(w, strings.Replace(result.Body.String(), "</head>", `<script type="module" src="/layout-control/helpers.js"></script></head>`, 1))
+		} else {
+			_, _ = w.Write(result.Body.Bytes())
+		}
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -186,16 +221,17 @@ const layoutBrowserScript = `
     frame.src = '/stormwarden/' + path;
     await loaded;
     const d = frame.contentDocument;
-    await until(() => !d.querySelector('.loading'), 'Page fragments did not load: ' + path);
+    await until(() => {
+      const lazy = d.querySelector('[data-load]');
+      if (lazy) lazy.scrollIntoView();
+      return !lazy && !d.querySelector('.loading');
+    }, 'Page fragments did not load: ' + path);
+    frame.contentWindow.scrollTo(0, 0);
     return d;
   };
   const refreshed = async (d, selector) => {
     const target = d.querySelector(selector);
-    await new Promise(resolve => {
-      const done = event => { if (event.detail.elt !== target) return; d.removeEventListener('htmx:afterRequest', done); resolve(); };
-      d.addEventListener('htmx:afterRequest', done);
-      frame.contentWindow.htmx.trigger(target, 'refresh-view');
-    });
+    await frame.contentWindow.testView.loadPanel(target);
     await sleep(50);
   };
   try {
@@ -213,6 +249,57 @@ const layoutBrowserScript = `
       }
     }
     assert(login.querySelector('.overview-page'), 'Sign in did not open Overview');
+    await until(() => login.querySelector('#summary .status-row'), 'First summary did not load');
+    const firstView = frame.contentWindow.performance;
+    const resources = firstView.getEntriesByType('resource');
+    await fetch('/layout-control/measurement?' + new URLSearchParams({
+      summaryMs: Math.round(firstView.now()), requests: resources.length,
+      transferredBytes: resources.reduce((sum, entry) => sum + entry.transferSize, 0)
+    }));
+    stage('navigation and browser history');
+    frame.height = 400;
+    frame.contentWindow.scrollTo(0, 180);
+    const overviewScroll = frame.contentWindow.scrollY;
+    assert(overviewScroll > 0, 'Overview must scroll for history test');
+    login.querySelector('.page-nav a[href$="/settings"]').click();
+    await until(() => frame.contentDocument?.querySelector('#probe-settings'), 'Settings navigation failed');
+    frame.contentWindow.history.back();
+    await until(() => frame.contentDocument?.querySelector('#summary .status-row'), 'Back did not restore Overview');
+    await until(() => Math.abs(frame.contentWindow.scrollY - overviewScroll) <= 1, 'Back lost Overview scroll position');
+    frame.contentWindow.history.forward();
+    await until(() => frame.contentDocument?.querySelector('#probe-settings'), 'Forward did not restore Settings');
+    assert(frame.contentDocument === login, 'Dashboard navigation reloaded the document');
+    frame.height = 1000;
+    await fetch('/layout-control/radio/hold', {method: 'POST'});
+    login.querySelector('.page-nav a').click();
+    await until(() => login.querySelector('#summary .status-row'), 'Slow radio blocked summary');
+    login.querySelector('[data-source*="/ui/modem?compact"]').scrollIntoView();
+    await fetch('/layout-control/radio/started');
+    login.querySelector('.page-nav a[href$="/settings"]').click();
+    assert(login.querySelector('main[aria-busy="true"] .loading'), 'Route selection missing immediate feedback');
+    await until(() => login.querySelector('#probe-settings'), 'Navigation waited for slow modem');
+    assert(!login.querySelector('#mobile-radio'), 'Previous route leaked into Settings');
+    stage('mounted plugin health check');
+    login.querySelector('a[href$="/devices/backup/diagnostics"]').click();
+    await until(() => {
+      login.querySelector('[data-source$="/ui/radio-health"]')?.scrollIntoView();
+      return login.querySelector('#radio-health form');
+    }, 'Missing device health card');
+    const health = login.querySelector('#radio-health');
+    const checkDeviceNav = d => {
+      assert(d.querySelector('.page-nav [aria-current="page"]')?.pathname === '/stormwarden/diagnostics', 'Diagnostics section not current');
+      assert(d.querySelector('nav[aria-label="Device diagnostics"] [aria-current="page"]')?.pathname === '/stormwarden/devices/backup/diagnostics', 'Backup device not current');
+    };
+    checkDeviceNav(login);
+    const direct = new DOMParser().parseFromString(await (await fetch('/stormwarden/devices/backup/diagnostics')).text(), 'text/html');
+    checkDeviceNav(direct);
+    assert(health.textContent.includes('Roof uplink API'), 'Card did not use configured plugin name');
+    assert(health.querySelector('form').action.endsWith('/devices/backup/ui/radio-health'), 'Health check escaped device mount');
+    health.querySelector('button').click();
+    await until(() => health.querySelector('button')?.textContent === 'Recheck', 'Device health result did not render');
+    login.querySelector('.page-nav a[href$="/settings"]').click();
+    await until(() => login.querySelector('#radio-health button'), 'Missing primary health card');
+    assert(login.querySelector('#radio-health button').textContent === 'Check connection', 'Device check changed primary card');
     for (const width of [360, 768, 1280]) {
       for (const path of ['', 'diagnostics', 'history', 'settings']) {
         const d = await open(path, width);
@@ -223,7 +310,7 @@ const layoutBrowserScript = `
         for (const card of d.querySelectorAll('.panel')) {
           assert(card.getBoundingClientRect().height > 50 && card.scrollHeight <= card.clientHeight + 1, 'Card collapsed or clipped: ' + path + ' at ' + width);
         }
-        assert(d.querySelectorAll('.page-nav a').length === 4 && d.querySelectorAll('[aria-current="page"]').length === 1, 'Navigation missing current page');
+        assert(d.querySelectorAll('.page-nav a').length === 4 && d.querySelectorAll('.page-nav [aria-current="page"]').length === 1, 'Navigation missing current page');
         d.querySelector('.skip-link').click();
         assert(d.activeElement === d.querySelector('main'), 'Skip link did not focus main content');
         for (const link of d.querySelectorAll('.page-nav a')) {
@@ -253,7 +340,7 @@ const layoutBrowserScript = `
           assert(countdown && countdown.textContent.includes('minutes remaining') && d.body.textContent.includes('5G fallback detected:'), 'Overview recovery timing missing');
           for (const [seconds, text] of [[90, 'about 2 minutes remaining'], [30, 'less than 1 minute remaining'], [-1, 'Threshold reached; waiting for final checks.']]) {
             countdown.dataset.recoveryCountdown = new Date(Date.now() + seconds * 1000).toISOString();
-            d.dispatchEvent(new frame.contentWindow.CustomEvent('htmx:afterSwap'));
+            frame.contentWindow.testView.updateAges();
             assert(countdown.textContent === text, 'Recovery countdown incorrect: ' + seconds);
           }
         }
@@ -283,46 +370,73 @@ const layoutBrowserScript = `
     const list = d.querySelector('#incidents-list');
     const details = list.querySelector('details');
     details.open = true;
-    frame.contentWindow.htmx.trigger(list, 'refresh-view');
+    d.querySelector('#refresh-view').click();
     await sleep(100);
     assert(list.querySelector('details') === details && details.open, 'Refresh replaced open incident');
+    const closedRefresh = new Promise(resolve => {
+      function complete(event) {
+        if (event.detail.source !== list) return;
+        d.removeEventListener('panel-complete', complete);
+        resolve();
+      }
+      d.addEventListener('panel-complete', complete);
+    });
     details.open = false;
     d.querySelector('#refresh-view').focus();
+    await closedRefresh;
     const older = [...list.querySelectorAll('.pagination button')].find(button => button.textContent === 'Older');
+    const fetchPage = frame.contentWindow.fetch.bind(frame.contentWindow);
+    frame.contentWindow.fetch = (url, options) => {
+      if (String(url) === new URL(older.dataset.source, d.baseURI).href) {
+        frame.contentWindow.fetch = fetchPage;
+        return Promise.resolve(new Response('test outage', {status: 503}));
+      }
+      return fetchPage(url, options);
+    };
     older.click();
+    await until(() => list.nextElementSibling?.querySelector('[data-retry-fragment]'), 'No retry for failed pagination');
+    older.focus();
+    await frame.contentWindow.testView.loadPanel(list);
+    d.querySelector('#refresh-view').focus();
+    await frame.contentWindow.testView.loadPanel(list);
+    assert(list.nextElementSibling.querySelector('[data-retry-fragment]'), 'Polling discarded failed page selection');
+    list.nextElementSibling.querySelector('[data-retry-fragment]').click();
     await until(() => list.querySelector('[data-history-page="1"]'), 'Older page not selected');
-    frame.contentWindow.htmx.trigger(d.body, 'refresh-view');
+    d.querySelector('#refresh-view').click();
     await sleep(100);
     assert(list.querySelector('[data-history-page="1"]'), 'Refresh reset pagination');
     for (const name of ['refresh-first', 'selection-first', 'superseded-failure', 'selection-failure', 'superseded-drop', 'selection-drop', 'superseded-timeout', 'selection-timeout']) {
       d = await open('history');
       stage('comparison ' + name);
       const comparison = d.querySelector('#compare-panel');
-      await until(() => !comparison.classList.contains('htmx-settling') && !comparison.hasAttribute('aria-busy'), 'Comparison did not finish loading');
+      await until(() => !comparison.hasAttribute('aria-busy'), 'Comparison did not finish loading');
       const range = comparison.querySelector('[aria-pressed="false"]');
       const selectionFirst = name.startsWith('selection-');
       const currentFailure = selectionFirst && name !== 'selection-first';
-      const source = selectionFirst ? range : comparison;
       const control = '/layout-control/comparison/' + name;
       await fetch(control + '/hold', {method: 'POST'});
       let transportError = false;
       const comparisonFinished = new Promise(resolve => {
-        const started = event => {
-          if (event.detail.elt !== source) return;
-          d.removeEventListener('htmx:beforeSend', started);
-          if (name.endsWith('timeout')) event.detail.xhr.timeout = 1500;
-          if (name.endsWith('drop') || name.endsWith('timeout')) {
-            event.detail.xhr.addEventListener(name.endsWith('drop') ? 'error' : 'timeout', () => { transportError = true; }, {once: true});
-          }
-          event.detail.xhr.addEventListener('loadend', resolve, {once: true});
+        const done = event => {
+          if (event.detail.target !== comparison) return;
+          d.removeEventListener('panel-complete', done);
+          resolve();
         };
-        d.addEventListener('htmx:beforeSend', started);
+        d.addEventListener('panel-complete', done);
       });
       let sent = 0;
-      const count = event => { if (event.detail.target === comparison) sent++; };
-      d.addEventListener('htmx:beforeSend', count);
+      const originalFetch = frame.contentWindow.fetch.bind(frame.contentWindow);
+      frame.contentWindow.fetch = (url, options) => {
+        if (String(url).includes('/ui/compare')) {
+          sent++;
+          if (sent === 1 && name.endsWith('timeout')) options.signal = AbortSignal.any([options.signal, AbortSignal.timeout(1200)]);
+          options.signal.addEventListener('abort', () => { transportError = true; });
+        }
+        return originalFetch(url, options);
+      };
+      d.addEventListener('panel-error', () => { transportError = true; }, {once: true});
       if (selectionFirst) range.click();
-      else frame.contentWindow.htmx.trigger(comparison, 'refresh-view');
+      else d.querySelector('#refresh-view').click();
       stage('comparison ' + name + ' waiting for server');
       await fetch(control + '/started');
       if (selectionFirst) {
@@ -337,15 +451,18 @@ const layoutBrowserScript = `
       stage('comparison ' + name + ' waiting for completion');
       await comparisonFinished;
       await sleep(50);
-      d.removeEventListener('htmx:beforeSend', count);
+      frame.contentWindow.fetch = originalFetch;
       if (name.endsWith('drop') || name.endsWith('timeout')) assert(transportError, 'Transport failure was not exercised: ' + name);
       if (selectionFirst) assert(sent === 1, 'Refresh started while comparison selection was pending');
       if (currentFailure) {
         assert(!comparison.hasAttribute('aria-busy'), 'Failed selection remained busy');
         assert(comparison.classList.contains('live-stale') && comparison.nextElementSibling.textContent.includes('Refresh failed'), 'Current selection failure was hidden');
         assert(!d.querySelector('#connection-status').hidden, 'Current selection failure did not show an outage: ' + name);
-        range.click();
-        await until(() => d.querySelector('[data-compare-range="week"]') && !comparison.classList.contains('live-stale'), 'Comparison did not recover after failed selection');
+        const retry = comparison.nextElementSibling.querySelector('[data-retry-fragment]');
+        retry.focus();
+        retry.click();
+        await until(() => d.querySelector('[data-compare-range="week"]') && !comparison.classList.contains('live-stale'), 'Retry did not recover the selected week');
+        assert(d.activeElement === comparison, 'Retry lost focus after replacing the selection button');
       }
       assert(d.querySelector('[data-compare-range="week"]'), 'Comparison ordering reset selected period: ' + name);
       assert(!comparison.hasAttribute('aria-busy'), 'Comparison remained busy: ' + name);
@@ -359,20 +476,68 @@ const layoutBrowserScript = `
     await sleep(100);
     assert(from === d.querySelector('[name="from"]') && from.value === '2026-01-02', 'Report draft was reset');
     assert(d.querySelector('[data-compare-range="week"]'), 'View refresh reset comparison range');
+    const report = from.form;
+    report.elements.range.value = 'custom';
+    report.elements.to.value = '2026-01-01';
+    report.requestSubmit();
+    await until(() => report.nextElementSibling?.textContent.includes('invalid date range'), 'Missing report date validation');
+    const exportsList = d.querySelector('#exports-list');
+    await frame.contentWindow.testView.loadPanel(exportsList);
+    assert(report.nextElementSibling.textContent.includes('invalid date range') && !report.nextElementSibling.hidden, 'Polling cleared report validation');
+    assert(!from.disabled && from.value === '2026-01-02' && report.elements.to.value === '2026-01-01', 'Invalid report dates not preserved for correction');
     d = await open('settings');
     stage('settings draft');
     const note = d.querySelector('[name="note"]');
-    const pendingSettings = frame.contentWindow.htmx.ajax('GET', '/stormwarden/ui/settings?test-delay=1', {target: '.settings-content', swap: 'outerHTML'});
+    const reloadSettings = url => frame.contentWindow.testView.loadPanel(d.querySelector('.settings-content'), {url, replace: true});
+    const pendingSettings = reloadSettings('/stormwarden/ui/settings?test-delay=1');
     note.value = 'unsaved note';
     note.dispatchEvent(new frame.contentWindow.Event('input', {bubbles: true}));
     await pendingSettings;
     assert(note === d.querySelector('[name="note"]') && note.value === 'unsaved note', 'In-flight GET overwrote settings draft');
-    await frame.contentWindow.htmx.ajax('GET', '/stormwarden/ui/settings', {target: '.settings-content', swap: 'outerHTML'});
+    await reloadSettings('/stormwarden/ui/settings');
     assert(note === d.querySelector('[name="note"]') && note.value === 'unsaved note', 'GET overwrote settings draft');
+    d.querySelector('.skip-link').click();
+    await until(() => frame.contentWindow.location.hash === '#main', 'Skip link did not navigate');
+    const back = new Promise(resolve => frame.contentWindow.addEventListener('popstate', resolve, {once: true}));
+    frame.contentWindow.history.back();
+    await back;
+    assert(note === d.querySelector('[name="note"]') && note.value === 'unsaved note', 'Back from skip link replaced the draft');
+    const mobileSignout = d.querySelector('.mobile-signout');
+    assert(mobileSignout.getClientRects().length, 'Mobile sign-out test needs narrow viewport');
+    const fetchBeforeLogout = frame.contentWindow.fetch;
+    frame.contentWindow.fetch = () => Promise.resolve(new Response('', {status: 503}));
+    mobileSignout.click();
+    const authStatus = d.querySelector('[data-auth-status]');
+    await until(() => authStatus.textContent.includes('Request failed'), 'Missing sign-out failure');
+    assert(authStatus.getClientRects().length && authStatus.getAttribute('role') === 'status' && !mobileSignout.disabled, 'Mobile sign-out failure hidden or control still disabled');
+    frame.contentWindow.fetch = fetchBeforeLogout;
+    stage('return during settings save');
+    const profile = d.querySelector('#probe-settings [name="profile"]');
+    const savedProfile = profile.value === 'minimal' ? 'low' : 'minimal';
+    profile.value = savedProfile;
+    let releaseSave;
+    let earlyReads = 0;
+    const gate = new Promise(resolve => { releaseSave = resolve; });
+    frame.contentWindow.fetch = async (url, options) => {
+      if (String(url).endsWith('/ui/settings')) {
+        if (options.method === 'POST') await gate;
+        else earlyReads++;
+      }
+      return fetchBeforeLogout.call(frame.contentWindow, url, options);
+    };
+    profile.form.requestSubmit();
+    d.querySelector('.page-nav a[href$="/history"]').click();
+    await until(() => d.querySelector('.history-page'), 'Could not leave during save');
+    d.querySelector('.page-nav a[href$="/settings"]').click();
+    await until(() => d.querySelector('[data-source$="/ui/settings"][aria-busy="true"]'), 'Remounted settings did not start loading');
+    assert(earlyReads === 0, 'Settings fetched before pending save committed');
+    releaseSave();
+    await until(() => d.querySelector('#probe-settings [name="profile"]')?.value === savedProfile, 'Remounted settings showed the old profile');
+    frame.contentWindow.fetch = fetchBeforeLogout;
     for (const page of ['', 'settings']) {
       d = await open(page);
       stage('recovery countdown outage: ' + page);
-      await until(() => !d.querySelector('.htmx-settling'), 'Recovery status did not finish loading');
+      await until(() => !d.querySelector('[aria-busy="true"]'), 'Recovery status did not finish loading');
       const countdown = d.querySelector('[data-recovery-countdown]');
       assert(countdown, 'Recovery countdown missing before outage');
       const panel = countdown.closest('[data-live]');
@@ -383,7 +548,7 @@ const layoutBrowserScript = `
       assert(panel.classList.contains('live-stale') && countdown === panel.querySelector('[data-recovery-countdown]'), 'Failed recovery refresh did not retain stale data');
       assert(countdown.textContent === unavailable, 'Failed recovery refresh kept an active countdown');
       countdown.dataset.recoveryCountdown = new Date(Date.now() - 60000).toISOString();
-      d.dispatchEvent(new frame.contentWindow.CustomEvent('htmx:afterSwap'));
+      frame.contentWindow.testView.updateAges();
       assert(countdown.textContent === unavailable, 'Stale recovery countdown advanced to final checks');
       await fetch('/layout-control/recovery/recover', {method: 'POST'});
       await refreshed(d, '#recovery-timing-test');
@@ -394,7 +559,7 @@ const layoutBrowserScript = `
     for (const page of ['', 'settings']) {
       d = await open(page);
       stage('carrier return resets recovery: ' + page);
-      await until(() => !d.querySelector('.htmx-settling'), 'Recovery status did not finish loading');
+      await until(() => !d.querySelector('[aria-busy="true"]'), 'Recovery status did not finish loading');
       const panel = d.querySelector('[data-recovery-countdown]').closest('[data-live]');
       panel.id = 'recovery-carrier-test';
       for (const state of ['nr', 'lte', 'unknown', 'lte']) {
@@ -416,7 +581,7 @@ const layoutBrowserScript = `
     const count = async () => (await (await fetch('/layout-control/count')).text()).length;
     const before = await count();
     Object.defineProperty(d, 'hidden', {value: true, configurable: true});
-    frame.contentWindow.htmx.trigger(d.body, 'refresh-view');
+    d.querySelector('#refresh-view').click();
     await sleep(100);
     assert(await count() === before, 'Hidden document still polled');
     Object.defineProperty(d, 'hidden', {value: false, configurable: true});
@@ -439,6 +604,6 @@ const layoutBrowserScript = `
     assert(d.querySelector('#summary').nextElementSibling.textContent.includes('Session expired'), 'Expired session lacks sign-in instruction');
     document.querySelector('#browser-result').textContent = 'PASS';
   } catch (error) {
-    document.querySelector('#browser-result').textContent = 'FAIL: ' + error.message;
+    document.querySelector('#browser-result').textContent = 'FAIL: ' + document.querySelector('#browser-result').dataset.stage + ': ' + error.stack;
   }
 })();`

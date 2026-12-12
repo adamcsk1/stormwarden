@@ -25,7 +25,7 @@ func TestBrandAlignmentBrowser(t *testing.T) {
 		a.render(result, template, map[string]any{"CSRF": "test-csrf"})
 		w.Header().Set("Content-Type", "text/html")
 		// Test the real page layout without starting dashboard polling.
-		_, _ = io.WriteString(w, strings.ReplaceAll(result.Body.String(), `<script src="/static/htmx.min.js" defer></script>`, ""))
+		_, _ = io.WriteString(w, strings.ReplaceAll(result.Body.String(), `type="module"`, `type="text/plain"`))
 	})
 	mux.HandleFunc("GET /brand-test", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")

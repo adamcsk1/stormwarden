@@ -718,6 +718,34 @@ func TestDeleteExportRemovesFileAndRow(t *testing.T) {
 	}
 }
 
+func TestAnnotationValidationAndStorageFailure(t *testing.T) {
+	a := newTestApp(t)
+	cookie := login(t, a)
+	s, _ := a.sessions.get(cookie.Value)
+	if _, err := a.db.Exec(`CREATE TRIGGER reject_note BEFORE INSERT ON annotations BEGIN SELECT RAISE(ABORT, 'internal storage diagnostic'); END`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		note    string
+		status  int
+		message string
+	}{
+		{" ", http.StatusBadRequest, "annotation note is required"},
+		{strings.Repeat("x", 501), http.StatusBadRequest, "annotation note is too long"},
+		{"Network changed", http.StatusInternalServerError, "could not save network note"},
+	} {
+		form := url.Values{"csrf": {s.CSRF}, "note": {tc.note}}
+		r := httptest.NewRequest(http.MethodPost, "/ui/annotations", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		if w.Code != tc.status || strings.TrimSpace(w.Body.String()) != tc.message {
+			t.Errorf("got %d %q, want %d %q", w.Code, w.Body.String(), tc.status, tc.message)
+		}
+	}
+}
+
 func TestDeleteExportRejectsPathEscapeAndBadCSRF(t *testing.T) {
 	a := newTestApp(t)
 	outside := filepath.Join(t.TempDir(), "secret.zip")
@@ -899,7 +927,7 @@ func TestLoginDashboardAndCSRF(t *testing.T) {
 	dashboard.AddCookie(cookie)
 	result := httptest.NewRecorder()
 	a.Handler().ServeHTTP(result, dashboard)
-	if result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `hx-get="/ui/summary"`) {
+	if result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `data-source="/ui/summary"`) {
 		t.Fatalf("dashboard failed: %d", result.Code)
 	}
 	settings := httptest.NewRequest(http.MethodPost, "/ui/settings", strings.NewReader("profile=minimal"))
@@ -1479,8 +1507,8 @@ func TestForceProbesRequestRequiresCSRFAndRefreshesResults(t *testing.T) {
 		t.Fatalf("no CSRF status=%d", result.Code)
 	}
 	result := post(url.Values{"mode": {"icmp"}, "csrf": {s.CSRF}})
-	if result.Code != http.StatusOK || result.Header().Get("HX-Trigger") != "refresh-probes" || !strings.Contains(result.Body.String(), "Enabled diagnostics complete.") {
-		t.Fatalf("manual status=%d trigger=%q body=%s", result.Code, result.Header().Get("HX-Trigger"), result.Body.String())
+	if result.Code != http.StatusOK || result.Header().Get("X-Panel-Event") != "refresh-probes" || !strings.Contains(result.Body.String(), "Enabled diagnostics complete.") {
+		t.Fatalf("manual status=%d trigger=%q body=%s", result.Code, result.Header().Get("X-Panel-Event"), result.Body.String())
 	}
 	var n int
 	if err := a.db.QueryRow(`SELECT COUNT(*) FROM samples WHERE probe_type='icmp-burst'`).Scan(&n); err != nil || n != 1 {

@@ -382,12 +382,12 @@ func TestPiHoleHealthRouteAllowsOnlyOneInFlightCheck(t *testing.T) {
 	}()
 	deadline := time.Now().Add(time.Second)
 	for {
-		a.piholeHealthMu.RLock()
+		a.dnsHealthMu.RLock()
 		waiters := 0
-		if a.piholeCheck != nil {
-			waiters = a.piholeCheck.waiters
+		if a.dnsCheck != nil {
+			waiters = a.dnsCheck.waiters
 		}
-		a.piholeHealthMu.RUnlock()
+		a.dnsHealthMu.RUnlock()
 		if waiters == 1 {
 			break
 		}
@@ -411,9 +411,9 @@ func TestPiHoleHealthRouteAllowsOnlyOneInFlightCheck(t *testing.T) {
 func TestPiHoleHealthCompletedViewUsesGenerationSnapshot(t *testing.T) {
 	a := newTestApp(t)
 	a.dnsAPI = testDNSClient(t, "http://127.0.0.1:1/api", "app-password")
-	completed := piHoleHealthStatus{State: "healthy", Message: "first generation", CheckedAt: time.Now()}
-	a.piholeHealth = piHoleHealthStatus{State: "checking", Message: "second generation"}
-	view := a.piHoleHealthViewForStatus("csrf", completed)
+	completed := healthCheckStatus{State: "healthy", Message: "first generation", CheckedAt: time.Now()}
+	a.dnsHealth = healthCheckStatus{State: "checking", Message: "second generation"}
+	view := a.dnsHealthViewForStatus("csrf", completed)
 	if view.State != "Healthy" || view.Message != "first generation" || view.Checking {
 		t.Fatalf("completed generation rendered as %+v", view)
 	}
@@ -422,8 +422,8 @@ func TestPiHoleHealthCompletedViewUsesGenerationSnapshot(t *testing.T) {
 func TestPiHoleSettingsDuringCheckCanJoinResult(t *testing.T) {
 	a := newTestApp(t)
 	a.dnsAPI = testDNSClient(t, "http://127.0.0.1:1/api", "app-password")
-	a.piholeHealth = piHoleHealthStatus{State: "checking"}
-	a.piholeCheck = &piHoleHealthCheck{done: make(chan struct{})}
+	a.dnsHealth = healthCheckStatus{State: "checking"}
+	a.dnsCheck = &dnsHealthCheck{done: make(chan struct{})}
 	cookie := login(t, a)
 	request := httptest.NewRequest(http.MethodGet, "/ui/settings", nil)
 	request.AddCookie(cookie)
@@ -481,7 +481,7 @@ func TestDNSHealthCardHiddenWhenUnconfigured(t *testing.T) {
 	result := httptest.NewRecorder()
 	a.Handler().ServeHTTP(result, request)
 	body := result.Body.String()
-	if result.Code != http.StatusOK || strings.Contains(body, `id="pihole-api-health"`) {
+	if result.Code != http.StatusOK || strings.Contains(body, `id="dns-health"`) {
 		t.Fatalf("unconfigured health status=%d body=%s", result.Code, body)
 	}
 }

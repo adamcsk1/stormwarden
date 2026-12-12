@@ -418,7 +418,7 @@ func TestSIMRoutesAuthCSRFBasePathAndStaleStatus(t *testing.T) {
 	request := func(method, path, body string, authenticated bool) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		r.Header.Set("HX-Request", "true")
+		r.Header.Set("X-Panel-Request", "true")
 		if authenticated {
 			r.AddCookie(cookie)
 		}
@@ -445,7 +445,7 @@ func TestSIMRoutesAuthCSRFBasePathAndStaleStatus(t *testing.T) {
 	}
 	router.statusFailed = false
 	w = request("POST", "/storm/ui/modem/sim", url.Values{"slot": {"2"}, "csrf": {session.CSRF}}.Encode(), true)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "Switch request accepted.") || w.Header().Get("HX-Trigger-After-Settle") != "sim-command-finished" || router.switches != 1 {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Switch request accepted.") || w.Header().Get("X-Panel-Event") != "sim-command-finished" || router.switches != 1 {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 }

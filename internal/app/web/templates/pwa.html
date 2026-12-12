@@ -1,10 +1,10 @@
 {{define "pwa-head.html"}}
-<link rel="manifest" href="{{base}}/manifest.webmanifest">
-<link rel="apple-touch-icon" href="{{base}}/static/apple-touch-icon.png">
+<link rel="manifest" href="{{appRoot}}/manifest.webmanifest">
+<link rel="apple-touch-icon" href="{{appRoot}}/static/apple-touch-icon.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Stormwarden">
-<link rel="stylesheet" href="{{base}}/static/pwa.css">
-<script src="{{base}}/static/pwa.js" data-base-href="{{base}}/" defer></script>
+<link rel="stylesheet" href="{{appRoot}}/static/pwa.css">
+<script src="{{dashboardAsset "/static/pwa.js"}}" data-base-href="{{appRoot}}/" defer></script>
 {{end}}
 {{define "pwa-tools.html"}}
 <div class="pwa-tools" hidden>

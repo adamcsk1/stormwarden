@@ -16,7 +16,7 @@ type dnsAPIClient struct {
 	lastAttempt, blockedUntil time.Time
 }
 
-type piHoleHealthStatus struct {
+type healthCheckStatus struct {
 	State     string
 	Message   string
 	CheckedAt time.Time
@@ -125,9 +125,9 @@ func (c *dnsAPIClient) correlate(ctx context.Context, probeTime time.Time, query
 	return prefix + evidence, err
 }
 
-type piHoleHealthCheck struct {
+type dnsHealthCheck struct {
 	done    chan struct{}
-	status  piHoleHealthStatus
+	status  healthCheckStatus
 	waiters int
 }
 

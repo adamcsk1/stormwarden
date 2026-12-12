@@ -424,7 +424,7 @@ func TestTeltonikaHealthUnconfigured(t *testing.T) {
 	result := httptest.NewRecorder()
 	a.Handler().ServeHTTP(result, request)
 	body := result.Body.String()
-	if result.Code != http.StatusOK || !strings.Contains(body, "Teltonika API") || !strings.Contains(body, "STORMWARDEN_PLUGINS_FILE") || !strings.Contains(body, "hx-post=\"/ui/teltonika-health\"") {
+	if result.Code != http.StatusOK || !strings.Contains(body, "Radio API") || !strings.Contains(body, "STORMWARDEN_PLUGINS_FILE") || !strings.Contains(body, "action=\"/ui/radio-health\"") {
 		t.Fatalf("unconfigured teltonika health status=%d body=%s", result.Code, body)
 	}
 }
@@ -477,6 +477,32 @@ func TestTeltonikaHealthCheckAndBypassCooldown(t *testing.T) {
 	a.Handler().ServeHTTP(settingsResult, settings)
 	if settingsResult.Code != http.StatusOK || !strings.Contains(settingsResult.Body.String(), ">Healthy<") || !strings.Contains(settingsResult.Body.String(), "Last checked:") {
 		t.Fatalf("stored health body=%s", settingsResult.Body.String())
+	}
+}
+
+func TestRadioActionsWithoutReadCapability(t *testing.T) {
+	a, _ := recoveryTestApp(t)
+	p := installTestDevice(t, a, a.device.(*teltonikaClient).baseURL)
+	p.Scripts = map[string]string{"read_modem_state": p.Scripts["read_modem_state"]}
+	cookie := login(t, a)
+	s, _ := a.sessions.get(cookie.Value)
+	for _, tc := range []struct {
+		method, path string
+		status       int
+		want, absent string
+	}{
+		{"GET", "/diagnostics", 200, `id="sim-control"`, "/ui/modem/fetch"},
+		{"POST", "/ui/modem/fetch", 400, "does not support", "Loading"},
+		{"POST", "/ui/radio-health", 200, "Not configured", "Recheck"},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(url.Values{"csrf": {s.CSRF}}.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.AddCookie(cookie)
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.want) || strings.Contains(w.Body.String(), tc.absent) {
+			t.Errorf("%s %s: %d %s", tc.method, tc.path, w.Code, w.Body.String())
+		}
 	}
 }
 

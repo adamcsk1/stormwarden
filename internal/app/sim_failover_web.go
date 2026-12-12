@@ -55,12 +55,11 @@ func (a *App) saveFailover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saveError := func(message string, status int) {
-		if r.Header.Get("HX-Request") != "true" {
+		if r.Header.Get("X-Panel-Request") != "true" {
 			http.Error(w, message, status)
 			return
 		}
-		w.Header().Set("HX-Retarget", "#sim-save-status")
-		w.Header().Set("HX-Reswap", "innerHTML")
+		w.Header().Set("X-Panel-Target", "#sim-save-status")
 		a.render(w, "sim-save-error.html", message)
 	}
 	main, secondary := r.PostFormValue("main"), r.PostFormValue("secondary")
@@ -112,7 +111,7 @@ func (a *App) saveFailover(w http.ResponseWriter, r *http.Request) {
 		saveError("Could not save policy.", 500)
 		return
 	}
-	if r.Header.Get("HX-Request") == "true" {
+	if r.Header.Get("X-Panel-Request") == "true" {
 		view := a.failoverView(ctx)
 		view["Saved"] = true
 		a.render(w, "sim-failover.html", view)

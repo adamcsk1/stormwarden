@@ -2,9 +2,12 @@
   "name": "stormwarden",
   "private": true,
   "scripts": {
-    "vendor": "node -e \"require('fs').copyFileSync('node_modules/htmx.org/dist/htmx.min.js','internal/app/web/static/htmx.min.js')\""
+    "lint": "eslint internal/app/web/static"
   },
   "devDependencies": {
-    "htmx.org": "2.0.11"
+    "@eslint/css": "^2.0.1",
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0"
   }
 }

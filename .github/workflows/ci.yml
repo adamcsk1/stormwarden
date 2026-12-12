@@ -18,6 +18,8 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: go test ./...
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
 
   backend-lint:
     runs-on: ubuntu-latest
@@ -46,7 +48,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run vendor && git diff --exit-code -- internal/app/web/static/htmx.min.js
+      - run: npm run lint
       - run: node --test scripts/pwa.test.mjs
 
   publish:

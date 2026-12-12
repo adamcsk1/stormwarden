@@ -36,9 +36,9 @@ type App struct {
 	exportJobs         chan exportJob
 	loginLimiter       *loginLimiter
 	dnsAPI             *dnsAPIClient
-	piholeHealthMu     sync.RWMutex
-	piholeHealth       piHoleHealthStatus
-	piholeCheck        *piHoleHealthCheck
+	dnsHealthMu     sync.RWMutex
+	dnsHealth       healthCheckStatus
+	dnsCheck        *dnsHealthCheck
 	burst              *burstLimiter
 	traceLimit         *burstLimiter
 	ping               pingFn
@@ -51,14 +51,14 @@ type App struct {
 	mailMu             sync.Mutex
 	sendMail           func(subject, body string) error
 	smtpHealthMu       sync.RWMutex
-	smtpHealth         piHoleHealthStatus
+	smtpHealth         healthCheckStatus
 	modemMu            sync.Mutex
 	host               *App
 	devices            map[string]*App
 	device             deviceAdapter
 	lastModemAttempt   time.Time
-	teltonikaHealthMu  sync.RWMutex
-	teltonikaHealth    piHoleHealthStatus
+	radioHealthMu  sync.RWMutex
+	radioHealth    healthCheckStatus
 	recoveryActionMu   sync.Mutex
 	simMu              sync.Mutex
 	sim                simSwitchState

@@ -1,6 +1,6 @@
 # Stormwarden
 
-Dockerized Go service for diagnosing intermittent DNS and internet problems on a home network. It compares independent probes at each layer, classifies incidents with evidence and a confidence level, and serves password-protected HTMX reports.
+Dockerized Go service for diagnosing intermittent DNS and internet problems on a home network. It compares independent probes at each layer, classifies incidents with evidence and a confidence level, and serves a password-protected dashboard.
 
 ## Diagnostic architecture
 
@@ -486,18 +486,18 @@ is an estimate, not a scheduled action: conditions must persist and final checks
 must pass. Disabled recovery, stale readings, and observation periods show why
 no restart estimate is available.
 
-HTMX is committed as a local static asset so the UI remains functional during internet outages. Refresh the pinned asset after dependency changes:
+The dashboard uses browser-native JavaScript modules served by Go. Navigation updates the current view, panels load independently, and failed reads can be retried without resubmitting actions. Node is only needed for development checks:
 
 ```sh
-npm install
-npm run vendor
+npm ci
+npm run lint
 go test ./...
 go run ./cmd/stormwarden
 ```
 
 `APP_PASSWORD` must be set for local execution.
 
-To run the optional real-browser recovery-settings regression, set `CHROME_BIN` to an installed Chrome executable and run `go test ./internal/app -run '^TestRecoverySettingsBrowser$' -count=1`. The test uses an isolated headless profile, bundled HTMX, and local fake router/storage failures; it does not contact a real router or send email.
+To run the real-browser recovery-settings regression, set `CHROME_BIN` to an installed Chrome executable and run `go test ./internal/app -run '^TestRecoverySettingsBrowser$' -count=1`. The test uses an isolated headless profile and local fake router/storage failures; it does not contact a real router or send email.
 
 With `CHROME_BIN` set, `go test ./internal/app -run 'Browser$' -count=1` also checks branding, HTML email previews, and the PWA's service-worker installation, update consent, private-cache exclusion, logout, and offline navigation. Run `node --test scripts/pwa.test.mjs` for dependency-free service-worker policy tests. These local tests do not replace installation checks on real mobile devices or rendering checks in actual mail clients.
 

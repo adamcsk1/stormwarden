@@ -3,11 +3,13 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#081210">
   <title>{{.Title}} - Stormwarden</title>
-  <link rel="icon" href="{{base}}/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="{{base}}/static/app.css"><link rel="stylesheet" href="{{base}}/static/brand.css">
-  <link rel="stylesheet" href="{{base}}/static/incidents.css"><link rel="stylesheet" href="{{base}}/static/dns-paths.css"><link rel="stylesheet" href="{{base}}/static/assets.css">
+  <link rel="modulepreload" href="{{dashboardAsset "/static/panels.js"}}">
+  <link rel="modulepreload" href="{{dashboardAsset "/static/router.js"}}">
+  <link rel="icon" href="{{appRoot}}/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="{{dashboardAsset "/static/app.css"}}"><link rel="stylesheet" href="{{appRoot}}/static/brand.css">
+  <link rel="stylesheet" href="{{appRoot}}/static/incidents.css"><link rel="stylesheet" href="{{appRoot}}/static/dns-paths.css"><link rel="stylesheet" href="{{appRoot}}/static/assets.css">
   <link rel="stylesheet" href="{{dashboardAsset "/static/layout.css"}}">
-  <script src="{{base}}/static/htmx.min.js" defer></script><script src="{{dashboardAsset "/static/dashboard.js"}}" defer></script>
+  <script type="module" src="{{dashboardAsset "/static/dashboard.js"}}"></script>
   {{template "pwa-head.html" .}}
 </head>
 <body class="app-layout">
@@ -16,24 +18,26 @@
     {{template "wordmark.html" .}}
     <button class="quiet mobile-signout" form="signout" type="submit">Sign out</button>
   <nav class="page-nav" aria-label="Main">
-    <a href="{{base}}/"{{if eq .Page "overview"}} aria-current="page"{{end}}>Overview</a>
-    <a href="{{base}}/diagnostics"{{if eq .Page "diagnostics"}} aria-current="page"{{end}}>Diagnostics</a>
-    <a href="{{base}}/history"{{if eq .Page "history"}} aria-current="page"{{end}}>History</a>
-    <a href="{{base}}/settings"{{if eq .Page "settings"}} aria-current="page"{{end}}>Settings</a>
+    <a href="{{appRoot}}/"{{if eq .Page "overview"}} aria-current="page"{{end}}>Overview</a>
+    <a href="{{appRoot}}/diagnostics"{{if eq .Page "diagnostics"}} aria-current="page"{{end}}>Diagnostics</a>
+    <a href="{{appRoot}}/history"{{if eq .Page "history"}} aria-current="page"{{end}}>History</a>
+    <a href="{{appRoot}}/settings"{{if eq .Page "settings"}} aria-current="page"{{end}}>Settings</a>
   </nav>
-    <form id="signout" method="post" action="{{base}}/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>
+    <form id="signout" data-auth-form method="post" action="{{appRoot}}/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Sign out</button></form>
   </header>
+  <div data-auth-status role="status"></div>
   {{template "pwa-tools.html" .}}
-  {{if .DeviceLinks}}<nav aria-label="Device diagnostics"><a href="{{.Root}}/diagnostics">{{.PrimaryName}}</a>{{range $id,$device := .DeviceLinks}} · <a href="{{$.Root}}/devices/{{$id}}/diagnostics">{{$device.DisplayName}}</a>{{end}}</nav>{{end}}
-  <main id="main" tabindex="-1" class="{{.Page}}-page">
+  {{if .DeviceLinks}}<nav aria-label="Device diagnostics"><a href="{{.Root}}/diagnostics"{{if and (eq .Page "diagnostics") (not .DeviceView)}} aria-current="page"{{end}}>{{.PrimaryName}}</a>{{range $id,$device := .DeviceLinks}} · <a href="{{$.Root}}/devices/{{$id}}/diagnostics"{{if and $.DeviceView (eq $id $.DeviceID)}} aria-current="page"{{end}}>{{$device.DisplayName}}</a>{{end}}</nav>{{end}}
+  {{template "page-main.html" .}}
+  <footer>Measurements originate from this Docker host. Times use configured timezone.</footer>
+</body>
+</html>{{end}}
+{{define "page-main.html"}}<main data-title="{{.Title}} - Stormwarden" id="main" tabindex="-1" class="{{.Page}}-page">
     <div class="page-heading"><h1>{{.Title}}</h1>
       <p id="view-status">{{if ne .Page "settings"}}View updates automatically{{else}}Settings stay put while you edit.{{end}}</p>
       {{if eq .Page "settings"}}<span hidden id="pwa-update"><button type="button" class="quiet" id="pwa-update-button">Update available · Reload</button></span>{{else}}<button type="button" class="quiet" id="refresh-view" title="Refresh displayed data without running probes">Refresh</button>{{end}}
     </div>
-    {{if eq .Page "diagnostics"}}{{template "diagnostics-page.html" .}}{{else if eq .Page "history"}}{{template "history-page.html" .}}{{else if eq .Page "settings"}}{{template "settings-page.html" .}}{{else}}{{template "overview-page.html" .}}{{end}}
-    {{if and .Plugins (eq .Page "history")}}<section aria-labelledby="device-history-title"><h3 id="device-history-title">Device observations and events</h3><div data-live hx-get="{{base}}/ui/device-history" hx-trigger="load, every 15s, refresh-view from:body">Loading device history...</div></section>{{end}}
-  </main>
-  <footer>Measurements originate from this Docker host. Times use configured timezone.</footer>
-</body>
-</html>{{end}}
-{{define "wordmark.html"}}<div class="wordmark"><img src="{{base}}/static/stormwarden-logo.svg" alt="" width="26" height="26"><span>Stormwarden</span></div>{{end}}
+    {{if .DeviceView}}{{template "device-page.html" .}}{{else if eq .Page "diagnostics"}}{{template "diagnostics-page.html" .}}{{else if eq .Page "history"}}{{template "history-page.html" .}}{{else if eq .Page "settings"}}{{template "settings-page.html" .}}{{else}}{{template "overview-page.html" .}}{{end}}
+    {{if and .Plugins (eq .Page "history")}}<section aria-labelledby="device-history-title"><h3 id="device-history-title">Device observations and events</h3><div data-live data-source="{{base}}/ui/device-history" data-load data-poll="15" data-events="refresh-view">Loading device history...</div></section>{{end}}
+  </main>{{end}}
+{{define "wordmark.html"}}<div class="wordmark"><img src="{{appRoot}}/static/stormwarden-logo.svg" alt="" width="26" height="26"><span>Stormwarden</span></div>{{end}}
