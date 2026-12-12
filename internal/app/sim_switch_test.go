@@ -408,17 +408,19 @@ func TestSIMCardMappingRejectsAmbiguity(t *testing.T) {
 func TestSIMRoutesAuthCSRFBasePathAndStaleStatus(t *testing.T) {
 	a, router := simTestApp(t)
 	a.cfg.BaseHref = "/storm/"
-	token, session, err := a.sessions.create()
-	if err != nil {
+	result := httptest.NewRecorder()
+	if err := a.startSession(result, httptest.NewRequest("POST", "/storm/login", nil)); err != nil {
 		t.Fatal(err)
 	}
+	cookie := result.Result().Cookies()[0]
+	session, _ := a.sessions.get(cookie.Value)
 	h := a.routes()
 	request := func(method, path, body string, authenticated bool) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		r.Header.Set("HX-Request", "true")
 		if authenticated {
-			r.AddCookie(&http.Cookie{Name: "ia_session", Value: token})
+			r.AddCookie(cookie)
 		}
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)

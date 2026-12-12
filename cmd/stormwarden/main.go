@@ -17,6 +17,13 @@ import (
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if len(os.Args) >= 3 && os.Args[1] == "annotate" {
+		if err := app.Annotate(strings.Join(os.Args[2:], " ")); err != nil {
+			logger.Error("annotate failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 	cfg, err := app.LoadConfig()
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)
@@ -29,24 +36,23 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) >= 3 && os.Args[1] == "annotate" {
-		a, err := app.New(cfg, logger)
-		if err != nil {
-			logger.Error("startup failed", "error", err)
-			os.Exit(1)
-		}
-		defer a.Close()
-		if err := a.Annotate(strings.Join(os.Args[2:], " ")); err != nil {
-			logger.Error("annotate failed", "error", err)
-			os.Exit(1)
-		}
-		return
-	}
 
-	a, err := app.New(cfg, logger)
-	if err != nil {
+	if err := runServer(cfg, logger); err != nil {
 		logger.Error("startup failed", "error", err)
 		os.Exit(1)
+	}
+}
+
+func runServer(cfg app.Config, logger *slog.Logger) error {
+	// Opening the app may rotate credentials in a database used by the running server.
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	a, err := app.New(cfg, logger)
+	if err != nil {
+		return err
 	}
 	defer a.Close()
 
@@ -63,8 +69,8 @@ func main() {
 	}
 
 	go func() {
-		logger.Info("server started", "address", cfg.ListenAddr)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Info("server started", "address", listener.Addr().String())
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server failed", "error", err)
 			stop()
 		}
@@ -76,6 +82,7 @@ func main() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("server shutdown failed", "error", err)
 	}
+	return nil
 }
 
 func healthcheck(listenAddress string) error {

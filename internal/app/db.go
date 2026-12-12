@@ -51,7 +51,8 @@ func migrate(db *sql.DB) error {
 	if err := migrateCarrierMonitoring(db); err != nil {
 		return err
 	}
-	_, err := db.Exec(`
+	_, err := db.Exec(refreshSchema + `;
+CREATE TABLE IF NOT EXISTS session_key (id INTEGER PRIMARY KEY CHECK(id=1), seed BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS samples (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   created_at TEXT NOT NULL,
@@ -147,6 +148,9 @@ CREATE TABLE IF NOT EXISTS daily_rollups_v2 (
   avg_ttfb_ms REAL NOT NULL, avg_mbps REAL NOT NULL, PRIMARY KEY(bucket, probe_type, target)
 );`)
 	if err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "session_key", "password_check", "BLOB"); err != nil {
 		return err
 	}
 	if err := ensureColumn(db, "exports", "status", "TEXT NOT NULL DEFAULT 'complete'"); err != nil {

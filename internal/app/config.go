@@ -169,7 +169,7 @@ func LoadConfig() (Config, error) {
 		BaseHref:               baseHref,
 		ListenAddr:             env("APP_LISTEN_ADDR", ":8080"),
 		Password:               password,
-		DataPath:               env("DATA_PATH", "data/stormwarden.db"),
+		DataPath:               configuredDataPath(),
 		ExportDir:              env("EXPORT_DIR", "data/exports"),
 		LocalDNSAddr:           localDNSAddr,
 		PublicDNS:              env("PUBLIC_DNS_ADDR", "1.1.1.1:53"),
@@ -267,6 +267,10 @@ func hostOnly(addr string) string {
 		return addr
 	}
 	return host
+}
+
+func configuredDataPath() string {
+	return env("DATA_PATH", "data/stormwarden.db")
 }
 
 func env(key, fallback string) string {

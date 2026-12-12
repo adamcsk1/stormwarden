@@ -24,52 +24,6 @@ import (
 //go:embed web/templates/*.html web/static/*
 var webFiles embed.FS
 
-type session struct {
-	CSRF      string
-	ExpiresAt time.Time
-}
-
-type sessionStore struct {
-	mu    sync.RWMutex
-	items map[string]session
-}
-
-func newSessionStore() *sessionStore { return &sessionStore{items: make(map[string]session)} }
-
-func (s *sessionStore) create() (string, session, error) {
-	token, err := randomToken()
-	if err != nil {
-		return "", session{}, err
-	}
-	csrf, err := randomToken()
-	if err != nil {
-		return "", session{}, err
-	}
-	value := session{CSRF: csrf, ExpiresAt: time.Now().Add(24 * time.Hour)}
-	s.mu.Lock()
-	s.items[token] = value
-	s.mu.Unlock()
-	return token, value, nil
-}
-
-func (s *sessionStore) get(token string) (session, bool) {
-	s.mu.RLock()
-	value, ok := s.items[token]
-	s.mu.RUnlock()
-	return value, ok && time.Now().Before(value.ExpiresAt)
-}
-
-func (s *sessionStore) delete(token string) { s.mu.Lock(); delete(s.items, token); s.mu.Unlock() }
-func (s *sessionStore) cleanup() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for token, item := range s.items {
-		if time.Now().After(item.ExpiresAt) {
-			delete(s.items, token)
-		}
-	}
-}
-
 func randomToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
@@ -250,8 +204,11 @@ func (a *App) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) loginPage(w http.ResponseWriter, r *http.Request) {
-	if _, ok := a.requestSession(r); ok {
+	if _, err := a.requestSession(w, r); err == nil {
 		http.Redirect(w, r, a.withBase("/"), http.StatusSeeOther)
+		return
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "session unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	a.render(w, "login.html", map[string]any{"Error": r.URL.Query().Get("error") != ""})
@@ -275,13 +232,12 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, a.withBase("/login?error=1"), http.StatusSeeOther)
 		return
 	}
-	token, _, err := a.sessions.create()
+	err := a.startSession(w, r)
 	if err != nil {
 		http.Error(w, "secure session creation failed", http.StatusInternalServerError)
 		return
 	}
 	a.loginLimiter.success(ip)
-	http.SetCookie(w, &http.Cookie{Name: "ia_session", Value: token, Path: a.withBase("/"), HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: a.cfg.CookieSecure, MaxAge: 86400})
 	http.Redirect(w, r, a.withBase("/"), http.StatusSeeOther)
 }
 
@@ -290,17 +246,24 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid CSRF token", http.StatusForbidden)
 		return
 	}
-	if cookie, err := r.Cookie("ia_session"); err == nil {
-		a.sessions.delete(cookie.Value)
+	s := r.Context().Value(sessionContextKey).(session)
+	if _, err := a.db.ExecContext(r.Context(), `DELETE FROM refresh_sessions WHERE id=?`, s.ID); err != nil {
+		http.Error(w, "logout failed", http.StatusServiceUnavailable)
+		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: "ia_session", Path: a.withBase("/"), MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: a.cfg.CookieSecure})
+	a.sessionCookie(w, "ia_session", "", -1)
+	a.sessionCookie(w, "ia_refresh", "", -1)
 	http.Redirect(w, r, a.withBase("/login"), http.StatusSeeOther)
 }
 
 func (a *App) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s, ok := a.requestSession(r)
-		if !ok {
+		s, err := a.requestSession(w, r)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				http.Error(w, "session unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			if strings.HasPrefix(r.URL.Path, "/ui/") {
 				http.Error(w, "session expired", http.StatusUnauthorized)
 			} else {
@@ -310,14 +273,6 @@ func (a *App) requireAuth(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionContextKey, s)))
 	})
-}
-
-func (a *App) requestSession(r *http.Request) (session, bool) {
-	cookie, err := r.Cookie("ia_session")
-	if err != nil {
-		return session{}, false
-	}
-	return a.sessions.get(cookie.Value)
 }
 
 func (a *App) validCSRF(r *http.Request) bool {
