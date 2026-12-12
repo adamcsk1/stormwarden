@@ -2,18 +2,20 @@
 <html lang="en"><head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#081210">
   <title>Sign in - Stormwarden</title><link rel="icon" href="{{base}}/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="{{base}}/static/app.css"><link rel="stylesheet" href="{{dashboardAsset "/static/layout.css"}}">
+  <link rel="stylesheet" href="{{dashboardAsset "/static/app.css"}}"><link rel="stylesheet" href="{{dashboardAsset "/static/layout.css"}}">
   {{template "pwa-head.html" .}}
+  <script type="module" src="{{dashboardAsset "/static/auth.js"}}"></script>
 </head>
 <body class="login-body">
   <main class="sign-in">
     {{template "wordmark.html" .}}
     <h1>Sign in</h1>
     <p class="muted">Enter your password to view network health.</p>
-    <form method="post" action="{{base}}/login">
+    <form data-auth-form method="post" action="{{base}}/login">
       <label>Password<input type="password" name="password" required autofocus autocomplete="current-password"{{if .Error}} aria-invalid="true" aria-describedby="login-error"{{end}}></label>
       {{if .Error}}<p id="login-error" class="alert error">Incorrect password.</p>{{end}}
       <button class="primary" type="submit">Sign in</button>
+      <span data-auth-status role="status"></span>
     </form>
     {{template "pwa-tools.html" .}}
   </main>

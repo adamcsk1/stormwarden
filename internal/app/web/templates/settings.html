@@ -2,8 +2,7 @@
 <div class="settings-content">
   <section class="settings-group" aria-labelledby="connections-title">
   <h2 id="connections-title">Connections</h2>
-  {{if .PiHoleHealth.Configured}}{{template "pihole-api-health.html" .PiHoleHealth}}{{end}}
-  {{template "teltonika-api-health.html" .TeltonikaHealth}}
+  {{range .PluginHealth}}{{template "plugin-health.html" .}}{{end}}
   {{template "smtp-health.html" .SMTPHealth}}
 
   {{if .Net}}
@@ -31,7 +30,7 @@
   <section id="probe-settings" class="settings-card" aria-labelledby="probe-settings-heading">
     <strong id="probe-settings-heading">Probe settings</strong>
     {{if .Saved}}<p class="alert success" role="status">Settings updated.</p>{{end}}
-    <form hx-post="{{base}}/ui/settings" hx-target="#probe-settings" hx-swap="outerHTML">
+    <form method="post" action="{{base}}/ui/settings" data-region="#probe-settings" data-replace>
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <label>Traffic profile
         <select name="profile">
@@ -51,7 +50,7 @@
   <section id="network-changes" class="settings-card" aria-labelledby="network-changes-heading">
     <strong id="network-changes-heading">Network changes</strong>
     {{if .Saved}}<p class="alert success" role="status">Network note saved.</p>{{end}}
-    <form hx-post="{{base}}/ui/annotations" hx-target="#network-changes" hx-swap="outerHTML">
+    <form method="post" action="{{base}}/ui/annotations" data-region="#network-changes" data-replace>
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <label>Network change note<input name="note" maxlength="500" placeholder="Disabled Omada IDS/IPS"></label>
       <button type="submit">Annotate</button>
@@ -65,24 +64,24 @@
     <strong id="maintenance-actions-heading">Maintenance</strong>
     {{if .Cleared}}<p class="alert success" role="status">Recorded data cleared. Collection starts again on the next probe cycle.</p>{{end}}
     <div class="force-actions">
-      <form hx-post="{{base}}/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run all probes now, ignoring timers?" hx-disabled-elt="find button">
+      <form method="post" action="{{base}}/ui/force-probes" data-region="#force-status" data-confirm="Run all probes now, ignoring timers?">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <input type="hidden" name="mode" value="all">
         <button class="quiet" type="submit">Force all probes</button>
       </form>
-      <form hx-post="{{base}}/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run gated probes now (transfer, cache-bust, ICMP, traceroute)?" hx-disabled-elt="find button">
+      <form method="post" action="{{base}}/ui/force-probes" data-region="#force-status" data-confirm="Run gated probes now (transfer, cache-bust, ICMP, traceroute)?">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <input type="hidden" name="mode" value="gated">
         <button class="quiet" type="submit">Force gated</button>
       </form>
-      <form hx-post="{{base}}/ui/force-probes" hx-target="#force-status" hx-swap="innerHTML" hx-confirm="Run ICMP bursts and traceroute now?" hx-disabled-elt="find button">
+      <form method="post" action="{{base}}/ui/force-probes" data-region="#force-status" data-confirm="Run ICMP bursts and traceroute now?">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <input type="hidden" name="mode" value="icmp">
         <button class="quiet" type="submit">Force ICMP + trace</button>
       </form>
     </div>
     <p id="force-status" role="status" aria-live="polite"></p>
-    <form hx-post="{{base}}/ui/clear-data" hx-target="#maintenance-actions" hx-swap="outerHTML" hx-confirm="Delete all samples, incidents, and rollups? Settings stay.">
+    <form method="post" action="{{base}}/ui/clear-data" data-region="#maintenance-actions" data-replace data-confirm="Delete all samples, incidents, and rollups? Settings stay.">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <button type="submit">Clear recorded data</button>
     </form>
@@ -95,7 +94,7 @@
     <div id="sim-save-status" role="status">{{if .Saved}}Failover settings saved.{{end}}</div>
     <p>Active SIM: {{.Active}} · Automation: {{if .Policy.Paused}}paused after manual action{{else if .Policy.Enabled}}enabled{{else}}off{{end}}</p>
     {{if .Last}}<p>Last switch: {{.Last}}</p>{{end}}{{if .Next}}<p>Next main SIM trial eligible: {{.Next}}</p>{{end}}
-    <form method="post" action="{{base}}/ui/sim-failover" hx-post="{{base}}/ui/sim-failover" hx-target="#sim-failover" hx-swap="outerHTML">
+    <form method="post" action="{{base}}/ui/sim-failover" data-region="#sim-failover" data-replace>
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       {{if .Unavailable}}<p>{{.Unavailable}}</p>{{end}}
       <label class="checkbox-label"><input type="checkbox" name="enabled" {{if .Policy.Enabled}}checked{{else if .Unavailable}}disabled{{end}}> Enable automatic failover</label>

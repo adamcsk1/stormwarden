@@ -434,7 +434,7 @@ func TestSMTPHealthUnconfigured(t *testing.T) {
 	result := httptest.NewRecorder()
 	a.Handler().ServeHTTP(result, request)
 	body := result.Body.String()
-	if result.Code != http.StatusOK || !strings.Contains(body, ">SMTP<") || !strings.Contains(body, "SMTP_HOST") || !strings.Contains(body, "hx-post=\"/ui/smtp-health\"") || !strings.Contains(body, "disabled") {
+	if result.Code != http.StatusOK || !strings.Contains(body, ">SMTP<") || !strings.Contains(body, "SMTP_HOST") || !strings.Contains(body, "action=\"/ui/smtp-health\"") || !strings.Contains(body, "disabled") {
 		t.Fatalf("unconfigured smtp health status=%d body=%s", result.Code, body)
 	}
 }

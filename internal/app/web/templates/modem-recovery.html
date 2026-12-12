@@ -1,13 +1,13 @@
 {{define "modem-recovery.html"}}
-<div id="modem-recovery" {{if not .Visible}}hidden {{end}}hx-get="{{base}}/ui/modem-recovery" hx-trigger="teltonika-checked from:body" hx-swap="outerHTML">
+<div id="modem-recovery" {{if not .Visible}}hidden {{end}}data-source="{{base}}/ui/modem-recovery" data-events="radio-checked" data-replace>
 {{if .Visible}}
-<section class="pihole-health" aria-labelledby="modem-recovery-heading">
+<section class="health-card" aria-labelledby="modem-recovery-heading">
   <strong id="modem-recovery-heading">{{deviceName}} degradation recovery</strong>
   {{if .Error}}<p class="alert error" role="alert">{{.Error}}</p>{{end}}
   {{if .SaveError}}<p class="alert error" role="alert">{{.SaveError}}</p>{{end}}
   {{if .Saved}}<p class="alert success" role="status">Recovery settings saved.</p>{{end}}
   <p class="muted">{{if .CarrierOnly}}Monitor LTE-only carrier observations. Automatic restart is blocked because host traffic cannot verify fallback on this secondary device.{{else}}Restart the mobile connection after 10 minutes of LTE-only carrier observations, even when 4G internet works, or after 2 minutes of independently confirmed internet loss.{{end}} An observed 5G NR carrier or missing carrier evidence clears the fallback timer. The router's reported mode alone never triggers or cancels that timer. No router reboot.</p>
-  <form hx-post="{{base}}/ui/modem-recovery" hx-target="#modem-recovery" hx-swap="outerHTML" hx-disabled-elt="find button">
+  <form method="post" action="{{base}}/ui/modem-recovery" data-region="#modem-recovery" data-replace>
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <label class="checkbox-label"><input type="checkbox" name="enabled" {{if .FormSettings.Enabled}}checked{{end}}> {{if .CarrierOnly}}Enable carrier fallback monitoring{{else}}Enable automatic connection recovery{{end}} (5G expected)</label>
     <label>Minimum time between attempts
@@ -23,7 +23,7 @@
     <small class="muted">Failure-triggered, not scheduled. Every attempt consumes the cooldown, including failed requests. A reconnect briefly interrupts working internet and may not restore 5G. Requires API write permission only for the restart-connection action.</small>
     <button class="primary" type="submit">Save recovery settings</button>
   </form>
-  <div data-live hx-get="{{base}}/ui/modem-recovery?status=1" hx-trigger="every 30s, refresh-view from:body" hx-swap="innerHTML" role="status" aria-live="polite">{{template "modem-recovery-status.html" .}}</div>
+  <div data-live data-source="{{base}}/ui/modem-recovery?status=1" data-poll="30" data-events="refresh-view" role="status" aria-live="polite">{{template "modem-recovery-status.html" .}}</div>
   {{if .SMTPEnabled}}<p class="muted">Each attempt is emailed after the 5-minute observation. Failed email stays queued for retry.</p>{{else}}<p class="alert warning">Email is not configured. Configure SMTP to receive recovery notifications.</p>{{end}}
 </section>
 {{end}}

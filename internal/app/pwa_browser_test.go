@@ -103,7 +103,10 @@ func TestPWABrowser(t *testing.T) {
     const oldCache = await caches.open(before[0]);
     for (const [path, url] of [
       ['/static/dashboard.js', dashboard.querySelector('script[src*="dashboard.js"]').src],
+      ['/static/panels.js', new URL('./panels.js', dashboard.querySelector('script[src*="dashboard.js"]').src)],
+      ['/static/history.js', new URL('./history.js', dashboard.querySelector('link[href$="panels.js"]').href)],
       ['/static/layout.css', dashboard.querySelector('link[href*="layout.css"]').href],
+      ['/static/app.css', dashboard.querySelector('link[href$="/app.css"]').href],
     ]) {
       await oldCache.put(path, new Response('old asset'));
       assert(await (await fetch(path)).text() === 'old asset', 'Previous cache is not controlling the page');
@@ -159,7 +162,7 @@ func TestPWAProxyOutageBrowser(t *testing.T) {
 	})
 	mux.HandleFunc("GET /pwa-test", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = io.WriteString(w, `<!doctype html><html><head><script src="/static/htmx.min.js" defer></script>`)
+		_, _ = io.WriteString(w, `<!doctype html><html><head>`)
 		a.render(w, "pwa-head.html", nil)
 		_, _ = io.WriteString(w, `</head><body>`)
 		a.render(w, "pwa-tools.html", nil)
@@ -170,9 +173,11 @@ window.addEventListener('load', async () => {
     await navigator.serviceWorker.ready;
     if (!navigator.serviceWorker.controller) await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, {once: true}));
     const status = document.querySelector('#connection-status');
-    await htmx.ajax('GET', '/pwa-test/unauthorized', '#telemetry').catch(() => {});
+    const {loadPanel} = await import('/static/panels.js');
+    const panel = document.querySelector('#telemetry');
+    await loadPanel(panel, {url: '/pwa-test/unauthorized'});
     assert(status.hidden, 'Authentication error was treated as an outage');
-    await htmx.ajax('GET', '/pwa-test/error', '#telemetry').catch(() => {});
+    await loadPanel(panel, {url: '/pwa-test/error'});
     assert(!status.hidden && status.textContent.includes('outdated'), 'Proxy outage did not warn about stale measurements');
     assert(document.querySelector('#telemetry').textContent === 'Previously loaded measurements', 'Failed response replaced telemetry');
     sessionStorage.setItem('proxy-test', 'ready');

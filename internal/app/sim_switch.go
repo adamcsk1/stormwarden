@@ -241,11 +241,13 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 }
 
 func (a *App) replaceLegacySIMPanel(w http.ResponseWriter, r *http.Request) bool {
-	target := r.Header.Get("HX-Target")
-	if target != "sim-control" && target != "sim-status" {
+	target := r.Header.Get("X-Panel-Target")
+	if r.Header.Get("HX-Target") != "" {
+		w.Header().Set("HX-Refresh", "true")
+	} else if target != "sim-control" && target != "sim-status" {
 		return false
 	}
-	w.Header().Set("HX-Refresh", "true")
+	w.Header().Set("X-Panel-Reload", "true")
 	a.render(w, "sim-reload.html", nil)
 	return true
 }
@@ -262,7 +264,7 @@ func (a *App) switchSIM(w http.ResponseWriter, r *http.Request) {
 	err := a.startSIMSwitch(r.Context(), r.FormValue("slot"))
 	var uncertain unconfirmedSIMWrite
 	verifying := errors.As(err, &uncertain)
-	if r.Header.Get("HX-Request") != "true" {
+	if r.Header.Get("X-Panel-Request") != "true" {
 		if err != nil && !verifying {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -270,7 +272,7 @@ func (a *App) switchSIM(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, a.withBase("/diagnostics#mobile-radio"), http.StatusSeeOther)
 		return
 	}
-	w.Header().Set("HX-Trigger-After-Settle", "sim-command-finished")
+	w.Header().Set("X-Panel-Event", "sim-command-finished")
 	a.render(w, "sim-command.html", map[string]any{
 		"ActionError": err, "ClearWhenReady": verifying || errors.Is(err, errSIMNotReady),
 		"Verifying": verifying,

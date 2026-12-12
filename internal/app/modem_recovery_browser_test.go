@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Set CHROME_BIN to run the bundled HTMX against a real, isolated headless browser.
+// Set CHROME_BIN to exercise settings forms in an isolated browser.
 func TestRecoverySettingsBrowser(t *testing.T) {
 	chrome := os.Getenv("CHROME_BIN")
 	if chrome == "" {
@@ -30,7 +30,7 @@ func TestRecoverySettingsBrowser(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /browser-test", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = io.WriteString(w, `<!doctype html><html><head><link rel="stylesheet" href="/static/app.css"></head><body><div id="root"></div><p id="browser-result">RUNNING</p><script src="/static/htmx.min.js"></script><script src="/browser-test.js"></script></body></html>`)
+		_, _ = io.WriteString(w, `<!doctype html><html><head><link rel="stylesheet" href="/static/app.css"></head><body><div id="root"></div><p id="browser-result">RUNNING</p><script type="module" src="/browser-test.js"></script></body></html>`)
 	})
 	mux.HandleFunc("GET /browser-test.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
@@ -64,10 +64,10 @@ const recoveryBrowserScript = `
   const submit = (selector = '#modem-recovery form', target = '#modem-recovery') => new Promise(resolve => {
     const listener = event => {
       if (!event.detail.target.matches(target)) return;
-      document.removeEventListener('htmx:afterSettle', listener);
+      document.removeEventListener('panel-complete', listener);
       resolve();
     };
-    document.addEventListener('htmx:afterSettle', listener);
+    document.addEventListener('panel-complete', listener);
     document.querySelector(selector).requestSubmit();
   });
   const checkFailure = expected => {
@@ -83,7 +83,8 @@ const recoveryBrowserScript = `
     assert(login.ok, 'Login failed');
     const root = document.querySelector('#root');
     root.innerHTML = await (await fetch('/ui/settings')).text();
-    htmx.process(root);
+    const {mountPanels} = await import('/static/panels.js');
+    mountPanels(root);
     for (const width of [320, 960]) {
       root.style.width = width + 'px';
       const checkbox = root.querySelector('#modem-recovery [name="enabled"]');
@@ -110,15 +111,44 @@ const recoveryBrowserScript = `
       assert(textarea.backgroundColor === input.backgroundColor && textarea.borderRadius === input.borderRadius && textarea.padding === input.padding && textarea.fontFamily === input.fontFamily, 'Textarea styling differs from other inputs');
     }
     root.style.width = '';
-    assert(root.querySelector('#maintenance-actions [hx-post="/ui/clear-data"]').hasAttribute('hx-confirm'), 'Clear-data confirmation was lost');
-    assert(root.querySelectorAll('#maintenance-actions [hx-post="/ui/force-probes"][hx-confirm]').length === 3, 'Force-probe confirmations were lost');
+    assert(root.querySelector('#maintenance-actions [action="/ui/clear-data"]').hasAttribute('data-confirm'), 'Clear-data confirmation was lost');
+    assert(root.querySelectorAll('#maintenance-actions [action="/ui/force-probes"][data-confirm]').length === 3, 'Force-probe confirmations were lost');
     const recoveryDraft = root.querySelector('#modem-recovery [name="enabled"]');
     recoveryDraft.checked = true;
     root.querySelector('#modem-recovery [name="cooldown_minutes"]').value = '60';
     const noteDraft = root.querySelector('[name="note"]');
     noteDraft.value = 'unsaved note';
-    await submit('#probe-settings form', '#probe-settings');
+    const realFetch = window.fetch.bind(window);
+    let releaseSave;
+    const delayed = new Promise(resolve => { releaseSave = resolve; });
+    window.fetch = async (...args) => {
+      const response = await realFetch(...args);
+      await delayed;
+      return response;
+    };
+    const saving = submit('#probe-settings form', '#probe-settings');
+    assert(root.querySelector('#probe-settings [name="profile"]').disabled, 'Submitted fields remain editable during save');
+    assert(!noteDraft.disabled && !recoveryDraft.disabled, 'Independent cards locked by save');
+    releaseSave();
+    window.fetch = realFetch;
+    await saving;
     assert(root.textContent.includes('Settings updated.'), 'Probe settings did not save');
+    const forceButtons = [...root.querySelectorAll('.force-actions button')];
+    window.confirm = () => true;
+    let finishForce;
+    let forceRequests = 0;
+    window.fetch = () => {
+      forceRequests++;
+      return new Promise(resolve => { finishForce = () => resolve(new Response('Probe queued')); });
+    };
+    const force = submit('.force-actions form', '#force-status');
+    assert(forceButtons.every(button => button.disabled), 'Competing probe actions still enabled');
+    forceButtons[1].click();
+    assert(forceRequests === 1 && !noteDraft.disabled, 'Probe action duplicated or unrelated card locked');
+    finishForce();
+    await force;
+    window.fetch = realFetch;
+    assert(forceButtons.every(button => !button.disabled), 'Probe actions stayed locked');
     assert(root.querySelector('[name="note"]') === noteDraft && noteDraft.value === 'unsaved note', 'Saving probes erased another form draft');
     assert(root.querySelector('#modem-recovery [name="enabled"]') === recoveryDraft && recoveryDraft.checked, 'Saving probes erased recovery draft');
     const profileDraft = root.querySelector('[name="profile"]');

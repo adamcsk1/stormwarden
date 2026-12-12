@@ -635,11 +635,11 @@ func (a *App) saveModemRecovery(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) recoverySaveError(w http.ResponseWriter, r *http.Request, draft recoverySettings, message string, status int) {
-	if r.Header.Get("HX-Request") != "true" {
+	if r.Header.Get("X-Panel-Request") != "true" {
 		http.Error(w, message, status)
 		return
 	}
-	// HTMX does not swap 4xx/5xx responses. Return a visible form error, not a silent failed save.
+	// Render validation feedback alongside the submitted values.
 	v := a.modemRecoveryView(r.Context())
 	v.Visible, v.SaveError, v.FormSettings = true, message, draft
 	if !draft.valid() {

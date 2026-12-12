@@ -704,13 +704,18 @@ func incidentByID(ctx context.Context, db *sql.DB, id int64) (*Incident, error) 
 	return &incident, nil
 }
 
+var (
+	errAnnotationRequired = errors.New("annotation note is required")
+	errAnnotationTooLong  = errors.New("annotation note is too long")
+)
+
 func insertAnnotation(ctx context.Context, db *sql.DB, note string) error {
 	note = strings.TrimSpace(note)
 	if note == "" {
-		return errors.New("annotation note is required")
+		return errAnnotationRequired
 	}
 	if len([]rune(note)) > 500 {
-		return errors.New("annotation note is too long")
+		return errAnnotationTooLong
 	}
 	_, err := db.ExecContext(ctx, `INSERT INTO annotations(created_at, note) VALUES (?, ?)`, dbTime(time.Now()), note)
 	return err

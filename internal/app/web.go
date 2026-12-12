@@ -107,6 +107,7 @@ func (a *App) routes() http.Handler {
 	mux.Handle("POST /ui/sim-failover", a.requireAuth(http.HandlerFunc(a.saveFailover)))
 	staticFS, _ := fs.Sub(webFiles, "web/static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	mux.Handle("GET "+staticVersionPath, http.StripPrefix(staticVersionPath, http.FileServer(http.FS(staticFS))))
 	mux.HandleFunc("GET /manifest.webmanifest", a.servePWAFile("/manifest.webmanifest", "application/manifest+json"))
 	mux.HandleFunc("GET /offline.html", a.servePWAFile("/offline.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("GET /sw.js", a.serviceWorker)
@@ -137,8 +138,10 @@ func (a *App) routes() http.Handler {
 	mux.Handle("POST /ui/modem-recovery", a.requireAuth(http.HandlerFunc(a.saveModemRecovery)))
 	mux.Handle("GET /ui/modem-recovery", a.requireAuth(http.HandlerFunc(a.modemRecoveryFragment)))
 	mux.Handle("POST /ui/clear-data", a.requireAuth(http.HandlerFunc(a.clearData)))
-	mux.Handle("POST /ui/pihole-api-health", a.requireAuth(http.HandlerFunc(a.checkPiHoleAPIHealth)))
-	mux.Handle("POST /ui/teltonika-health", a.requireAuth(http.HandlerFunc(a.checkTeltonikaHealth)))
+	mux.Handle("POST /ui/pihole-api-health", a.requireAuth(http.HandlerFunc(a.checkDNSHealth)))
+	mux.Handle("POST /ui/dns-health", a.requireAuth(http.HandlerFunc(a.checkDNSHealth)))
+	mux.Handle("POST /ui/teltonika-health", a.requireAuth(http.HandlerFunc(a.checkRadioHealth)))
+	mux.Handle("POST /ui/radio-health", a.requireAuth(http.HandlerFunc(a.checkRadioHealth)))
 	mux.Handle("POST /ui/smtp-health", a.requireAuth(http.HandlerFunc(a.checkSMTPHealth)))
 	mux.Handle("GET /ui/exports", a.requireAuth(http.HandlerFunc(a.exportsFragment)))
 	mux.Handle("POST /ui/exports", a.requireAuth(http.HandlerFunc(a.createExport)))
@@ -147,14 +150,17 @@ func (a *App) routes() http.Handler {
 	for id, device := range a.devices {
 		prefix := "/devices/" + id
 		panel := http.NewServeMux()
-		panel.HandleFunc("GET /diagnostics", device.devicePage)
+		panel.HandleFunc("GET /diagnostics", device.dashboard)
 		panel.HandleFunc("GET /ui/modem", device.modemFragment)
 		panel.HandleFunc("POST /ui/modem/fetch", device.fetchModem)
 		panel.HandleFunc("GET /ui/modem/sim", device.simFragment)
 		panel.HandleFunc("POST /ui/modem/sim", device.switchSIM)
 		panel.HandleFunc("GET /ui/modem-recovery", device.modemRecoveryFragment)
 		panel.HandleFunc("POST /ui/modem-recovery", device.saveModemRecovery)
-		panel.HandleFunc("POST /ui/teltonika-health", device.checkTeltonikaHealth)
+		panel.HandleFunc("POST /ui/teltonika-health", device.checkRadioHealth)
+		panel.HandleFunc("POST /ui/radio-health", device.checkRadioHealth)
+		panel.HandleFunc("GET /ui/teltonika-health", device.radioHealthPanel)
+		panel.HandleFunc("GET /ui/radio-health", device.radioHealthPanel)
 		mux.Handle(prefix+"/", a.requireAuth(http.StripPrefix(prefix, panel)))
 	}
 	if prefix := a.withBase(""); prefix != "" {
@@ -164,10 +170,6 @@ func (a *App) routes() http.Handler {
 		return a.securityHeaders(root)
 	}
 	return a.securityHeaders(mux)
-}
-func (a *App) devicePage(w http.ResponseWriter, r *http.Request) {
-	s := r.Context().Value(sessionContextKey).(session)
-	a.render(w, "device-page.html", map[string]any{"CSRF": s.CSRF, "Page": "diagnostics", "Root": a.host.withBase(""), "SIM": a.supportsDevice("read_modem_state"), "Health": a.teltonikaHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context())})
 }
 
 func (a *App) securityHeaders(next http.Handler) http.Handler {
@@ -229,7 +231,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	want, got := sha256.Sum256([]byte(a.cfg.Password)), sha256.Sum256([]byte(r.FormValue("password")))
 	if subtle.ConstantTimeCompare(want[:], got[:]) != 1 {
 		a.loginLimiter.failure(ip)
-		http.Redirect(w, r, a.withBase("/login?error=1"), http.StatusSeeOther)
+		authRedirect(w, r, a.withBase("/login?error=1"))
 		return
 	}
 	err := a.startSession(w, r)
@@ -238,7 +240,16 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.loginLimiter.success(ip)
-	http.Redirect(w, r, a.withBase("/"), http.StatusSeeOther)
+	authRedirect(w, r, a.withBase("/"))
+}
+
+func authRedirect(w http.ResponseWriter, r *http.Request, destination string) {
+	if r.Header.Get("Accept") == "application/json" {
+		w.Header().Set("Location", destination)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, destination, http.StatusSeeOther)
 }
 
 func (a *App) logout(w http.ResponseWriter, r *http.Request) {
@@ -253,7 +264,7 @@ func (a *App) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	a.sessionCookie(w, "ia_session", "", -1)
 	a.sessionCookie(w, "ia_refresh", "", -1)
-	http.Redirect(w, r, a.withBase("/login"), http.StatusSeeOther)
+	authRedirect(w, r, a.withBase("/login"))
 }
 
 func (a *App) requireAuth(next http.Handler) http.Handler {
@@ -264,11 +275,17 @@ func (a *App) requireAuth(next http.Handler) http.Handler {
 				http.Error(w, "session unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			if strings.HasPrefix(r.URL.Path, "/ui/") {
+			if r.Header.Get("X-Panel-Request") == "true" || strings.HasPrefix(r.URL.Path, "/ui/") {
 				http.Error(w, "session expired", http.StatusUnauthorized)
 			} else {
 				http.Redirect(w, r, a.withBase("/login"), http.StatusSeeOther)
 			}
+			return
+		}
+		// An open pre-SPA tab cannot interpret the new fragments or their confirmations.
+		if r.Header.Get("HX-Request") == "true" {
+			w.Header().Set("HX-Refresh", "true")
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionContextKey, s)))
@@ -298,8 +315,13 @@ func (a *App) dashboard(w http.ResponseWriter, r *http.Request) {
 	root := a
 	if a.host != nil {
 		root = a.host
+		title = a.deviceName(a.deviceID()) + " diagnostics"
 	}
-	a.render(w, "dashboard.html", map[string]any{"CSRF": s.CSRF, "Modem": a.device != nil, "Page": page, "Title": title, "Plugins": len(a.cfg.Plugins) > 0, "DeviceLinks": root.devices, "Root": root.withBase(""), "PrimaryName": root.deviceName(root.deviceID())})
+	view := "dashboard.html"
+	if r.Header.Get("X-Page-View") == "main" {
+		view = "page-main.html"
+	}
+	a.render(w, view, map[string]any{"CSRF": s.CSRF, "Modem": a.device != nil, "Page": page, "Title": title, "DeviceView": a.host != nil, "DeviceID": a.deviceID(), "Plugins": len(a.cfg.Plugins) > 0, "DeviceLinks": root.devices, "Root": root.withBase(""), "PrimaryName": root.deviceName(root.deviceID())})
 }
 
 func (a *App) summaryFragment(w http.ResponseWriter, r *http.Request) {
@@ -589,6 +611,10 @@ func (a *App) fetchModem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusForbidden)
 		return
 	}
+	if !a.supportsDevice("read_radio") {
+		http.Error(w, "This device does not support fetching radio statistics.", http.StatusBadRequest)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*deviceTimeout+2*time.Second)
 	defer cancel()
 	sample, skipped, err := a.takeModemSample(ctx, true)
@@ -620,7 +646,7 @@ func (a *App) forceProbes(w http.ResponseWriter, r *http.Request) {
 		msg = err.Error()
 		style = "alert error"
 	}
-	w.Header().Set("HX-Trigger", "refresh-probes")
+	w.Header().Set("X-Panel-Event", "refresh-probes")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, `<span class="%s">%s</span>`, style, template.HTMLEscapeString(msg))
 }
@@ -700,7 +726,12 @@ func (a *App) createAnnotation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := insertAnnotation(r.Context(), a.db, r.FormValue("note")); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		if errors.Is(err, errAnnotationRequired) || errors.Is(err, errAnnotationTooLong) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		} else {
+			a.logger.Error("save network annotation", "error", err)
+			http.Error(w, "could not save network note", http.StatusInternalServerError)
+		}
 		return
 	}
 	r.URL.RawQuery = "saved=1"
@@ -719,7 +750,12 @@ func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, templateNam
 	info := a.netInfo
 	a.netMu.RUnlock()
 	notes, _ := recentAnnotations(r.Context(), a.db, 8)
-	a.render(w, templateName, map[string]any{"Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PiHoleHealth": a.piHoleHealthView(s.CSRF), "TeltonikaHealth": a.teltonikaHealthView(s.CSRF), "SMTPHealth": a.smtpHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
+	var cards []healthCardView
+	if dns := a.dnsHealthView(s.CSRF); dns.Configured {
+		cards = append(cards, dns)
+	}
+	cards = append(cards, a.radioHealthView(s.CSRF))
+	a.render(w, templateName, map[string]any{"Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
 }
 
 func (a *App) clearData(w http.ResponseWriter, r *http.Request) {
@@ -733,11 +769,13 @@ func (a *App) clearData(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.URL.RawQuery = "cleared=1"
-	w.Header().Set("HX-Trigger", "refresh-probes")
+	w.Header().Set("X-Panel-Event", "refresh-probes")
 	a.renderSettings(w, r, "maintenance-actions.html")
 }
 
-type piHoleHealthView struct {
+type healthCardView struct {
+	PanelID    string
+	Action     string
 	Name       string
 	Configured bool
 	State      string
@@ -749,20 +787,20 @@ type piHoleHealthView struct {
 	CSRF       string
 }
 
-func (a *App) piHoleHealthView(csrf string) piHoleHealthView {
-	view := piHoleHealthView{CSRF: csrf}
+func (a *App) dnsHealthView(csrf string) healthCardView {
+	view := healthCardView{PanelID: "dns-health", Action: a.withBase("/ui/dns-health"), CSRF: csrf}
 	if a.dnsAPI == nil || a.dnsAPI.plugin.Scripts["check_dns_health"] == "" {
 		view.State, view.Severity, view.Message = "Not configured", "warning", "No DNS API health provider configured."
 		return view
 	}
-	a.piholeHealthMu.RLock()
-	status := a.piholeHealth
-	a.piholeHealthMu.RUnlock()
-	return a.piHoleHealthViewForStatus(csrf, status)
+	a.dnsHealthMu.RLock()
+	status := a.dnsHealth
+	a.dnsHealthMu.RUnlock()
+	return a.dnsHealthViewForStatus(csrf, status)
 }
 
-func (a *App) piHoleHealthViewForStatus(csrf string, status piHoleHealthStatus) piHoleHealthView {
-	view := piHoleHealthView{Name: a.dnsAPI.plugin.Name, Configured: true, CSRF: csrf}
+func (a *App) dnsHealthViewForStatus(csrf string, status healthCheckStatus) healthCardView {
+	view := healthCardView{PanelID: "dns-health", Action: a.withBase("/ui/dns-health"), Name: a.dnsAPI.plugin.Name, Configured: true, CSRF: csrf}
 	view.CheckedAt, view.HasChecked = status.CheckedAt, !status.CheckedAt.IsZero()
 	switch status.State {
 	case "checking":
@@ -773,12 +811,12 @@ func (a *App) piHoleHealthViewForStatus(csrf string, status piHoleHealthStatus) 
 	case "failed":
 		view.State, view.Severity, view.Message = "Failed", "error", status.Message
 	default:
-		view.State, view.Severity, view.Message = "Not checked", "info", "Run a manual check to verify API authentication and FTL health."
+		view.State, view.Severity, view.Message = "Not checked", "info", "Run a manual check to verify DNS provider health."
 	}
 	return view
 }
 
-func (a *App) checkPiHoleAPIHealth(w http.ResponseWriter, r *http.Request) {
+func (a *App) checkDNSHealth(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1024)
 	if err := r.ParseForm(); err != nil || !a.validCSRF(r) {
 		http.Error(w, "invalid request", http.StatusForbidden)
@@ -786,62 +824,75 @@ func (a *App) checkPiHoleAPIHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	s := r.Context().Value(sessionContextKey).(session)
 	if a.dnsAPI == nil || a.dnsAPI.plugin.Scripts["check_dns_health"] == "" {
-		a.render(w, "pihole-api-health-content.html", a.piHoleHealthView(s.CSRF))
+		a.render(w, "plugin-health-content.html", a.dnsHealthView(s.CSRF))
 		return
 	}
-	a.piholeHealthMu.Lock()
-	if a.piholeCheck != nil {
-		check := a.piholeCheck
+	a.dnsHealthMu.Lock()
+	if a.dnsCheck != nil {
+		check := a.dnsCheck
 		check.waiters++
-		a.piholeHealthMu.Unlock()
+		a.dnsHealthMu.Unlock()
 		defer func() {
-			a.piholeHealthMu.Lock()
+			a.dnsHealthMu.Lock()
 			check.waiters--
-			a.piholeHealthMu.Unlock()
+			a.dnsHealthMu.Unlock()
 		}()
 		select {
 		case <-r.Context().Done():
 			return
 		case <-check.done:
 		}
-		a.render(w, "pihole-api-health-content.html", a.piHoleHealthViewForStatus(s.CSRF, check.status))
+		a.render(w, "plugin-health-content.html", a.dnsHealthViewForStatus(s.CSRF, check.status))
 		return
 	}
-	check := &piHoleHealthCheck{done: make(chan struct{})}
-	a.piholeCheck = check
-	a.piholeHealth.State, a.piholeHealth.Message = "checking", ""
-	a.piholeHealthMu.Unlock()
+	check := &dnsHealthCheck{done: make(chan struct{})}
+	a.dnsCheck = check
+	a.dnsHealth.State, a.dnsHealth.Message = "checking", ""
+	a.dnsHealthMu.Unlock()
 	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	message, err := a.dnsAPI.checkHealth(checkCtx)
 	checkedAt := time.Now()
-	status := piHoleHealthStatus{State: "healthy", Message: message, CheckedAt: checkedAt}
+	status := healthCheckStatus{State: "healthy", Message: message, CheckedAt: checkedAt}
 	if err != nil {
 		status.State, status.Message = "failed", a.dnsAPI.plugin.Name+" API check failed: "+err.Error()
 	}
-	a.piholeHealthMu.Lock()
-	a.piholeHealth = status
+	a.dnsHealthMu.Lock()
+	a.dnsHealth = status
 	check.status = status
-	a.piholeCheck = nil
+	a.dnsCheck = nil
 	close(check.done)
-	a.piholeHealthMu.Unlock()
-	a.render(w, "pihole-api-health-content.html", a.piHoleHealthViewForStatus(s.CSRF, status))
+	a.dnsHealthMu.Unlock()
+	a.render(w, "plugin-health-content.html", a.dnsHealthViewForStatus(s.CSRF, status))
 }
 
-func (a *App) teltonikaHealthView(csrf string) piHoleHealthView {
-	view := piHoleHealthView{CSRF: csrf}
+func (a *App) radioHealthPanel(w http.ResponseWriter, r *http.Request) {
+	a.render(w, "plugin-health.html", a.radioHealthView(r.Context().Value(sessionContextKey).(session).CSRF))
+}
+
+func (a *App) radioHealthView(csrf string) healthCardView {
 	if !a.supportsDevice("read_radio") {
+		view := a.radioHealthCard(csrf)
 		view.State, view.Severity, view.Message = "Not configured", "warning", "Set STORMWARDEN_PLUGINS_FILE to a device manifest with the read_radio capability."
 		return view
 	}
-	a.teltonikaHealthMu.RLock()
-	status := a.teltonikaHealth
-	a.teltonikaHealthMu.RUnlock()
-	return a.teltonikaHealthViewForStatus(csrf, status)
+	a.radioHealthMu.RLock()
+	status := a.radioHealth
+	a.radioHealthMu.RUnlock()
+	return a.radioHealthViewForStatus(csrf, status)
 }
 
-func (a *App) teltonikaHealthViewForStatus(csrf string, status piHoleHealthStatus) piHoleHealthView {
-	view := piHoleHealthView{Configured: true, CSRF: csrf}
+func (a *App) radioHealthCard(csrf string) healthCardView {
+	name := "Radio"
+	if p := a.cfg.managedDevice(); p != nil {
+		name = p.Name
+	}
+	return healthCardView{PanelID: "radio-health", Action: a.withBase("/ui/radio-health"), Name: name, CSRF: csrf}
+}
+
+func (a *App) radioHealthViewForStatus(csrf string, status healthCheckStatus) healthCardView {
+	view := a.radioHealthCard(csrf)
+	view.Configured = true
 	view.CheckedAt, view.HasChecked = status.CheckedAt, !status.CheckedAt.IsZero()
 	switch status.State {
 	case "checking":
@@ -852,12 +903,12 @@ func (a *App) teltonikaHealthViewForStatus(csrf string, status piHoleHealthStatu
 	case "failed":
 		view.State, view.Severity, view.Message = "Failed", "error", status.Message
 	default:
-		view.State, view.Severity, view.Message = "Not checked", "info", "Run a manual check to verify WebUI login and radio stats."
+		view.State, view.Severity, view.Message = "Not checked", "info", "Run a manual check to read radio statistics from this device."
 	}
 	return view
 }
 
-func (a *App) runTeltonikaHealth(ctx context.Context) (string, error) {
+func (a *App) runRadioHealth(ctx context.Context) (string, error) {
 	if a.device == nil {
 		return "", errors.New("not configured")
 	}
@@ -878,33 +929,33 @@ func (a *App) runTeltonikaHealth(ctx context.Context) (string, error) {
 	return line, nil
 }
 
-func (a *App) checkTeltonikaHealth(w http.ResponseWriter, r *http.Request) {
+func (a *App) checkRadioHealth(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1024)
 	if err := r.ParseForm(); err != nil || !a.validCSRF(r) {
 		http.Error(w, "invalid request", http.StatusForbidden)
 		return
 	}
 	s := r.Context().Value(sessionContextKey).(session)
-	if a.device == nil {
-		a.render(w, "teltonika-api-health-content.html", a.teltonikaHealthView(s.CSRF))
+	if !a.supportsDevice("read_radio") {
+		a.render(w, "plugin-health-content.html", a.radioHealthView(s.CSRF))
 		return
 	}
 	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	message, err := a.runTeltonikaHealth(checkCtx)
-	status := piHoleHealthStatus{State: "healthy", Message: message, CheckedAt: time.Now()}
+	message, err := a.runRadioHealth(checkCtx)
+	status := healthCheckStatus{State: "healthy", Message: message, CheckedAt: time.Now()}
 	if err != nil {
 		status.State, status.Message = "failed", a.DisplayName()+" check failed: "+deviceErrorCategory(err)
 	}
-	a.teltonikaHealthMu.Lock()
-	a.teltonikaHealth = status
-	a.teltonikaHealthMu.Unlock()
-	w.Header().Set("HX-Trigger", "teltonika-checked")
-	a.render(w, "teltonika-api-health-content.html", a.teltonikaHealthViewForStatus(s.CSRF, status))
+	a.radioHealthMu.Lock()
+	a.radioHealth = status
+	a.radioHealthMu.Unlock()
+	w.Header().Set("X-Panel-Event", "radio-checked")
+	a.render(w, "plugin-health-content.html", a.radioHealthViewForStatus(s.CSRF, status))
 }
 
-func (a *App) smtpHealthView(csrf string) piHoleHealthView {
-	view := piHoleHealthView{CSRF: csrf}
+func (a *App) smtpHealthView(csrf string) healthCardView {
+	view := healthCardView{CSRF: csrf}
 	if !a.cfg.smtpEnabled() {
 		view.State, view.Severity, view.Message = "Not configured", "warning", "Set SMTP_HOST and SMTP_TO, then restart Stormwarden."
 		return view
@@ -915,8 +966,8 @@ func (a *App) smtpHealthView(csrf string) piHoleHealthView {
 	return a.smtpHealthViewForStatus(csrf, status)
 }
 
-func (a *App) smtpHealthViewForStatus(csrf string, status piHoleHealthStatus) piHoleHealthView {
-	view := piHoleHealthView{Configured: true, CSRF: csrf}
+func (a *App) smtpHealthViewForStatus(csrf string, status healthCheckStatus) healthCardView {
+	view := healthCardView{Configured: true, CSRF: csrf}
 	view.CheckedAt, view.HasChecked = status.CheckedAt, !status.CheckedAt.IsZero()
 	switch status.State {
 	case "healthy":
@@ -941,7 +992,7 @@ func (a *App) checkSMTPHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := a.sendTestMail()
-	status := piHoleHealthStatus{State: "healthy", Message: "Test email accepted.", CheckedAt: time.Now()}
+	status := healthCheckStatus{State: "healthy", Message: "Test email accepted.", CheckedAt: time.Now()}
 	if err != nil {
 		status.State, status.Message = "failed", "SMTP test failed: "+redactSMTPErr(err, a.cfg.SMTPPassword)
 	}
@@ -1015,10 +1066,15 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) render(w http.ResponseWriter, name string, data any) {
+	root := a
+	if a.host != nil {
+		root = a.host
+	}
 	funcs := template.FuncMap{
 		"supportsDevice": a.supportsDevice,
 		"deviceName":     func() string { return a.deviceName(a.deviceID()) },
-		"dashboardAsset": func(path string) string { return a.withBase(dashboardAssetURLs[path]) },
+		"dashboardAsset": func(path string) string { return root.withBase(dashboardAssetURLs[path]) },
+		"appRoot":        func() string { return root.withBase("") },
 		"base":           func() string { return a.withBase("") },
 		"isoTime":        func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
 		"localTime": func(t time.Time) string {

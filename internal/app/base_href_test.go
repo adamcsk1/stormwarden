@@ -84,7 +84,7 @@ func TestBaseHrefRoutes(t *testing.T) {
 			if _, err := a.db.Exec(`INSERT INTO exports(id, created_at, range_name, path, size, status) VALUES ('base-test', ?, 'day', ?, 11, 'complete')`, dbTime(time.Now()), path); err != nil {
 				t.Fatal(err)
 			}
-			links := regexp.MustCompile(`(?:href|src|action|hx-get|hx-post)="([^"]+)"`)
+			links := regexp.MustCompile(`(?:href|src|action|data-source)="([^"]+)"`)
 			for _, path := range []string{"", "diagnostics", "history", "settings", "login", "ui/summary", "ui/settings", "ui/compare", "ui/exports", "ui/modem-recovery"} {
 				c := cookie
 				if path == "login" {

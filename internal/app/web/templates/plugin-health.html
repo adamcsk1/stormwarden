@@ -1,0 +1,14 @@
+{{define "plugin-health.html"}}
+<section id="{{.PanelID}}" class="health-card" role="status" aria-live="polite">
+  {{template "plugin-health-content.html" .}}
+</section>
+{{end}}
+{{define "plugin-health-content.html"}}
+<div class="health-card-heading"><strong>{{.Name}} API</strong><span class="badge {{.Severity}}">{{.State}}</span></div>
+<p>{{.Message}}</p>
+{{if .HasChecked}}<small class="muted">Last checked: {{localTime .CheckedAt}}</small>{{end}}
+<form method="post" action="{{.Action}}" data-region="#{{.PanelID}}">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <button class="quiet" type="submit" {{if not .Configured}}disabled{{end}}>{{if .Checking}}Wait for result{{else if .HasChecked}}Recheck{{else}}Check connection{{end}}</button>
+</form>
+{{end}}

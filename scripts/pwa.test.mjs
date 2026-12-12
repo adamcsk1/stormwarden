@@ -108,7 +108,7 @@ function client({online = true, secure = true, base = '/', settings = false} = {
 test('connection failures mark existing data as stale; restored connectivity still requires refresh', () => {
   const c = client({secure: false});
   assert.equal(c.tools.hidden, true);
-  c.documentEvents['htmx:sendError']();
+  c.documentEvents['panel-error']({detail: {status: 0}});
   assert.equal(c.tools.hidden, false);
   assert.equal(c.connection.hidden, false);
   assert.match(c.message.textContent, /outdated/);
@@ -119,14 +119,14 @@ test('connection failures mark existing data as stale; restored connectivity sti
   assert.equal(c.reloads(), 1);
 });
 
-test('canceled HTMX failures do not show outages; current failures and offline events still do', () => {
-  for (const name of ['htmx:sendError', 'htmx:timeout', 'htmx:responseError']) {
+test('canceled panel failures do not show outages; current failures and offline events still do', () => {
+  for (const status of [0, 503]) {
     const c = client({secure: false});
-    c.documentEvents[name]({defaultPrevented: true, detail: {xhr: {status: 503}}});
-    assert.equal(c.connection.hidden, true, name);
-    assert.equal(c.tools.hidden, true, name);
-    c.documentEvents[name]({defaultPrevented: false, detail: {xhr: {status: 503}}});
-    assert.equal(c.connection.hidden, false, name);
+    c.documentEvents['panel-error']({defaultPrevented: true, detail: {status}});
+    assert.equal(c.connection.hidden, true);
+    assert.equal(c.tools.hidden, true);
+    c.documentEvents['panel-error']({defaultPrevented: false, detail: {status}});
+    assert.equal(c.connection.hidden, false);
   }
   const c = client({secure: false});
   c.events.offline({defaultPrevented: false});
@@ -154,10 +154,10 @@ test('prefixed installation preserves nested installation caches and keeps offli
   }
 });
 
-test('HTMX server errors warn about stale data without treating client errors as outages', () => {
+test('panel server errors warn about stale data without treating client errors as outages', () => {
   for (const status of [400, 401, 403, 404, 429, 500, 502, 503, 504]) {
     const c = client({secure: false});
-    c.documentEvents['htmx:responseError']({detail: {xhr: {status}}});
+    c.documentEvents['panel-error']({detail: {status}});
     assert.equal(c.connection.hidden, status < 500, `status ${status}`);
     assert.equal(c.tools.hidden, status < 500, `status ${status}`);
     if (status >= 500) assert.match(c.message.textContent, /outdated/);
@@ -178,7 +178,7 @@ test('browser installation stays native and update activation requires explicit 
   assert.equal(c.update.hidden, false);
   assert.equal(c.reloads(), 0);
   assert.equal(c.messages.length, 0);
-  c.button.handlers.click();
+  c.documentEvents.click({target: {closest: () => c.button}});
   assert.equal(c.messages[0].type, 'ACTIVATE_UPDATE');
   c.workerEvents.controllerchange();
   assert.equal(c.reloads(), 1);
