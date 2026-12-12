@@ -164,8 +164,8 @@ func TestBaseHrefRoutes(t *testing.T) {
 			}
 			w = request("POST", base+"logout", "csrf="+url.QueryEscape(session.CSRF), cookie)
 			checkRedirect(w, base+"login")
-			if cookies := w.Result().Cookies(); len(cookies) != 1 || cookies[0].Path != base || cookies[0].MaxAge != -1 {
-				t.Fatal("logout did not expire scoped cookie")
+			if cookies := w.Result().Cookies(); len(cookies) != 2 || cookies[0].Path != base || cookies[0].MaxAge != -1 || cookies[1].Path != base || cookies[1].MaxAge != -1 {
+				t.Fatal("logout did not expire both scoped cookies")
 			}
 			checkRedirect(request("GET", base, "", cookie), base+"login")
 			if w := request("GET", base+"ui/settings", "", cookie); w.Code != http.StatusUnauthorized {

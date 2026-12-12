@@ -212,8 +212,13 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	if cfg.TracerouteMaxHops <= 0 {
 		cfg.TracerouteMaxHops = 15
 	}
+	sessions, err := newSessionStore(db, cfg.Password)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	a := &App{
-		cfg: cfg, db: db, logger: logger, startedAt: time.Now(), sessions: newSessionStore(), exportJobs: make(chan exportJob, 16), loginLimiter: newLoginLimiter(), lastTransfer: lastTransfer, lastAssetProbe: lastAssetProbe, nextCacheBustProbe: lastCacheBustProbe.Add(cacheBustInterval), lastPersist: lastPersist, incidentStates: make(map[string]*incidentState),
+		cfg: cfg, db: db, logger: logger, startedAt: time.Now(), sessions: sessions, exportJobs: make(chan exportJob, 16), loginLimiter: newLoginLimiter(), lastTransfer: lastTransfer, lastAssetProbe: lastAssetProbe, nextCacheBustProbe: lastCacheBustProbe.Add(cacheBustInterval), lastPersist: lastPersist, incidentStates: make(map[string]*incidentState),
 		burst: newBurstLimiter(cfg.BurstCooldown), traceLimit: newBurstLimiter(cfg.TracerouteCooldown),
 	}
 	a.refreshNetInfo()
@@ -297,8 +302,13 @@ func (a *App) Close() error {
 	return a.db.Close()
 }
 
-func (a *App) Annotate(note string) error {
-	return insertAnnotation(context.Background(), a.db, note)
+func Annotate(note string) error {
+	db, err := openDB(configuredDataPath())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	return insertAnnotation(context.Background(), db, note)
 }
 
 func (a *App) clearRecordedData(ctx context.Context) error {
@@ -479,7 +489,9 @@ func (a *App) runMaintenance(ctx context.Context) {
 		a.logger.Error("retention cleanup failed", "error", err)
 	}
 	a.cleanupExports()
-	a.sessions.cleanup()
+	if _, err := a.db.ExecContext(ctx, `DELETE FROM refresh_sessions WHERE deadline<=?`, time.Now().Unix()); err != nil {
+		a.logger.Error("session cleanup failed", "error", err)
+	}
 }
 
 func (a *App) cleanupExports() {

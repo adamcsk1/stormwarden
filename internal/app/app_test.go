@@ -335,12 +335,18 @@ func TestDiagnosisCorrelatesTCPControls(t *testing.T) {
 
 func TestAnnotate(t *testing.T) {
 	a := newTestApp(t)
-	if err := a.Annotate("Disabled Omada IDS/IPS"); err != nil {
+	cookie := login(t, a)
+	t.Setenv("DATA_PATH", a.cfg.DataPath)
+	t.Setenv("APP_PASSWORD", "different-cli-password")
+	if err := Annotate("Disabled Omada IDS/IPS"); err != nil {
 		t.Fatal(err)
 	}
 	notes, err := recentAnnotations(context.Background(), a.db, 5)
 	if err != nil || len(notes) != 1 || notes[0].Note != "Disabled Omada IDS/IPS" {
 		t.Fatalf("annotations=%+v err=%v", notes, err)
+	}
+	if sessionRequest(a.routes(), "GET", "/login", "", cookie).Code != http.StatusSeeOther {
+		t.Fatal("CLI annotation invalidated the dashboard session")
 	}
 }
 

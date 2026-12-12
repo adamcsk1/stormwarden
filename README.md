@@ -504,4 +504,5 @@ With `CHROME_BIN` set, `go test ./internal/app -run 'Browser$' -count=1` also ch
 ## Current Limits
 
 - ICMP and traceroute need `NET_RAW`. Set `GATEWAY_ADDR` when running on the Docker bridge.
-- In-memory sessions expire on application restart, requiring login again.
+- Sign-in survives application restarts with the same database and password. Each refresh starts a new 30-day inactivity window. An open dashboard that keeps polling can stay signed in; after 30 days without a refresh, sign in again.
+- Stormwarden renews its 15-minute JWT access cookie using a rotating refresh cookie. Both are HttpOnly. Signing out clears both cookies and immediately revokes both tokens for that device. Upgrading from the older session cookie requires signing in once.

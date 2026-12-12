@@ -3,6 +3,7 @@ module github.com/adamcsk1/stormwarden
 go 1.26.10
 
 require (
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	golang.org/x/net v0.61.0
 	modernc.org/sqlite v1.61.0
 )
