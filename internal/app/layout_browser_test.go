@@ -331,6 +331,7 @@ const layoutBrowserScript = `
         }
         assert(!d.querySelector('[data-live] form input[type="date"]'), 'Live refresh contains report form');
         if (path === '') {
+          frame.contentWindow.scrollTo(0, 0);
           const healthTop = d.querySelector('section[aria-label="Network health"]').getBoundingClientRect().top;
           assert(healthTop <= (width >= 768 ? 110 : 160), 'Header pushes Overview below compact layout target: ' + healthTop);
           assert(d.querySelector('#incidents-list').textContent.includes('Active test problem') && !d.querySelector('#incidents-list').textContent.includes('Recovered problem'), 'Overview includes recovered incidents');

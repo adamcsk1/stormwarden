@@ -1,5 +1,6 @@
 {{define "overview-page.html"}}
 <section class="panel hero" aria-label="Network health"><div id="summary" data-live data-source="{{base}}/ui/summary" data-load data-poll="5" data-events="refresh-view refresh-probes"><p class="loading">Loading status...</p></div></section>
+{{template "device-nav.html" .}}
 <div class="page-grid">
   <section class="panel full"><div class="section-title"><h2>Active problems</h2><a data-page href="{{base}}/history">Full history</a></div><div id="incidents-list" data-live data-incident-list data-source="{{base}}/ui/incidents?active=1" data-load data-poll="30" data-events="refresh-view refresh-probes"><p class="loading">Loading active problems...</p></div></section>
   <section class="panel"><div class="section-title"><h2>Reachability</h2><a data-page href="{{base}}/diagnostics">Diagnostics</a></div><p class="muted">TCP every 15 seconds. ICMP runs on anomalies.</p><div class="compact-readings" data-live data-source="{{base}}/ui/layers" data-load data-poll="15" data-events="refresh-view refresh-probes"><p class="loading">Loading layers...</p></div></section>

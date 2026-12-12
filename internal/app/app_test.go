@@ -1169,7 +1169,11 @@ func TestCacheBustedIncidentRecoversAfterNextObservation(t *testing.T) {
 
 func TestAssetProbeBoundsDownloadAndRecordsSpeed(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), assetDownloadLimit*2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(payload) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Make elapsed time measurable even on coarse clocks and fast loopback links.
+		time.Sleep(10 * time.Millisecond)
+		_, _ = w.Write(payload)
+	}))
 	defer server.Close()
 
 	sample := probeAsset(context.Background(), AssetTarget{Name: "Representative image", URL: server.URL}, "")
