@@ -506,8 +506,16 @@ const layoutBrowserScript = `
     const mobileSignout = d.querySelector('.mobile-signout');
     assert(mobileSignout.getClientRects().length, 'Mobile sign-out test needs narrow viewport');
     const fetchBeforeLogout = frame.contentWindow.fetch;
-    frame.contentWindow.fetch = () => Promise.resolve(new Response('', {status: 503}));
+    let finishLogout;
+    let logoutRequests = 0;
+    frame.contentWindow.fetch = () => {
+      logoutRequests++;
+      return new Promise(resolve => { finishLogout = resolve; });
+    };
     mobileSignout.click();
+    d.querySelector('#signout').requestSubmit();
+    assert(logoutRequests === 1 && mobileSignout.disabled, 'Duplicate sign-out submitted while the first request was pending');
+    finishLogout(new Response('', {status: 503}));
     const authStatus = d.querySelector('[data-auth-status]');
     await until(() => authStatus.textContent.includes('Request failed'), 'Missing sign-out failure');
     assert(authStatus.getClientRects().length && authStatus.getAttribute('role') === 'status' && !mobileSignout.disabled, 'Mobile sign-out failure hidden or control still disabled');

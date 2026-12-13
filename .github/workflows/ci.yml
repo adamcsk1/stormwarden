@@ -49,7 +49,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run lint
-      - run: node --test scripts/pwa.test.mjs
+      - run: npm run test:coverage
 
   publish:
     needs: [test, backend-lint, python-lint, ui-lint]

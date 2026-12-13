@@ -3,7 +3,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('../internal/app/web/static/sw.js', import.meta.url), 'utf8');
+const workerURL = new URL('../internal/app/web/static/sw.js', import.meta.url);
+const source = readFileSync(workerURL, 'utf8');
 
 function worker({status = 200, base = '/'} = {}) {
   const handlers = {};
@@ -20,7 +21,7 @@ function worker({status = 200, base = '/'} = {}) {
       clients: {claim: async () => { claimed = true; }}, skipWaiting: async () => { skipped = true; }},
     caches: {open: async () => cache, keys: async () => ['stormwarden-public-' + base + '|old', 'stormwarden-public-' + base + '|test', 'stormwarden-public-' + base + '-other/|test', 'stormwarden-public-/other/|old', 'another-app'], delete: async name => deleted.push(name)},
     fetch: async request => { network.push(request.url); if (fail) throw new Error('offline'); return new Response('network', {status}); }
-  });
+  }, {filename: workerURL.href});
   return {handlers, writes, deleted, network, fail: () => { fail = true; }, claimed: () => claimed, skipped: () => skipped};
 }
 
@@ -84,7 +85,8 @@ test('static files work offline without adding runtime responses to cache', asyn
   assert.deepEqual(w.writes, []);
 });
 
-const clientSource = readFileSync(new URL('../internal/app/web/static/pwa.js', import.meta.url), 'utf8');
+const clientURL = new URL('../internal/app/web/static/pwa.js', import.meta.url);
+const clientSource = readFileSync(clientURL, 'utf8');
 function client({online = true, secure = true, base = '/', settings = false} = {}) {
   const events = {}, documentEvents = {}, workerEvents = {};
   const element = () => ({hidden: true, textContent: '', handlers: {}, addEventListener(name, handler) { this.handlers[name] = handler; }});
@@ -101,7 +103,7 @@ function client({online = true, secure = true, base = '/', settings = false} = {
     document: {currentScript: {dataset: {baseHref: base}}, querySelector: () => tools, getElementById: id => elements[id], querySelectorAll: () => [], addEventListener: (name, handler) => documentEvents[name] = handler},
     navigator: {onLine: online, serviceWorker: {controller: {}, addEventListener: (name, handler) => workerEvents[name] = handler, register: async (url, options) => { registrations.push({url, scope: options.scope}); return registration; }}},
     location: {reload: () => reloads++}, Array
-  });
+  }, {filename: clientURL.href});
   return {events, documentEvents, workerEvents, connection, message, update, button, tools, messages, registrations, reloads: () => reloads};
 }
 
