@@ -35,9 +35,9 @@
     <form method="post" action="{{base}}/ui/settings/digests" data-region="#digest-settings" data-replace>
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <input type="hidden" name="email_preferences" value="1">
-      <label><input type="checkbox" name="incidents" {{if .Mail.Incidents}}checked{{end}}> Incident alerts and reminders</label>
-      <label><input type="checkbox" name="recovery" {{if .Mail.Recovery}}checked{{end}}> Modem recovery results</label>
-      <label><input type="checkbox" name="sim" {{if .Mail.SIM}}checked{{end}}> SIM switch results</label>
+      <label class="checkbox-label"><input type="checkbox" name="incidents" {{if .Mail.Incidents}}checked{{end}}> Incident alerts and reminders</label>
+      <label class="checkbox-label"><input type="checkbox" name="recovery" {{if .Mail.Recovery}}checked{{end}}> Modem recovery results</label>
+      <label class="checkbox-label"><input type="checkbox" name="sim" {{if .Mail.SIM}}checked{{end}}> SIM switch results</label>
       <label>Digest frequency
         <select name="cadence" aria-describedby="digest-schedule">
           <option value="both" {{if eq .Mail.Digest "both"}}selected{{end}}>Weekly and monthly</option>
