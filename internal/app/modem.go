@@ -238,6 +238,13 @@ func (a *App) pollModem(ctx context.Context) {
 		return
 	}
 	sample, skipped, err := a.takeModemSample(ctx, false)
+	if !skipped || sample.hasRadio() {
+		a.radioHealthMu.Lock()
+		if a.radioHealth.CheckedAt.IsZero() {
+			a.radioHealth = a.radioCheckResult(radioHealthMessage(sample), err)
+		}
+		a.radioHealthMu.Unlock()
+	}
 	if skipped {
 		return
 	}

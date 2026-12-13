@@ -134,6 +134,7 @@ func (a *App) routes() http.Handler {
 	mux.Handle("GET /ui/compare", a.requireAuth(http.HandlerFunc(a.compareFragment)))
 	mux.Handle("POST /ui/annotations", a.requireAuth(http.HandlerFunc(a.createAnnotation)))
 	mux.Handle("GET /ui/settings", a.requireAuth(http.HandlerFunc(a.settingsFragment)))
+	mux.Handle("GET /ui/connections/{card}", a.requireAuth(http.HandlerFunc(a.connectionCard)))
 	mux.Handle("POST /ui/settings", a.requireAuth(http.HandlerFunc(a.saveSettings)))
 	mux.Handle("POST /ui/settings/digests", a.requireAuth(http.HandlerFunc(a.saveDigestSettings)))
 	mux.Handle("POST /ui/modem-recovery", a.requireAuth(http.HandlerFunc(a.saveModemRecovery)))
@@ -163,6 +164,7 @@ func (a *App) routes() http.Handler {
 		panel.HandleFunc("POST /ui/radio-health", device.checkRadioHealth)
 		panel.HandleFunc("GET /ui/teltonika-health", device.radioHealthPanel)
 		panel.HandleFunc("GET /ui/radio-health", device.radioHealthPanel)
+		panel.HandleFunc("GET /ui/connections/radio-health", device.radioHealthPanel)
 		mux.Handle(prefix+"/", a.requireAuth(http.StripPrefix(prefix, panel)))
 	}
 	if prefix := a.withBase(""); prefix != "" {
@@ -938,6 +940,30 @@ func (a *App) checkDNSHealth(w http.ResponseWriter, r *http.Request) {
 		a.render(w, "plugin-health-content.html", a.dnsHealthView(s.CSRF))
 		return
 	}
+	// A disconnected browser must not cancel a shared check for other waiters.
+	status := a.refreshDNSHealth(context.WithoutCancel(r.Context()), r.Context())
+	if status.State != "" {
+		a.render(w, "plugin-health-content.html", a.dnsHealthViewForStatus(s.CSRF, status))
+	}
+}
+
+func (a *App) connectionCard(w http.ResponseWriter, r *http.Request) {
+	csrf := r.Context().Value(sessionContextKey).(session).CSRF
+	switch r.PathValue("card") {
+	case "dns-health":
+		a.render(w, "plugin-health.html", a.dnsHealthView(csrf))
+	case "radio-health":
+		a.render(w, "plugin-health.html", a.radioHealthView(csrf))
+	case "smtp-health":
+		a.render(w, "smtp-health.html", a.smtpHealthView(csrf))
+	case "mqtt-health":
+		a.render(w, "mqtt-health.html", a.mqttHealthView(csrf))
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (a *App) refreshDNSHealth(ctx, waitCtx context.Context) healthCheckStatus {
 	a.dnsHealthMu.Lock()
 	if a.dnsCheck != nil {
 		check := a.dnsCheck
@@ -949,18 +975,17 @@ func (a *App) checkDNSHealth(w http.ResponseWriter, r *http.Request) {
 			a.dnsHealthMu.Unlock()
 		}()
 		select {
-		case <-r.Context().Done():
-			return
+		case <-waitCtx.Done():
+			return healthCheckStatus{}
 		case <-check.done:
+			return check.status
 		}
-		a.render(w, "plugin-health-content.html", a.dnsHealthViewForStatus(s.CSRF, check.status))
-		return
 	}
 	check := &dnsHealthCheck{done: make(chan struct{})}
 	a.dnsCheck = check
 	a.dnsHealth.State, a.dnsHealth.Message = "checking", ""
 	a.dnsHealthMu.Unlock()
-	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	message, err := a.dnsAPI.checkHealth(checkCtx)
 	checkedAt := time.Now()
@@ -974,7 +999,7 @@ func (a *App) checkDNSHealth(w http.ResponseWriter, r *http.Request) {
 	a.dnsCheck = nil
 	close(check.done)
 	a.dnsHealthMu.Unlock()
-	a.render(w, "plugin-health-content.html", a.dnsHealthViewForStatus(s.CSRF, status))
+	return status
 }
 
 func (a *App) radioHealthPanel(w http.ResponseWriter, r *http.Request) {
@@ -1014,7 +1039,7 @@ func (a *App) radioHealthViewForStatus(csrf string, status healthCheckStatus) he
 	case "failed":
 		view.State, view.Severity, view.Message = "Failed", "error", status.Message
 	default:
-		view.State, view.Severity, view.Message = "Not checked", "info", "Run a manual check to read radio statistics from this device."
+		view.State, view.Severity, view.Message = "Checking", "info", "Waiting for the first radio reading."
 	}
 	return view
 }
@@ -1033,11 +1058,15 @@ func (a *App) runRadioHealth(ctx context.Context) (string, error) {
 	if !skipped {
 		a.updateRadioIncident(ctx, sample)
 	}
+	return radioHealthMessage(sample), nil
+}
+
+func radioHealthMessage(sample ModemSample) string {
 	line := sample.evidenceLine()
 	if line == "" {
-		return "Device check succeeded; no radio metrics yet", nil
+		return "Device check succeeded; no radio metrics yet"
 	}
-	return line, nil
+	return line
 }
 
 func (a *App) checkRadioHealth(w http.ResponseWriter, r *http.Request) {
@@ -1054,10 +1083,7 @@ func (a *App) checkRadioHealth(w http.ResponseWriter, r *http.Request) {
 	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	message, err := a.runRadioHealth(checkCtx)
-	status := healthCheckStatus{State: "healthy", Message: message, CheckedAt: time.Now()}
-	if err != nil {
-		status.State, status.Message = "failed", a.DisplayName()+" check failed: "+deviceErrorCategory(err)
-	}
+	status := a.radioCheckResult(message, err)
 	a.radioHealthMu.Lock()
 	a.radioHealth = status
 	a.radioHealthMu.Unlock()
@@ -1065,10 +1091,33 @@ func (a *App) checkRadioHealth(w http.ResponseWriter, r *http.Request) {
 	a.render(w, "plugin-health-content.html", a.radioHealthViewForStatus(s.CSRF, status))
 }
 
-func (a *App) mqttHealthView(csrf string) healthCardView {
+func (a *App) radioCheckResult(message string, err error) healthCheckStatus {
+	status := healthCheckStatus{State: "healthy", Message: message, CheckedAt: time.Now()}
+	if err != nil {
+		status.State, status.Message = "failed", a.DisplayName()+" check failed: "+deviceErrorCategory(err)
+	}
+	return status
+}
+
+type mqttCardView struct {
+	healthCardView
+	ConnectionAt    time.Time
+	ConnectionError string
+}
+
+func (a *App) mqttHealthView(csrf string) mqttCardView {
 	a.mqttHealthMu.RLock()
 	defer a.mqttHealthMu.RUnlock()
-	return healthCardView{Configured: a.cfg.MQTT.broker != "", CSRF: csrf, Message: a.mqttHealth.Message, CheckedAt: a.mqttHealth.CheckedAt, HasChecked: !a.mqttHealth.CheckedAt.IsZero()}
+	view := healthCardView{Configured: a.cfg.MQTT.broker != "", CSRF: csrf, Message: a.mqttHealth.Message, CheckedAt: a.mqttHealth.CheckedAt, HasChecked: !a.mqttHealth.CheckedAt.IsZero()}
+	switch {
+	case a.mqttClient != nil && a.mqttClient.IsConnectionOpen():
+		view.State, view.Severity = "Connected", "info"
+	case !a.mqttConnectionAt.IsZero():
+		view.State, view.Severity = "Disconnected", "error"
+	default:
+		view.State, view.Severity = "Connecting", "info"
+	}
+	return mqttCardView{view, a.mqttConnectionAt, a.mqttConnectError}
 }
 
 func (a *App) checkMQTTHealth(w http.ResponseWriter, r *http.Request) {
@@ -1118,12 +1167,14 @@ func (a *App) smtpHealthViewForStatus(csrf string, status healthCheckStatus) hea
 	view := healthCardView{Configured: true, CSRF: csrf}
 	view.CheckedAt, view.HasChecked = status.CheckedAt, !status.CheckedAt.IsZero()
 	switch status.State {
+	case "connected":
+		view.State, view.Severity, view.Message = "Healthy", "info", status.Message
 	case "healthy":
 		view.State, view.Severity, view.Message = "Sent", "info", status.Message
 	case "failed":
 		view.State, view.Severity, view.Message = "Failed", "error", status.Message
 	default:
-		view.State, view.Severity, view.Message = "Not checked", "info", "Send a test email to the configured recipients."
+		view.State, view.Severity, view.Message = "Checking", "info", "Checking the SMTP connection without sending email."
 	}
 	return view
 }

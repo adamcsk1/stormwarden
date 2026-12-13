@@ -18,7 +18,7 @@ Use an explicit port. `ssl://` verifies the broker certificate and hostname usin
 
 The default prefix is `stormwarden`. Use a distinct prefix for each installation sharing a broker. The prefix also determines the publisher's client ID.
 
-Under **Settings → Connections → MQTT telemetry**, **Enabled** means a broker is configured. Select **Test publish** to send a non-retained QoS 1 message to `<prefix>/diagnostics/test` using the active publisher connection. The result and time of the last test appear in the card. Success means the broker acknowledged the publish; it does not confirm delivery to a subscriber.
+Under **Settings → Connections → MQTT telemetry**, **Connecting** means the first connection attempt is pending, **Connected** means the publisher has an open broker connection, and **Disconnected** means the connection failed or was lost. The card refreshes automatically and shows the latest connection update separately from the last manual test. Select **Test publish** to send a non-retained QoS 1 message to `<prefix>/diagnostics/test`. Success means the broker acknowledged the publish; it does not confirm delivery to a subscriber. Startup checks do not publish test messages.
 
 ## Discover and read
 
@@ -33,7 +33,7 @@ Subscribe to `<prefix>/inventory`. Its retained JSON lists the current `state_to
 | `state/probes/{http,transfer}`, `state/probes/{tcp,assets}/<id>` | HTTP status, DNS/connect/TLS/first-byte/total timing, bytes and throughput where measured. Asset observations include `cache_bust`. |
 | `state/probes/icmp/<path>`, `state/probes/trace`, `state/probes/nic` | Packet counts, loss percentage and RTT statistics; trace hop count and available hops; increases in interface error/drop counters during a diagnostic burst. |
 | `state/plugins/<id>/dns/{health,correlation}` | Provider check result, PID, uptime, HTTP failure stage/status and cleanup uncertainty when available; separately, incident correlation reports query outcome, resolver status, reply type/time, upstream IP and diagnostic types when available. It does not expose a queried hostname, client history or a resolver-wide query count. |
-| `state/plugins/<id>/{device,radio,diagnostic,health}` | Latest device event code; radio signal and carrier measurements, bands, operator, cell and channel identifiers; last structured device request timing and outcome; last manual radio health check. |
+| `state/plugins/<id>/{device,radio,diagnostic,health}` | Latest device event code; radio signal and carrier measurements, bands, operator, cell and channel identifiers; last structured device request timing and outcome; radio health from the initial poll or latest manual check. |
 | `state/plugins/<id>/{sim,failover,recovery}` | Observed SIM slot, connectivity and switch safety; failover policy and network evidence; recovery policy, observation times, timers and last attempt. `monitor_only` identifies devices monitored without restart authority. |
 | `state/integrations/{smtp,storage,probes}` | Last mail health check, aggregate persistence status and process-lifetime probe cancellation/error counters. |
 | `state/delivery` | `pending` counts events queued for this destination. `dropped_total` counts capacity evictions; `rejected_total` separately counts malformed stored payloads skipped during replay. Both counters cover all destinations. |

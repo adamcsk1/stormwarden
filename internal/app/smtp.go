@@ -340,8 +340,6 @@ func sendSMTP(ctx context.Context, cfg Config, subject, body string) error {
 }
 
 func sendSMTPContent(ctx context.Context, cfg Config, subject, body string, digest *mailDigest) error {
-	ctx, cancel := context.WithTimeout(ctx, mailSMTPTimeout)
-	defer cancel()
 	recipients := smtpRecipients(cfg.SMTPTo)
 	if cfg.SMTPHost == "" || len(recipients) == 0 {
 		return errors.New("SMTP_HOST and SMTP_TO required to send mail")
@@ -357,10 +355,48 @@ func sendSMTPContent(ctx context.Context, cfg Config, subject, body string, dige
 	if err != nil {
 		return err
 	}
+	return withSMTPSession(ctx, cfg, func(client *smtp.Client) error {
+		if err := client.Mail(from); err != nil {
+			return err
+		}
+		for _, to := range recipients {
+			if err := client.Rcpt(to); err != nil {
+				return err
+			}
+		}
+		writer, err := client.Data()
+		if err != nil {
+			return err
+		}
+		if _, err := writer.Write(message); err != nil {
+			_ = writer.Close()
+			return err
+		}
+		return writer.Close()
+	})
+}
+
+func (a *App) probeSMTP(ctx context.Context) {
+	err := withSMTPSession(ctx, a.cfg, (*smtp.Client).Noop)
+	status := healthCheckStatus{State: "connected", Message: "SMTP connection verified. No email sent.", CheckedAt: time.Now()}
+	if err != nil {
+		status.State, status.Message = "failed", "SMTP connection failed: "+redactSMTPErr(err, a.cfg.SMTPPassword)
+	}
+	a.smtpHealthMu.Lock()
+	defer a.smtpHealthMu.Unlock()
+	if a.smtpHealth.CheckedAt.IsZero() {
+		a.smtpHealth = status
+	}
+}
+
+func withSMTPSession(ctx context.Context, cfg Config, transaction func(*smtp.Client) error) error {
+	ctx, cancel := context.WithTimeout(ctx, mailSMTPTimeout)
+	defer cancel()
 	addr := net.JoinHostPort(cfg.SMTPHost, strconv.Itoa(cfg.SMTPPort))
 	tlsCfg := &tls.Config{ServerName: cfg.SMTPHost, MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.SMTPInsecureSkipVerify}
 	dialer := &net.Dialer{Timeout: mailSMTPTimeout}
 	var conn net.Conn
+	var err error
 	if cfg.SMTPSSL {
 		conn, err = (&tls.Dialer{NetDialer: dialer, Config: tlsCfg}).DialContext(ctx, "tcp", addr)
 	} else {
@@ -389,23 +425,7 @@ func sendSMTPContent(ctx context.Context, cfg Config, subject, body string, dige
 			return err
 		}
 	}
-	if err := client.Mail(from); err != nil {
-		return err
-	}
-	for _, to := range recipients {
-		if err := client.Rcpt(to); err != nil {
-			return err
-		}
-	}
-	writer, err := client.Data()
-	if err != nil {
-		return err
-	}
-	if _, err := writer.Write(message); err != nil {
-		_ = writer.Close()
-		return err
-	}
-	if err := writer.Close(); err != nil {
+	if err := transaction(client); err != nil {
 		return err
 	}
 	return client.Quit()

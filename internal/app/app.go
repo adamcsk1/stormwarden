@@ -21,6 +21,8 @@ type App struct {
 	mqttHealthMu       sync.RWMutex
 	mqttClient         mqtt.Client
 	mqttHealth         healthCheckStatus
+	mqttConnectionAt   time.Time
+	mqttConnectError   string
 	mqttDNSMu          sync.Mutex
 	mqttDNS            map[string]telemetryFields
 	cfg                Config
@@ -368,6 +370,12 @@ func (a *App) clearRecordedData(ctx context.Context) error {
 }
 
 func (a *App) Start(ctx context.Context) {
+	if a.dnsAPI != nil && a.dnsAPI.plugin.Scripts["check_dns_health"] != "" {
+		go a.refreshDNSHealth(ctx, ctx)
+	}
+	if a.cfg.smtpEnabled() {
+		go a.probeSMTP(ctx)
+	}
 	if a.cfg.MQTT.broker != "" {
 		worker, cancel := context.WithCancel(ctx)
 		a.mqttStop, a.mqttDone = cancel, make(chan struct{})

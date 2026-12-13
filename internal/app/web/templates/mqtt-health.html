@@ -1,8 +1,13 @@
+{{define "mqtt-health.html"}}
+<section id="mqtt-health" class="health-card" role="status" aria-live="polite" {{if .Configured}}data-live data-replace data-poll="{{if eq .State "Connected"}}15{{else}}2{{end}}" data-source="{{base}}/ui/connections/mqtt-health"{{end}}>{{template "mqtt-health-content.html" .}}</section>
+{{end}}
 {{define "mqtt-health-content.html"}}
 <div class="health-card-heading"><strong>MQTT telemetry</strong>
-  {{if .Configured}}<span class="badge info">Enabled</span>{{else}}<span class="badge warning">Not configured</span>{{end}}
+  {{if .Configured}}<span class="badge {{.Severity}}">{{.State}}</span>{{else}}<span class="badge warning">Not configured</span>{{end}}
 </div>
 {{if .Configured}}
+  {{if .ConnectionError}}<p>{{.ConnectionError}}</p>{{end}}
+  {{if not .ConnectionAt.IsZero}}<small class="muted">Last connection update: {{localTime .ConnectionAt}}</small>{{end}}
   {{if .HasChecked}}<p>{{.Message}}</p><small class="muted">Last checked: {{localTime .CheckedAt}}</small>{{else}}<p>No test publish yet.</p>{{end}}
   <form method="post" action="{{base}}/ui/mqtt-health" data-region="#mqtt-health">
     <input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Test publish</button>

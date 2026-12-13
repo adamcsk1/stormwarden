@@ -370,8 +370,14 @@ func TestPollModemCooldown(t *testing.T) {
 	a := newTestApp(t)
 	a.device = newTeltonikaClient(fixtureRouterConfig{URL: srv.URL, User: "u", Password: "p", InsecureSkipVerify: true})
 	ctx := context.Background()
+	if view := a.radioHealthView(""); view.State != "Checking" || !view.Configured {
+		t.Fatalf("unexpected pending radio card: %+v", view)
+	}
 	a.pollModem(ctx)
 	a.pollModem(ctx)
+	if view := a.radioHealthView(""); view.State != "Healthy" || !view.HasChecked || !strings.Contains(view.Message, "rsrp=-100") {
+		t.Fatalf("initial poll did not populate connection card: %+v", view)
+	}
 	if stats.Load() != 1 {
 		t.Fatalf("cooldown failed stats=%d", stats.Load())
 	}

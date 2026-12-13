@@ -12,6 +12,7 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/eclipse/paho.mqtt.golang/packets"
 )
 
 type unacknowledgedClient struct {
@@ -43,11 +44,15 @@ func TestMQTTHealthSettings(t *testing.T) {
 		t.Fatal("wrong unconfigured MQTT controls")
 	}
 	a.cfg.MQTT.broker = "tcp://localhost:1883"
-	if body := page(); !strings.Contains(body, ">Enabled<") || !strings.Contains(body, ">Test publish<") {
+	if body := page(); !strings.Contains(body, ">Connecting<") || !strings.Contains(body, ">Test publish<") {
 		t.Fatal("missing configured MQTT controls")
 	}
 	if post("").Code != http.StatusForbidden {
 		t.Fatal("missing CSRF accepted")
+	}
+	a.recordMQTTConnectResult(nil, packets.ErrorRefusedBadUsernameOrPassword)
+	if body := page(); !strings.Contains(body, ">Disconnected<") || !strings.Contains(body, "Last connection update:") || !strings.Contains(body, "Broker rejected authentication") {
+		t.Fatal("missing broker connection result")
 	}
 	if res := post(form); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "Publisher disconnected") {
 		t.Fatal(res.Body.String())
@@ -55,7 +60,13 @@ func TestMQTTHealthSettings(t *testing.T) {
 	previous := a.mqttHealth
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	a.mqttClient = unacknowledgedClient{onPublish: cancel}
+	a.recordMQTTConnectResult(unacknowledgedClient{onPublish: cancel}, nil)
+	if body := page(); !strings.Contains(body, ">Connected<") || strings.Contains(body, "Broker rejected authentication") {
+		t.Fatal("reconnected publisher must clear the previous connection error")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("reading broker connection status must not publish")
+	}
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/ui/mqtt-health", strings.NewReader(form))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(cookie)
@@ -69,6 +80,13 @@ func TestMQTTHealthSettings(t *testing.T) {
 	}
 	if body := page(); !strings.Contains(body, "not acknowledged") || !strings.Contains(body, "Last checked:") {
 		t.Fatal("test result lost on reload")
+	}
+}
+
+func TestMQTTConnectionMessageDoesNotExposeRawErrors(t *testing.T) {
+	msg := mqttConnectionMessage(fmt.Errorf("%w: sensitive endpoint", packets.ErrorNetworkError))
+	if !strings.Contains(msg, "broker address") || strings.Contains(msg, "sensitive endpoint") || mqttConnectionMessage(nil) != "" {
+		t.Fatal("expected a safe network failure message, cleared on success")
 	}
 }
 
