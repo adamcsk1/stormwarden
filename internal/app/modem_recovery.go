@@ -299,7 +299,7 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 			ids = append(ids, id)
 		}
 		sources, _ := json.Marshal(ids)
-		result, err := a.db.ExecContext(ctx, `UPDATE modem_recovery_attempts SET outcome='unverified',observed_at=? WHERE outcome='' AND created_at<=? AND source NOT IN (SELECT value FROM json_each(?))`, dbTime(now), dbTime(now.Add(-recoveryObserveDelay)), string(sources))
+		result, err := a.db.ExecContext(ctx, `UPDATE modem_recovery_attempts SET outcome='unverified',observed_at=?,mail_suppressed=(SELECT NOT recovery FROM email_preferences WHERE id=1) WHERE outcome='' AND created_at<=? AND source NOT IN (SELECT value FROM json_each(?))`, dbTime(now), dbTime(now.Add(-recoveryObserveDelay)), string(sources))
 		if err != nil {
 			a.logger.Error("removed device recovery lookup failed")
 			return
@@ -359,7 +359,7 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 			} else if (!needsNetwork || m.Network == "healthy") && status.Connected && (last.Reason != "5g_fallback" || status.FiveG) {
 				outcome = "recovered"
 			}
-			if _, err := a.db.ExecContext(ctx, `UPDATE modem_recovery_attempts SET outcome=?, observed_at=? WHERE id=? AND outcome=''`, outcome, dbTime(now), last.ID); err != nil {
+			if _, err := a.db.ExecContext(ctx, `UPDATE modem_recovery_attempts SET outcome=?, observed_at=?,mail_suppressed=(SELECT NOT recovery FROM email_preferences WHERE id=1) WHERE id=? AND outcome=''`, outcome, dbTime(now), last.ID); err != nil {
 				a.logger.Error("modem recovery outcome save failed")
 			}
 			a.queueMail()
@@ -447,15 +447,16 @@ func (a *App) sendRecoveryMail(ctx context.Context, now time.Time) {
 	}
 	var event recoveryAttempt
 	var created, observed, source string
-	err := a.db.QueryRowContext(ctx, `SELECT id, created_at, reason, command_result, outcome, observed_at,source FROM modem_recovery_attempts WHERE outcome<>'' AND mailed_at='' AND (last_mail_attempt='' OR last_mail_attempt<=?) ORDER BY id LIMIT 1`, dbTime(now.Add(-time.Duration(mailRetrySecs)*time.Second))).Scan(&event.ID, &created, &event.Reason, &event.CommandResult, &event.Outcome, &observed, &source)
+	err := a.db.QueryRowContext(ctx, `UPDATE modem_recovery_attempts SET last_mail_attempt=?
+WHERE id=(SELECT id FROM modem_recovery_attempts
+  WHERE outcome<>'' AND mailed_at='' AND mail_suppressed=0 AND (SELECT recovery FROM email_preferences WHERE id=1)
+  AND (last_mail_attempt='' OR last_mail_attempt<=?) ORDER BY id LIMIT 1)
+RETURNING id,created_at,reason,command_result,outcome,observed_at,source`, dbTime(now), dbTime(now.Add(-time.Duration(mailRetrySecs)*time.Second))).Scan(&event.ID, &created, &event.Reason, &event.CommandResult, &event.Outcome, &observed, &source)
 	if errors.Is(err, sql.ErrNoRows) {
 		return
 	}
 	if err != nil {
-		a.logger.Error("modem recovery mail lookup failed")
-		return
-	}
-	if _, err := a.db.ExecContext(ctx, `UPDATE modem_recovery_attempts SET last_mail_attempt=? WHERE id=?`, dbTime(now), event.ID); err != nil {
+		a.logger.Error("modem recovery mail claim failed", "error", err)
 		return
 	}
 	started, err := parseDBTime(created)

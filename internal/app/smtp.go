@@ -485,6 +485,16 @@ func (a *App) sendDueMail(ctx context.Context, now time.Time) {
 		defer done()
 		a.sendSIMMail(simCtx, now)
 	}()
+	a.incidentMailMu.Lock()
+	defer a.incidentMailMu.Unlock()
+	var enabled bool
+	if err := a.db.QueryRowContext(ctx, `SELECT incidents FROM email_preferences WHERE id=1`).Scan(&enabled); err != nil {
+		a.logger.Error("incident email preference unavailable", "error", err)
+		return
+	}
+	if !enabled {
+		return
+	}
 	incidents, err := activeIncidents(ctx, a.db)
 	if err != nil {
 		a.logger.Error("mail incident lookup failed", "error", err)

@@ -492,6 +492,15 @@ func TestDigestSettings(t *testing.T) {
 	if !strings.Contains(page(), `value="both" selected`) {
 		t.Fatal("both digests should default on")
 	}
+	for _, name := range []string{"incidents", "recovery", "sim"} {
+		if !strings.Contains(page(), `name="`+name+`" checked`) {
+			t.Fatal("missing default", name)
+		}
+	}
+	form := url.Values{"csrf": {s.CSRF}, "email_preferences": {"1"}, "incidents": {"on"}, "cadence": {"weekly"}}
+	if w := sessionRequest(h, "POST", "/ui/settings/digests", form.Encode(), cookie); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
 	if post("off", "") != http.StatusForbidden || post("daily", s.CSRF) != http.StatusBadRequest {
 		t.Fatal("accepted invalid request")
 	}
@@ -506,8 +515,169 @@ func TestDigestSettings(t *testing.T) {
 	if !strings.Contains(page(), `value="off" selected`) {
 		t.Fatal("startup reset saved preference")
 	}
+	body := page()
+	if !strings.Contains(body, `name="incidents" checked`) || strings.Contains(body, `name="recovery" checked`) || strings.Contains(body, `name="sim" checked`) {
+		t.Fatal("lost saved notification choices")
+	}
 	a.sendMail = func(subject, body string) error { t.Fatal("disabled digest sent"); return nil }
 	a.sendDigests(context.Background(), time.Date(2027, 11, 1, 8, 0, 0, 0, time.UTC))
+}
+
+func TestMuteWinsBeforeNotificationClaim(t *testing.T) {
+	for _, kind := range []string{"recovery", "sim"} {
+		t.Run(kind, func(t *testing.T) {
+			a, now := queuedRecoveryMailApp(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := a.db.Exec(`INSERT INTO sim_switches(source,binding,modem,started,previous,target,kind,reason,finished,mail) VALUES('wan','binding','modem',1,'1','2','Manual','test',2,1)`); err != nil {
+				t.Fatal(err)
+			}
+			mute, err := a.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mute.Rollback()
+			for _, q := range []string{`UPDATE email_preferences SET recovery=0, sim=0`, `UPDATE modem_recovery_attempts SET mail_suppressed=1`, `UPDATE sim_switches SET mail=0`} {
+				if _, err := mute.ExecContext(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A separate WAL reader can still see the queued event, but cannot
+			// acquire the write lock for its claim until this mute commits.
+			sent := false
+			a.sendMail = func(_, _ string) error { sent = true; return nil }
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if kind == "sim" {
+					a.sendSIMMail(ctx, now)
+				} else {
+					a.sendRecoveryMail(ctx, now)
+				}
+			}()
+			for a.db.Stats().InUse < 2 {
+				select {
+				case <-ctx.Done():
+					t.Fatal("worker did not attempt claim")
+				case <-done:
+					t.Fatal("worker returned before mute committed")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if err := mute.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			if sent {
+				t.Fatal("sent a notification after mute won the claim")
+			}
+		})
+	}
+}
+
+func TestEmailNotificationDelivery(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name                     string
+		incidents, recovery, sim bool
+		subject                  string
+	}{
+		{"incident", true, false, false, "issue(s)"}, {"recovery", false, true, false, "connection recovery"}, {"sim", false, false, true, "SIM Manual"}, {"all off", false, false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, now := queuedRecoveryMailApp(t)
+			if err := openIncident(ctx, a.db, Sample{ProbeType: "aggregate", Target: "local_dns", Severity: Error}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.db.Exec(`INSERT INTO sim_switches(source,binding,modem,started,previous,target,kind,reason,finished,mail) VALUES('wan','binding','modem',1,'1','2','Manual','test',2,1)`); err != nil {
+				t.Fatal(err)
+			}
+			var sent []string
+			a.sendMail = func(subject, _ string) error { sent = append(sent, subject); return errors.New("offline") }
+			a.sendDueMail(ctx, now)
+			if len(sent) != 3 {
+				t.Fatal("expected a failed send of each type", sent)
+			}
+			if err := a.saveEmailPreferences(ctx, emailPreferences{Digest: "off", Incidents: tc.incidents, Recovery: tc.recovery, SIM: tc.sim}); err != nil {
+				t.Fatal(err)
+			}
+			db, err := openDB(a.cfg.DataPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			worker := &App{db: db, cfg: a.cfg, logger: a.logger}
+			sent = nil
+			worker.sendMail = func(subject, _ string) error { sent = append(sent, subject); return nil }
+			worker.sendDueMail(ctx, now.Add(time.Hour))
+			if tc.subject != "" {
+				if len(sent) != 1 || !strings.Contains(sent[0], tc.subject) {
+					t.Fatal(sent)
+				}
+				return
+			}
+			if len(sent) != 0 {
+				t.Fatal(sent)
+			}
+			if err := worker.sendTestMail(); err != nil || len(sent) != 1 || !strings.Contains(sent[0], "test email") {
+				t.Fatal(sent, err)
+			}
+			sent = nil
+			if err := worker.saveEmailPreferences(ctx, emailPreferences{Digest: "off", Incidents: true, Recovery: true, SIM: true}); err != nil {
+				t.Fatal(err)
+			}
+			worker.sendDueMail(ctx, now.Add(2*time.Hour))
+			if len(sent) != 1 || !strings.Contains(sent[0], "issue(s)") {
+				t.Fatal("expected only the still-open incident", sent)
+			}
+		})
+	}
+}
+
+func TestNotificationUpgradeAndMutedOutcomes(t *testing.T) {
+	a, now := queuedRecoveryMailApp(t)
+	ctx := context.Background()
+	// Simulate the digest-only installation's saved frequency.
+	if _, err := a.db.Exec(`DROP TABLE email_preferences; UPDATE settings SET value='monthly' WHERE key='mail_digest'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(a.db); err != nil {
+		t.Fatal(err)
+	}
+	var p emailPreferences
+	if err := a.loadEmailPreferences(ctx, &p); err != nil || p != (emailPreferences{Digest: "monthly", Incidents: true, Recovery: true, SIM: true}) {
+		t.Fatal(p, err)
+	}
+	if err := a.saveEmailPreferences(ctx, emailPreferences{Digest: "monthly"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO modem_recovery_attempts(source,created_at,reason) VALUES('removed',?,'internet_outage')`, dbTime(now.Add(-time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	result, err := a.db.Exec(`INSERT INTO sim_switches(source,binding,modem,started,previous,target,kind,reason) VALUES('wan','binding','modem',1,'1','2','Manual','test')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Drive the delivery pass explicitly rather than starting a background worker.
+	a.mailMu.Lock()
+	defer a.mailMu.Unlock()
+	if err := a.finishSIM(ctx, id, "internet_confirmed", simInternetConfirmed, now); err != nil {
+		t.Fatal(err)
+	}
+	a.runModemRecovery(ctx, now)
+	var outcome string
+	if err := a.db.QueryRow(`SELECT outcome FROM modem_recovery_attempts WHERE source='removed'`).Scan(&outcome); err != nil || outcome != "unverified" {
+		t.Fatal(outcome, err)
+	}
+	if err := a.saveEmailPreferences(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	a.sendMail = func(subject, _ string) error { t.Fatal("replayed muted outcome", subject); return nil }
+	a.sendDueMail(ctx, now.Add(time.Hour))
 }
 
 func TestSMTPHealthSendAndRedact(t *testing.T) {

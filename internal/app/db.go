@@ -117,6 +117,10 @@ CREATE INDEX IF NOT EXISTS idx_plugin_records_time ON plugin_records(observed_at
 CREATE TABLE IF NOT EXISTS radio_evidence(source TEXT PRIMARY KEY, observed_at TEXT NOT NULL, counted_at TEXT NOT NULL, poor BOOLEAN NOT NULL, cycles INTEGER NOT NULL, first_evidence TEXT NOT NULL);
 INSERT OR IGNORE INTO settings(key, value) VALUES ('profile', 'low');
 INSERT OR IGNORE INTO settings(key, value) VALUES ('mail_digest', 'both');
+CREATE TABLE IF NOT EXISTS email_preferences (
+  id INTEGER PRIMARY KEY CHECK(id=1), incidents INTEGER NOT NULL, recovery INTEGER NOT NULL, sim INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO email_preferences VALUES(1,1,1,1);
 CREATE TABLE IF NOT EXISTS exports (
   id TEXT PRIMARY KEY,
   created_at TEXT NOT NULL,
@@ -249,6 +253,9 @@ CREATE TABLE IF NOT EXISTS daily_rollups_v2 (
 		return err
 	}
 	if err := ensureColumn(db, "samples", "probe_details", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "modem_recovery_attempts", "mail_suppressed", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if err := ensureColumn(db, "modem_samples", "ca_count_reported", "INTEGER NOT NULL DEFAULT 0"); err != nil {
@@ -1020,7 +1027,7 @@ UNION SELECT COALESCE(json_extract(record,'$.source'),'teltonika'),'diagnostic' 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM modem_samples WHERE created_at < ?`, cutoff); err != nil {
 		return err
 	}
-	const expiredAttempts = `created_at < ? AND mailed_at <> '' AND id NOT IN (SELECT MAX(id) FROM modem_recovery_attempts GROUP BY source)`
+	const expiredAttempts = `created_at < ? AND (mailed_at <> '' OR mail_suppressed=1) AND id NOT IN (SELECT MAX(id) FROM modem_recovery_attempts GROUP BY source)`
 	if _, err := tx.ExecContext(ctx, `INSERT INTO archived_recovery_counts(observed_at,recoveries)
 SELECT observed_at, COUNT(*) FROM modem_recovery_attempts WHERE `+expiredAttempts+` AND outcome='recovered' AND observed_at<>'' GROUP BY observed_at
 ON CONFLICT(observed_at) DO UPDATE SET recoveries=recoveries+excluded.recoveries`, cutoff); err != nil {

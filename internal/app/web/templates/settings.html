@@ -5,7 +5,7 @@
   {{range .PluginHealth}}{{template "plugin-health.html" .}}{{end}}
   {{template "smtp-health.html" .SMTPHealth}}
   <section id="mqtt-health" class="health-card" role="status" aria-live="polite">{{template "mqtt-health-content.html" .MQTTHealth}}</section>
-  {{if .Digest}}{{template "digest-settings.html" .}}{{end}}
+  {{if .Mail.Digest}}{{template "digest-settings.html" .}}{{end}}
 
   {{if .Net}}
   <section id="network-info" class="settings-card" aria-labelledby="network-info-heading">
@@ -30,20 +30,24 @@
 
 {{define "digest-settings.html"}}
   <section id="digest-settings" class="settings-card" aria-labelledby="digest-heading">
-    <h3 id="digest-heading">Email digests</h3>
-    {{if .DigestSaved}}<p class="alert success" role="status">Digest frequency saved.</p>{{end}}
+    <h3 id="digest-heading">Email notifications</h3>
+    {{if .DigestSaved}}<p class="alert success" role="status">Email preferences saved.</p>{{end}}
     <form method="post" action="{{base}}/ui/settings/digests" data-region="#digest-settings" data-replace>
       <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="email_preferences" value="1">
+      <label><input type="checkbox" name="incidents" {{if .Mail.Incidents}}checked{{end}}> Incident alerts and reminders</label>
+      <label><input type="checkbox" name="recovery" {{if .Mail.Recovery}}checked{{end}}> Modem recovery results</label>
+      <label><input type="checkbox" name="sim" {{if .Mail.SIM}}checked{{end}}> SIM switch results</label>
       <label>Digest frequency
         <select name="cadence" aria-describedby="digest-schedule">
-          <option value="both" {{if eq .Digest "both"}}selected{{end}}>Weekly and monthly</option>
-          <option value="weekly" {{if eq .Digest "weekly"}}selected{{end}}>Weekly</option>
-          <option value="monthly" {{if eq .Digest "monthly"}}selected{{end}}>Monthly</option>
-          <option value="off" {{if eq .Digest "off"}}selected{{end}}>Off</option>
+          <option value="both" {{if eq .Mail.Digest "both"}}selected{{end}}>Weekly and monthly</option>
+          <option value="weekly" {{if eq .Mail.Digest "weekly"}}selected{{end}}>Weekly</option>
+          <option value="monthly" {{if eq .Mail.Digest "monthly"}}selected{{end}}>Monthly</option>
+          <option value="off" {{if eq .Mail.Digest "off"}}selected{{end}}>Off</option>
         </select>
       </label>
       <small id="digest-schedule" class="muted">Weekly on Mondays and monthly on the first, at 08:00 in the configured time zone. Uses the same recipients as incident alerts.</small>
-      <button type="submit" class="primary">Save digest frequency</button>
+      <button type="submit" class="primary">Save preferences</button>
     </form>
   </section>
 {{end}}

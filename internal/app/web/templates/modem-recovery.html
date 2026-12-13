@@ -24,7 +24,7 @@
     <button class="primary" type="submit">Save recovery settings</button>
   </form>
   <div data-live data-source="{{base}}/ui/modem-recovery?status=1" data-poll="30" data-events="refresh-view" role="status" aria-live="polite">{{template "modem-recovery-status.html" .}}</div>
-  {{if .SMTPEnabled}}<p class="muted">Each attempt is emailed after the 5-minute observation. Failed email stays queued for retry.</p>{{else}}<p class="alert warning">Email is not configured. Configure SMTP to receive recovery notifications.</p>{{end}}
+  {{if .SMTPEnabled}}<p class="muted">To receive results after the 5-minute observation, enable modem recovery results under Email notifications.</p>{{else}}<p class="alert warning">Email is not configured. Configure SMTP to receive recovery notifications.</p>{{end}}
 </section>
 {{end}}
 </div>
