@@ -11,11 +11,16 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
 type App struct {
 	mqttStop           context.CancelFunc
 	mqttDone           chan struct{}
+	mqttHealthMu       sync.RWMutex
+	mqttClient         mqtt.Client
+	mqttHealth         healthCheckStatus
 	mqttDNSMu          sync.Mutex
 	mqttDNS            map[string]telemetryFields
 	cfg                Config

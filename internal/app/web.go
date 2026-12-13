@@ -144,6 +144,7 @@ func (a *App) routes() http.Handler {
 	mux.Handle("POST /ui/teltonika-health", a.requireAuth(http.HandlerFunc(a.checkRadioHealth)))
 	mux.Handle("POST /ui/radio-health", a.requireAuth(http.HandlerFunc(a.checkRadioHealth)))
 	mux.Handle("POST /ui/smtp-health", a.requireAuth(http.HandlerFunc(a.checkSMTPHealth)))
+	mux.Handle("POST /ui/mqtt-health", a.requireAuth(http.HandlerFunc(a.checkMQTTHealth)))
 	mux.Handle("GET /ui/exports", a.requireAuth(http.HandlerFunc(a.exportsFragment)))
 	mux.Handle("POST /ui/exports", a.requireAuth(http.HandlerFunc(a.createExport)))
 	mux.Handle("POST /ui/exports/{id}/delete", a.requireAuth(http.HandlerFunc(a.deleteExport)))
@@ -788,7 +789,7 @@ func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, templateNam
 			return
 		}
 	}
-	a.render(w, templateName, map[string]any{"Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Digest": digest, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
+	a.render(w, templateName, map[string]any{"Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Digest": digest, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "MQTTHealth": a.mqttHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
 }
 
 func (a *App) saveDigestSettings(w http.ResponseWriter, r *http.Request) {
@@ -1010,6 +1011,43 @@ func (a *App) checkRadioHealth(w http.ResponseWriter, r *http.Request) {
 	a.radioHealthMu.Unlock()
 	w.Header().Set("X-Panel-Event", "radio-checked")
 	a.render(w, "plugin-health-content.html", a.radioHealthViewForStatus(s.CSRF, status))
+}
+
+func (a *App) mqttHealthView(csrf string) healthCardView {
+	a.mqttHealthMu.RLock()
+	defer a.mqttHealthMu.RUnlock()
+	return healthCardView{Configured: a.cfg.MQTT.broker != "", CSRF: csrf, Message: a.mqttHealth.Message, CheckedAt: a.mqttHealth.CheckedAt, HasChecked: !a.mqttHealth.CheckedAt.IsZero()}
+}
+
+func (a *App) checkMQTTHealth(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	if err := r.ParseForm(); err != nil || !a.validCSRF(r) {
+		http.Error(w, "invalid request", http.StatusForbidden)
+		return
+	}
+	if a.cfg.MQTT.broker == "" {
+		http.NotFound(w, r)
+		return
+	}
+	a.mqttHealthMu.RLock()
+	client := a.mqttClient
+	a.mqttHealthMu.RUnlock()
+	message := "Publisher disconnected. No test message sent."
+	if client != nil && client.IsConnectionOpen() {
+		err := publishMQTT(r.Context(), client, a.cfg.MQTT.prefix+"/diagnostics/test", false, []byte(`{"version":1,"test":true}`))
+		message = "Broker acknowledged test publish."
+		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
+			message = "Test publish was not acknowledged."
+		}
+	}
+	a.mqttHealthMu.Lock()
+	a.mqttHealth = healthCheckStatus{Message: message, CheckedAt: time.Now()}
+	a.mqttHealthMu.Unlock()
+	s := r.Context().Value(sessionContextKey).(session)
+	a.render(w, "mqtt-health-content.html", a.mqttHealthView(s.CSRF))
 }
 
 func (a *App) smtpHealthView(csrf string) healthCardView {

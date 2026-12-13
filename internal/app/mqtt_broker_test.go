@@ -139,6 +139,26 @@ func TestMQTTBroker(t *testing.T) {
 	await(ch, "availability", "online")
 	availability := subscribe(subscriber, "availability")
 	await(availability, "availability", "online")
+	cookie := login(t, a)
+	session, _ := a.sessions.get(cookie.Value)
+	checkPublish := func() {
+		t.Helper()
+		result := sessionRequest(a.Handler(), "POST", "/ui/mqtt-health", "csrf="+session.CSRF, cookie)
+		if result.Code != 200 || !strings.Contains(result.Body.String(), "Broker acknowledged test publish.") {
+			t.Fatalf("test publish: %d %s", result.Code, result.Body.String())
+		}
+	}
+	checkPublish()
+	if msg := await(ch, "diagnostics/test", `"test":true`); msg.Qos() != 1 {
+		t.Fatal("expected QoS 1")
+	}
+	late := reader()
+	testMessages := subscribe(late, "diagnostics/test")
+	checkPublish()
+	if await(testMessages, "diagnostics/test", `"test":true`).Retained() {
+		t.Fatal("late subscriber received retained diagnostic")
+	}
+	late.Disconnect(0)
 	if err := setSetting(ctx, a.db, a.recoveryPolicyKey(), "invalid"); err != nil {
 		t.Fatal(err)
 	}

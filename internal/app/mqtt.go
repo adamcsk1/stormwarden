@@ -67,6 +67,9 @@ func (a *App) runMQTT(ctx context.Context) {
 		token := client.Connect()
 		token.Wait()
 		if token.Error() == nil {
+			a.mqttHealthMu.Lock()
+			a.mqttClient = client
+			a.mqttHealthMu.Unlock()
 			known := map[string][]byte{}
 			var window mqttWindow
 			var nextSnapshot time.Time
@@ -95,6 +98,9 @@ func (a *App) runMQTT(ctx context.Context) {
 				case <-time.After(2 * time.Second):
 				}
 			}
+			a.mqttHealthMu.Lock()
+			a.mqttClient = nil
+			a.mqttHealthMu.Unlock()
 			if client.IsConnectionOpen() {
 				if err := publishMQTT(context.Background(), client, c.prefix+"/availability", true, []byte(offline)); err != nil {
 					// DISCONNECT would suppress the Will without a confirmed offline publication.

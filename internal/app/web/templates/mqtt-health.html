@@ -1,0 +1,11 @@
+{{define "mqtt-health-content.html"}}
+<div class="health-card-heading"><strong>MQTT telemetry</strong>
+  {{if .Configured}}<span class="badge info">Enabled</span>{{else}}<span class="badge warning">Not configured</span>{{end}}
+</div>
+{{if .Configured}}
+  {{if .HasChecked}}<p>{{.Message}}</p><small class="muted">Last checked: {{localTime .CheckedAt}}</small>{{else}}<p>No test publish yet.</p>{{end}}
+  <form method="post" action="{{base}}/ui/mqtt-health" data-region="#mqtt-health">
+    <input type="hidden" name="csrf" value="{{.CSRF}}"><button class="quiet" type="submit">Test publish</button>
+  </form>
+{{else}}<p>Set MQTT_BROKER and restart Stormwarden to enable publishing.</p>{{end}}
+{{end}}
