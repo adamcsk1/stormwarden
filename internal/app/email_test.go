@@ -18,7 +18,7 @@ func TestBrandedEmailAlternativesAndInlineLogo(t *testing.T) {
 	for _, title := range []string{"1 issue on test-host", "Teltonika connection recovery", "test email"} {
 		t.Run(title, func(t *testing.T) {
 			body := "Original attempt: 2026-11-30 10:00:00 UTC\nReason: LTE fallback\n\n<script>alert('unsafe')</script> & résumé\n"
-			raw, err := formatSMTPMessage("a@example.test", "b@example.test", "[stormwarden] "+title, body)
+			raw, err := formatSMTPMessage("a@example.test", "b@example.test", "[stormwarden] "+title, body, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -18,7 +18,7 @@ var mailFiles embed.FS
 
 var mailTemplate = template.Must(template.ParseFS(mailFiles, "mail/message.html"))
 
-func renderMailHTML(subject, body string) ([]byte, error) {
+func renderMailHTML(subject, body string, digest *mailDigest) ([]byte, error) {
 	var sections [][]string
 	for _, section := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n\n") {
 		if strings.TrimSpace(section) != "" {
@@ -29,13 +29,14 @@ func renderMailHTML(subject, body string) ([]byte, error) {
 	err := mailTemplate.Execute(&out, struct {
 		Title    string
 		Sections [][]string
-	}{strings.TrimPrefix(subject, "[stormwarden] "), sections})
+		Digest   *mailDigest
+	}{strings.TrimPrefix(subject, "[stormwarden] "), sections, digest})
 	return out.Bytes(), err
 }
 
-func formatSMTPMessage(from, to, subject, body string) ([]byte, error) {
+func formatSMTPMessage(from, to, subject, body string, digest *mailDigest) ([]byte, error) {
 	subject = sanitizeHeader(subject)
-	html, err := renderMailHTML(subject, body)
+	html, err := renderMailHTML(subject, body, digest)
 	if err != nil {
 		return nil, err
 	}

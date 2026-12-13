@@ -334,6 +334,9 @@ func Annotate(note string) error {
 }
 
 func (a *App) clearRecordedData(ctx context.Context) error {
+	// Finish any in-flight digest before clearing its source history and retry state.
+	a.mailMu.Lock()
+	defer a.mailMu.Unlock()
 	a.dataMu.Lock()
 	defer a.dataMu.Unlock()
 	a.incidentMu.Lock()
@@ -990,7 +993,9 @@ func (a *App) updateIncidents(ctx context.Context, issues []Sample, observed map
 				}
 				a.attachModemEvidence(ctx, &issue)
 				a.attachModemEvidence(ctx, &state.peakIssue)
-				if err := openIncidentWithPeak(ctx, a.db, issue, state.peakIssue); err != nil {
+				if err := writeIncident(ctx, a.db, func(tx *sql.Tx) error {
+					return openIncidentWithPeak(ctx, tx, issue, state.peakIssue)
+				}); err != nil {
 					a.logger.Error("incident creation failed", "category", category, "error", err)
 				}
 			}
@@ -1001,7 +1006,9 @@ func (a *App) updateIncidents(ctx context.Context, issues []Sample, observed map
 		if severityRank(incident.Severity) > severityRank(peakSeverity) {
 			peakSeverity = incident.Severity
 		}
-		if err := updateIncident(ctx, a.db, incident.ID, issue, peakSeverity, promotePeak); err != nil {
+		if err := writeIncident(ctx, a.db, func(tx *sql.Tx) error {
+			return updateIncident(ctx, tx, incident.ID, issue, peakSeverity, promotePeak)
+		}); err != nil {
 			a.logger.Error("incident update failed", "category", category, "error", err)
 		}
 	}

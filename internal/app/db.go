@@ -100,12 +100,23 @@ CREATE TABLE IF NOT EXISTS incidents (
   evidence TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_started ON incidents(started_at DESC);
+CREATE TABLE IF NOT EXISTS incident_severity_peaks (
+  incident_id INTEGER NOT NULL, bucket INTEGER NOT NULL, rank INTEGER NOT NULL,
+  PRIMARY KEY(incident_id,bucket)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS mail_digests (
+  cadence TEXT PRIMARY KEY, due_date TEXT NOT NULL, pending TEXT NOT NULL DEFAULT '', retry_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS archived_recovery_counts (
+  observed_at TEXT PRIMARY KEY, recoveries INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_active_category ON incidents(category) WHERE ended_at IS NULL;
 CREATE TABLE IF NOT EXISTS expired_plugin_streams(source TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(source,kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS plugin_records(source TEXT NOT NULL, observed_at TEXT NOT NULL, record_id TEXT, record TEXT NOT NULL, UNIQUE(source,record_id));
 CREATE INDEX IF NOT EXISTS idx_plugin_records_time ON plugin_records(observed_at);
 CREATE TABLE IF NOT EXISTS radio_evidence(source TEXT PRIMARY KEY, observed_at TEXT NOT NULL, counted_at TEXT NOT NULL, poor BOOLEAN NOT NULL, cycles INTEGER NOT NULL, first_evidence TEXT NOT NULL);
 INSERT OR IGNORE INTO settings(key, value) VALUES ('profile', 'low');
+INSERT OR IGNORE INTO settings(key, value) VALUES ('mail_digest', 'both');
 CREATE TABLE IF NOT EXISTS exports (
   id TEXT PRIMARY KEY,
   created_at TEXT NOT NULL,
@@ -599,11 +610,34 @@ func incidentPage(ctx context.Context, db *sql.DB, limit, offset int) ([]Inciden
 	return result, hasMore, rows.Err()
 }
 
-func openIncident(ctx context.Context, db *sql.DB, s Sample) error {
-	return openIncidentWithPeak(ctx, db, s, s)
+func writeIncident(ctx context.Context, db *sql.DB, write func(*sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := write(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-func openIncidentWithPeak(ctx context.Context, db sampleWriter, current, peak Sample) error {
+func openIncident(ctx context.Context, db *sql.DB, s Sample) error {
+	return writeIncident(ctx, db, func(tx *sql.Tx) error { return openIncidentWithPeak(ctx, tx, s, s) })
+}
+
+func recordIncidentSeverity(ctx context.Context, tx *sql.Tx, id int64, s Sample) error {
+	at := s.CreatedAt
+	if at.IsZero() {
+		at = time.Now()
+	}
+	// Calendar boundaries in supported modern time zones align with quarter hours.
+	_, err := tx.ExecContext(ctx, `INSERT INTO incident_severity_peaks(incident_id,bucket,rank) VALUES(?,?,?)
+ON CONFLICT(incident_id,bucket) DO UPDATE SET rank=excluded.rank WHERE excluded.rank>rank`, id, at.Truncate(15*time.Minute).Unix(), severityRank(s.Severity))
+	return err
+}
+
+func openIncidentWithPeak(ctx context.Context, db *sql.Tx, current, peak Sample) error {
 	doc := evidenceFromSample(peak)
 	if current.Severity != peak.Severity || current.Message != peak.Message || current.DurationMS != peak.DurationMS {
 		doc.Events = append(doc.Events, incidentEvidence(current))
@@ -617,8 +651,20 @@ func openIncidentWithPeak(ctx context.Context, db sampleWriter, current, peak Sa
 		confidence = current.diagnosis.Confidence
 		contradictions = strings.Join(current.diagnosis.Contradictions, "\n")
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO incidents(started_at, severity, category, summary, evidence, confidence, contradictions) VALUES (?, ?, ?, ?, ?, ?, ?)`, dbTime(time.Now()), peak.Severity, categoryFor(current), current.Message, string(evidence), confidence, contradictions)
-	return err
+	result, err := db.ExecContext(ctx, `INSERT INTO incidents(started_at, severity, category, summary, evidence, confidence, contradictions) VALUES (?, ?, ?, ?, ?, ?, ?)`, dbTime(time.Now()), peak.Severity, categoryFor(current), current.Message, string(evidence), confidence, contradictions)
+	if err != nil {
+		return err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	if peak.Severity != current.Severity || !peak.CreatedAt.Equal(current.CreatedAt) {
+		if err := recordIncidentSeverity(ctx, db, id, peak); err != nil {
+			return err
+		}
+	}
+	return recordIncidentSeverity(ctx, db, id, current)
 }
 
 func closeIncident(ctx context.Context, db sampleWriter, id int64) error {
@@ -626,12 +672,12 @@ func closeIncident(ctx context.Context, db sampleWriter, id int64) error {
 	return err
 }
 
-type incidentWriter interface {
-	sampleWriter
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-func updateIncident(ctx context.Context, db incidentWriter, id int64, s Sample, peakSeverity Severity, promotePeak bool) error {
+func updateIncident(ctx context.Context, db *sql.Tx, id int64, s Sample, peakSeverity Severity, promotePeak bool) error {
+	// Acquire the SQLite writer lock before reading evidence so a concurrent commit
+	// cannot leave this transaction trying to upgrade a stale WAL snapshot.
+	if err := recordIncidentSeverity(ctx, db, id, s); err != nil {
+		return err
+	}
 	var existing string
 	if err := db.QueryRowContext(ctx, `SELECT evidence FROM incidents WHERE id=? AND ended_at IS NULL`, id).Scan(&existing); err != nil {
 		return err
@@ -899,6 +945,7 @@ func clearRecordedData(ctx context.Context, db *sql.DB) error {
 	}
 	defer tx.Rollback()
 	for _, table := range []string{
+		"incident_severity_peaks", "mail_digests",
 		"samples", "incidents", "modem_samples", "teltonika_diagnostics", "plugin_records", "radio_evidence", "expired_probe_streams", "expired_plugin_streams",
 		"quarter_hour_rollups", "hourly_rollups", "daily_rollups",
 		"quarter_hour_rollups_v2", "hourly_rollups_v2", "daily_rollups_v2",
@@ -968,7 +1015,13 @@ UNION SELECT COALESCE(json_extract(record,'$.source'),'teltonika'),'diagnostic' 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM modem_samples WHERE created_at < ?`, cutoff); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM modem_recovery_attempts WHERE created_at < ? AND mailed_at <> '' AND id NOT IN (SELECT MAX(id) FROM modem_recovery_attempts GROUP BY source)`, cutoff); err != nil {
+	const expiredAttempts = `created_at < ? AND mailed_at <> '' AND id NOT IN (SELECT MAX(id) FROM modem_recovery_attempts GROUP BY source)`
+	if _, err := tx.ExecContext(ctx, `INSERT INTO archived_recovery_counts(observed_at,recoveries)
+SELECT observed_at, COUNT(*) FROM modem_recovery_attempts WHERE `+expiredAttempts+` AND outcome='recovered' AND observed_at<>'' GROUP BY observed_at
+ON CONFLICT(observed_at) DO UPDATE SET recoveries=recoveries+excluded.recoveries`, cutoff); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM modem_recovery_attempts WHERE `+expiredAttempts, cutoff); err != nil {
 		return err
 	}
 	return tx.Commit()

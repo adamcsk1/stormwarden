@@ -17,13 +17,21 @@ func TestBrandedEmailBrowser(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /email-preview/{kind}", func(w http.ResponseWriter, r *http.Request) {
 		body := "Stormwarden on test-host\nSent: 2026-12-01 10:00:00 UTC\n\nProblem time was 2026-12-01 09:45:00 UTC.\n\nISSUES:\n- internet_outage: Independent DNS and TCP checks failed.\n- local_dns: Pi-hole did not respond.\nLong diagnostic identifier: " + strings.Repeat("1234567890", 24)
+		var digest *mailDigest
 		switch r.PathValue("kind") {
+		case "Weekly summary":
+			digest = &mailDigest{
+				Period: "7 Dec 2026 – 13 Dec 2026", Status: "Attention needed at period end",
+				Metrics: []digestMetric{{"🔎", "12", "New incidents"}, {"⏱", "6d 23h", "Longest incident"}, {"📌", "2", "Still open"}},
+				Details: []digestDetail{{"🌐", "Internet connectivity", "External connectivity checks detected a disruption."}},
+			}
+			body = digest.text()
 		case "Teltonika connection recovery":
 			body = "Stormwarden on test-host\nSent: 2026-12-01 10:00:00 UTC\n\nOriginal attempt: 2026-12-01 09:45:00 UTC\nReason: 5g_fallback\nRequest: accepted\nObserved outcome: recovered"
 		case "SMTP test":
 			body = "Stormwarden on test-host\nSent: 2026-12-01 10:00:00 UTC\n\nSMTP test message. No network incident was triggered."
 		}
-		html, err := renderMailHTML("[stormwarden] "+r.PathValue("kind"), body)
+		html, err := renderMailHTML("[stormwarden] "+r.PathValue("kind"), body, digest)
 		if err != nil {
 			http.Error(w, "render failed", 500)
 			return
@@ -36,7 +44,7 @@ func TestBrandedEmailBrowser(t *testing.T) {
 		_, _ = io.WriteString(w, `<!doctype html><html><body><p id="browser-result">RUNNING</p><script>
 (async () => {
   try {
-    for (const kind of ['Network alert', 'Teltonika connection recovery', 'SMTP test']) {
+    for (const kind of ['Network alert', 'Teltonika connection recovery', 'SMTP test', 'Weekly summary']) {
       for (const width of [360, 960]) {
         const frame = document.createElement('iframe');
         frame.width = width;
@@ -54,6 +62,12 @@ func TestBrandedEmailBrowser(t *testing.T) {
         if (logo.width !== 26 || logo.closest('td').nextElementSibling.textContent.trim() !== 'Stormwarden') throw new Error('Missing compact wordmark');
         if (Math.abs(logo.getBoundingClientRect().left - doc.querySelector('h1').getBoundingClientRect().left) > 1) throw new Error('Wordmark and subject are not aligned');
         if (kind === 'Network alert' && !doc.body.textContent.includes('2026-12-01 09:45:00 UTC')) throw new Error('Original problem time missing');
+        if (kind === 'Weekly summary') {
+          for (const label of ['New incidents', 'Longest incident', 'Still open']) {
+            const cell = [...doc.querySelectorAll('td')].find(td => td.lastElementChild?.textContent === label);
+            if (!cell || cell.scrollWidth > cell.clientWidth + 1) throw new Error('Missing or overflowing digest card: ' + label);
+          }
+        }
         frame.remove();
       }
     }

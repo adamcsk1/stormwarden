@@ -164,6 +164,14 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 
 Optional. Set `SMTP_HOST` and `SMTP_TO` (same names as elprotector). Empty = no mail.
 
+With SMTP configured, weekly and monthly digests are both enabled by default. Change the frequency or turn them off under **Settings → Connections → Email digests**. This control is hidden without SMTP. Changes are saved in SQLite and take effect without restarting. Weekly mail is due Monday at 08:00 and monthly mail on the first at 08:00 in `APP_TIMEZONE`. Each covers the previous calendar week or month, ending at local midnight. The first digest is scheduled for the next matching day (including today). If both schedules coincide, each gets its own email.
+
+The cards show new incidents, the longest recorded incident duration **within the period**, and how many incidents were still open at period end. A carried-over incident can be the highlight without counting as new. Confirmed modem recovery and verified SIM-switch outcomes appear separately, without implying they caused an incident to close. Quiet periods get a compact summary. “Coverage incomplete” means at least one 15-minute interval lacked an aggregate observation in raw history and retained rollups; the digest is not an uptime guarantee.
+
+Highlights use severity observed within the reporting period. Older incidents that cross a period boundary may show “severity unavailable for this period” if no period-specific observation was retained.
+
+Digests run after immediate notifications and never start probes or generate exports. SQLite preserves the schedule and prepared message; a failed submission retries after 15 minutes. A restart resumes outstanding periods. Clearing recorded data discards queued digests and keeps the selected frequency. Disabling a cadence pauses it. As with alert mail, a crash between SMTP acceptance and local acknowledgement can produce a duplicate.
+
 Incident alerts, modem-recovery notifications, and SMTP test messages include a Stormwarden-styled HTML version with dark green cards, mint accents, and an embedded shield logo. A plain-text alternative preserves the original notification details. The logo is attached inside the message, so no external image fetch or tracking service is needed. HTML content is escaped; mail-client rendering can vary, especially in Outlook and forced light/dark modes. Delivery cadence and retry behavior are unchanged.
 
 Mail is sent for **error** and **critical** incidents in:

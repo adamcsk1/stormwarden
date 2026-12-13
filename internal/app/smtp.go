@@ -337,6 +337,10 @@ func formatMailTime(unix int64) string {
 }
 
 func sendSMTP(ctx context.Context, cfg Config, subject, body string) error {
+	return sendSMTPContent(ctx, cfg, subject, body, nil)
+}
+
+func sendSMTPContent(ctx context.Context, cfg Config, subject, body string, digest *mailDigest) error {
 	ctx, cancel := context.WithTimeout(ctx, mailSMTPTimeout)
 	defer cancel()
 	recipients := smtpRecipients(cfg.SMTPTo)
@@ -350,7 +354,7 @@ func sendSMTP(ctx context.Context, cfg Config, subject, body string) error {
 	if from == "" {
 		from = recipients[0]
 	}
-	message, err := formatSMTPMessage(from, cfg.SMTPTo, subject, body)
+	message, err := formatSMTPMessage(from, cfg.SMTPTo, subject, body, digest)
 	if err != nil {
 		return err
 	}
@@ -463,7 +467,9 @@ func (a *App) queueMail() {
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), mailSMTPTimeout+5*time.Second)
 		defer cancel()
-		a.sendDueMail(ctx, time.Now())
+		now := time.Now()
+		a.sendDueMail(ctx, now)
+		a.sendDigests(context.WithoutCancel(ctx), now)
 	}()
 }
 
