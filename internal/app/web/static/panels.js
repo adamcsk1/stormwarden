@@ -185,11 +185,14 @@ export async function loadPanel(source, options = {}) {
     if (form && target !== region) feedback(region, '');
     const feedbackOwner = auto ? source : region;
     const restoreFocus = feedbackOwner.nextElementSibling?.matches('[data-live-feedback]') && feedbackOwner.nextElementSibling.contains(document.activeElement);
+    const focusKey = target?.contains(document.activeElement) && document.activeElement.dataset.focusKey;
     changed = render(target, html, !destination && (options.replace ?? source.hasAttribute('data-replace')), path);
     success = true;
     feedback(auto && source.isConnected ? source : changed, '');
     updateAges();
-    if (restoreFocus) {
+    if (focusKey) {
+      changed?.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({preventScroll: true});
+    } else if (restoreFocus) {
       const focusTarget = feedbackOwner.isConnected ? feedbackOwner : changed;
       if (focusTarget) { focusTarget.tabIndex = -1; focusTarget.focus(); }
     }

@@ -239,26 +239,37 @@ func rateShift(current, previous []float64) string {
 }
 
 type compareStats struct {
-	Label                     string
-	Anomalies                 int
-	TCPMedian, TCPP95, TCPP99 float64
-	DNSFailPct                float64
-	HTTPConnectFailPct        float64
-	ClassCounts               map[string]int
+	Label                             string
+	Anomalies                         int
+	TCPMedian, TCPP95, TCPP99         float64
+	DNSFailPct                        float64
+	HTTPConnectFailPct                float64
+	TCPTimings, DNSChecks, HTTPChecks int
+	ClassCounts                       map[string]int
+}
+
+const observedProbeWindow = `created_at>=? AND created_at<? AND probe_control NOT IN ('cancellation_timeout','internal_error')`
+
+func formatObserved(value float64, checks, precision int, unit string) string {
+	if checks == 0 {
+		return "No observations"
+	}
+	return fmt.Sprintf("%.*f%s", precision, value, unit)
 }
 
 func periodStats(ctx context.Context, db *sql.DB, from, to time.Time) compareStats {
 	s := compareStats{ClassCounts: map[string]int{}}
-	tcp, _ := columnValues(ctx, db, `SELECT connect_ms FROM samples WHERE probe_type='tcp' AND created_at>=? AND created_at<? AND connect_ms>0`, dbTime(from), dbTime(to))
+	tcp, _ := columnValues(ctx, db, `SELECT connect_ms FROM samples WHERE probe_type='tcp' AND success=1 AND connect_ms>0 AND `+observedProbeWindow, dbTime(from), dbTime(to))
+	s.TCPTimings = len(tcp)
 	s.TCPMedian, s.TCPP95, s.TCPP99 = median(tcp), percentile(tcp, 95), percentile(tcp, 99)
-	var dnsN, dnsFail, httpN, httpFail int
-	_ = db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success=0),0) FROM samples WHERE probe_type='dns' AND created_at>=? AND created_at<?`, dbTime(from), dbTime(to)).Scan(&dnsN, &dnsFail)
-	_ = db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success=0 OR connect_ms>250),0) FROM samples WHERE probe_type='http' AND created_at>=? AND created_at<?`, dbTime(from), dbTime(to)).Scan(&httpN, &httpFail)
-	if dnsN > 0 {
-		s.DNSFailPct = float64(dnsFail) * 100 / float64(dnsN)
+	var dnsFail, httpFail int
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success=0),0) FROM samples WHERE probe_type='dns' AND `+observedProbeWindow, dbTime(from), dbTime(to)).Scan(&s.DNSChecks, &dnsFail)
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success=0 OR connect_ms>250),0) FROM samples WHERE probe_type='http' AND `+observedProbeWindow, dbTime(from), dbTime(to)).Scan(&s.HTTPChecks, &httpFail)
+	if s.DNSChecks > 0 {
+		s.DNSFailPct = float64(dnsFail) * 100 / float64(s.DNSChecks)
 	}
-	if httpN > 0 {
-		s.HTTPConnectFailPct = float64(httpFail) * 100 / float64(httpN)
+	if s.HTTPChecks > 0 {
+		s.HTTPConnectFailPct = float64(httpFail) * 100 / float64(s.HTTPChecks)
 	}
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM incidents WHERE started_at>=? AND started_at<?`, dbTime(from), dbTime(to)).Scan(&s.Anomalies)
 	rows, err := db.QueryContext(ctx, `SELECT category, COUNT(*) FROM incidents WHERE started_at>=? AND started_at<? GROUP BY category`, dbTime(from), dbTime(to))

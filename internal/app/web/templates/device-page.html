@@ -4,6 +4,7 @@
   <div data-live data-source="{{base}}/ui/modem" data-load data-poll="60" data-events="refresh-view"><p class="loading">Loading radio…</p></div>
   {{template "sim-panel.html" .}}
 </section>
+{{template "radio-charts-panel" .}}
 <div data-initial data-load data-source="{{base}}/ui/radio-health"><p class="loading">Loading API health…</p></div>
 <div data-initial data-load data-source="{{base}}/ui/modem-recovery"><p class="loading">Loading recovery settings…</p></div>
 {{end}}

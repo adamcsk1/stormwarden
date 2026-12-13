@@ -542,7 +542,11 @@ func buildExportSummary(loc *time.Location, from, to time.Time, profile string, 
 		}
 	}
 	b.WriteString("\n## A/B vs previous equal window\n\n")
-	fmt.Fprintf(&b, "- Incidents: %d vs %d\n- TCP median: %.0f ms vs %.0f ms\n- TCP P95: %.0f ms vs %.0f ms\n- DNS fail: %.2f%% vs %.2f%%\n- HTTP connect fail: %.2f%% vs %.2f%%\n", current.Anomalies, previous.Anomalies, current.TCPMedian, previous.TCPMedian, current.TCPP95, previous.TCPP95, current.DNSFailPct, previous.DNSFailPct, current.HTTPConnectFailPct, previous.HTTPConnectFailPct)
+	fmt.Fprintf(&b, "- Incidents: %d vs %d\n", current.Anomalies, previous.Anomalies)
+	fmt.Fprintf(&b, "- TCP median: %s vs %s\n", formatObserved(current.TCPMedian, current.TCPTimings, 0, " ms"), formatObserved(previous.TCPMedian, previous.TCPTimings, 0, " ms"))
+	fmt.Fprintf(&b, "- TCP P95: %s vs %s\n", formatObserved(current.TCPP95, current.TCPTimings, 0, " ms"), formatObserved(previous.TCPP95, previous.TCPTimings, 0, " ms"))
+	fmt.Fprintf(&b, "- DNS fail: %s vs %s\n", formatObserved(current.DNSFailPct, current.DNSChecks, 2, "%"), formatObserved(previous.DNSFailPct, previous.DNSChecks, 2, "%"))
+	fmt.Fprintf(&b, "- HTTP connect fail: %s vs %s\n", formatObserved(current.HTTPConnectFailPct, current.HTTPChecks, 2, "%"), formatObserved(previous.HTTPConnectFailPct, previous.HTTPChecks, 2, "%"))
 	if len(current.ClassCounts) > 0 {
 		b.WriteString("\n## Incident classifications\n\n")
 		for cat, n := range current.ClassCounts {

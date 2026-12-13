@@ -1,8 +1,8 @@
 {{define "compare.html"}}<div class="compare" data-compare-range="{{.Range}}"><nav class="pagination" aria-label="Comparison period"><button data-source="{{base}}/ui/compare?range=24h" data-region="#compare-panel" aria-pressed="{{eq .Range "24h"}}"{{if ne .Range "24h"}} class="quiet"{{end}}>24h</button><button data-source="{{base}}/ui/compare?range=week" data-region="#compare-panel" aria-pressed="{{eq .Range "week"}}"{{if ne .Range "week"}} class="quiet"{{end}}>Week</button></nav><table class="metrics"><thead><tr><th></th><th>{{.A.Label}}</th><th>{{.B.Label}}</th></tr></thead><tbody>
 <tr><td>Incidents</td><td>{{.A.Anomalies}}</td><td>{{.B.Anomalies}}</td></tr>
-<tr><td>TCP median</td><td>{{f1 .A.TCPMedian}} ms</td><td>{{f1 .B.TCPMedian}} ms</td></tr>
-<tr><td>TCP P95</td><td>{{f1 .A.TCPP95}} ms</td><td>{{f1 .B.TCPP95}} ms</td></tr>
-<tr><td>TCP P99</td><td>{{f1 .A.TCPP99}} ms</td><td>{{f1 .B.TCPP99}} ms</td></tr>
-<tr><td>DNS fail</td><td>{{f1 .A.DNSFailPct}}%</td><td>{{f1 .B.DNSFailPct}}%</td></tr>
-<tr><td>HTTP connect fail</td><td>{{f1 .A.HTTPConnectFailPct}}%</td><td>{{f1 .B.HTTPConnectFailPct}}%</td></tr>
+<tr><td>TCP median</td><td>{{observed .A.TCPMedian .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPMedian .B.TCPTimings 1 " ms"}}</td></tr>
+<tr><td>TCP P95</td><td>{{observed .A.TCPP95 .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPP95 .B.TCPTimings 1 " ms"}}</td></tr>
+<tr><td>TCP P99</td><td>{{observed .A.TCPP99 .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPP99 .B.TCPTimings 1 " ms"}}</td></tr>
+<tr><td>DNS fail</td><td>{{observed .A.DNSFailPct .A.DNSChecks 1 "%"}}</td><td>{{observed .B.DNSFailPct .B.DNSChecks 1 "%"}}</td></tr>
+<tr><td>HTTP connect fail</td><td>{{observed .A.HTTPConnectFailPct .A.HTTPChecks 1 "%"}}</td><td>{{observed .B.HTTPConnectFailPct .B.HTTPChecks 1 "%"}}</td></tr>
 </tbody></table></div>{{end}}
