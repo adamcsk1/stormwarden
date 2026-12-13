@@ -168,7 +168,9 @@ def run(capability):
             logout_status = None
             try:
                 logout_status, _ = api.request("DELETE", "/auth", limit=4096)
-                result["cleanup_uncertain"] = not (200 <= logout_status < 300 or logout_status == 404)
+                result["cleanup_uncertain"] = not (
+                    200 <= logout_status < 300 or logout_status == 404
+                )
             except (OSError, http.client.HTTPException, ValueError):
                 pass
             if result["cleanup_uncertain"]:

@@ -375,7 +375,14 @@ def execute(router, op, args):
             reading = radio(device)
             if any(
                 k in reading
-                for k in ("rssi_dbm", "rsrp_dbm", "rsrq_db", "sinr_db", "rscp_dbm", "ecio_db")
+                for k in (
+                    "rssi_dbm",
+                    "rsrp_dbm",
+                    "rsrq_db",
+                    "sinr_db",
+                    "rscp_dbm",
+                    "ecio_db",
+                )
             ):
                 return dict(
                     version=1,
