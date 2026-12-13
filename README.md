@@ -512,7 +512,9 @@ go run ./cmd/stormwarden
 
 To run the real-browser recovery-settings regression, set `CHROME_BIN` to an installed Chrome executable and run `go test ./internal/app -run '^TestRecoverySettingsBrowser$' -count=1`. The test uses an isolated headless profile and local fake router/storage failures; it does not contact a real router or send email.
 
-With `CHROME_BIN` set, `go test ./internal/app -run 'Browser$' -count=1` also checks branding, HTML email previews, and the PWA's service-worker installation, update consent, private-cache exclusion, logout, and offline navigation. Run `node --test scripts/pwa.test.mjs` for dependency-free service-worker policy tests. These local tests do not replace installation checks on real mobile devices or rendering checks in actual mail clients.
+Run `npm ci`, then `npm test` for the JavaScript behavior tests. DOM tests use jsdom; service-worker tests simulate cache and network responses. `npm run test:coverage` reports coverage for production JavaScript and fails if any script in `internal/app/web/static` is missing from the report.
+
+With `CHROME_BIN` set, `go test ./internal/app -run 'Browser$' -count=1` exercises dashboard startup, panel updates, routing, history selection, SIM controls, and sign-in/out in Chrome. It also checks branding, HTML email previews, service-worker installation, update consent, private-cache exclusion, and offline navigation. Browser execution is not included in Node's coverage percentages. These tests do not replace installation checks on real mobile devices or rendering checks in actual mail clients.
 
 ## Current Limits
 

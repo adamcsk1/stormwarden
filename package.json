@@ -2,12 +2,15 @@
   "name": "stormwarden",
   "private": true,
   "scripts": {
-    "lint": "eslint internal/app/web/static"
+    "lint": "eslint internal/app/web/static",
+    "test": "node --test \"scripts/*.test.mjs\"",
+    "test:coverage": "node --test --test-reporter=./scripts/coverage-reporter.mjs --experimental-test-coverage --test-coverage-include=\"internal/app/web/static/*.js\" \"scripts/*.test.mjs\""
   },
   "devDependencies": {
     "@eslint/css": "^2.0.1",
     "@eslint/js": "^10.0.1",
     "eslint": "^10.17.0",
-    "globals": "^17.15.0"
+    "globals": "^17.15.0",
+    "jsdom": "^26.1.0"
   }
 }
