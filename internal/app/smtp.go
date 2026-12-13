@@ -33,7 +33,6 @@ var mailCategories = map[string]bool{
 	"external_dns":           true,
 	"dns_resolution_failure": true,
 	"local_dns":              true,
-	"radio_poor":             true,
 }
 
 type mailShot struct {
@@ -73,11 +72,11 @@ func mailKey(inc Incident) string {
 	if severityRank(inc.Severity) < severityRank(Error) {
 		return ""
 	}
-	if mailCategories[inc.Category] {
+	if mailCategories[inc.Category] || radioIncidentSource(inc.Category) != "" {
 		return inc.Category
 	}
 	class := parseEvidenceDoc(inc.Evidence).Classification
-	if mailCategories[class] {
+	if mailCategories[class] || radioIncidentSource(class) != "" {
 		return class
 	}
 	return ""

@@ -1,6 +1,5 @@
 package app
 
-// Reference adapter for the pre-plugin RutOS behavior and transport fixtures.
 import (
 	"bytes"
 	"context"
@@ -18,6 +17,7 @@ import (
 	"time"
 )
 
+// Reference adapter for pre-plugin RutOS behavior; used only by tests.
 type teltonikaClient struct {
 	baseURL          string
 	user             string

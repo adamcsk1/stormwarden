@@ -182,10 +182,7 @@ func gradeRadioEvidence(ctx context.Context, tx *sql.Tx, p *devicePlugin, s Mode
 	if err != nil {
 		return false, err
 	}
-	category := "radio_poor"
-	if p.ID != "teltonika" {
-		category += ":" + p.ID
-	}
+	category := radioIncidentCategory(p.ID)
 	var id int64
 	err = tx.QueryRowContext(ctx, `SELECT id FROM incidents WHERE category=? AND ended_at IS NULL`, category).Scan(&id)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -288,14 +285,19 @@ type pluginHistoryItem struct {
 }
 
 func (a *App) pluginHistory(ctx context.Context, from, to time.Time, limit int) ([]pluginHistoryItem, error) {
-	return a.recordHistory(ctx, from, to, limit, false)
+	return a.recordHistory(ctx, from, to, limit, false, "")
 }
-func (a *App) recordHistory(ctx context.Context, from, to time.Time, limit int, eventsOnly bool) ([]pluginHistoryItem, error) {
+func (a *App) recordHistory(ctx context.Context, from, to time.Time, limit int, eventsOnly bool, source string) ([]pluginHistoryItem, error) {
 	query := `SELECT source,record FROM plugin_records WHERE observed_at BETWEEN ? AND ?`
+	args := []any{dbTime(from), dbTime(to)}
+	if source != "" {
+		query += ` AND source=?`
+		args = append(args, source)
+	}
 	if eventsOnly {
 		query += ` AND json_extract(record,'$.type')='device_event'`
 	}
-	rows, err := a.db.QueryContext(ctx, query+` ORDER BY observed_at DESC,rowid DESC LIMIT ?`, dbTime(from), dbTime(to), limit)
+	rows, err := a.db.QueryContext(ctx, query+` ORDER BY observed_at DESC,rowid DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

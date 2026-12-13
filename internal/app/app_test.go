@@ -825,6 +825,23 @@ func TestExportContainsBoundedAIData(t *testing.T) {
 		if _, ok := wanted[file.Name]; ok {
 			wanted[file.Name] = true
 		}
+		if file.Name == "settings-redacted.json" {
+			stream, err := file.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var settings map[string]any
+			err = json.NewDecoder(stream).Decode(&settings)
+			stream.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for key, alias := range map[string]string{"local_dns_target": "pihole_dns_target", "managed_device_enabled": "teltonika_enabled", "device_poll_timeout_ms": "teltonika_timeout_ms"} {
+				if settings[key] == nil || settings[key] != settings[alias] {
+					t.Errorf("settings %s and %s differ or are missing", key, alias)
+				}
+			}
+		}
 		if file.Name == "measurements.jsonl" {
 			stream, _ := file.Open()
 			data, _ := io.ReadAll(stream)
@@ -906,7 +923,7 @@ func TestModemCellColumnsMigrateExistingSamples(t *testing.T) {
 	if err != nil || s == nil || s.CellID != "new-cell" || s.TAC != "4321" || s.LTEPCI != "315" || s.NRPCI != "218" || s.EARFCN != "1850" || s.NRARFCN != "427010" || s.MCC != "999" || s.MNC != "01" {
 		t.Fatalf("new cell sample failed after migration: %+v err=%v", s, err)
 	}
-	history, err := modemSamplesBetween(context.Background(), db, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), 10)
+	history, err := modemSamplesBetween(context.Background(), db, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), 10, "")
 	if err != nil || len(history) != 2 || history[0].CellID != "old-cell" || history[1].MNC != "01" {
 		t.Fatalf("modem timeline after migration: %+v err=%v", history, err)
 	}

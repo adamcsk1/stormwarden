@@ -499,8 +499,9 @@ func (a *App) toIncidentView(incident Incident, withTimeline bool) incidentView 
 			end = incident.EndedAt.Add(30 * time.Second)
 		}
 		samples, _ := samplesBetween(context.Background(), a.db, incident.StartedAt.Add(-30*time.Second), end, 80)
-		modem, _ := modemSamplesBetween(context.Background(), a.db, incident.StartedAt.Add(-10*time.Minute), end, 20)
-		history, _ := a.recordHistory(context.Background(), incident.StartedAt.Add(-30*time.Second), end, 80, true)
+		source := radioIncidentSource(incident.Category)
+		modem, _ := modemSamplesBetween(context.Background(), a.db, incident.StartedAt.Add(-10*time.Minute), end, 20, source)
+		history, _ := a.recordHistory(context.Background(), incident.StartedAt.Add(-30*time.Second), end, 80, true, source)
 		var events []timelineEntry
 		for _, item := range history {
 			events = append(events, timelineEntry{item.Record.ObservedAt, item.Name + ": " + item.Record.Summary()})
@@ -931,7 +932,7 @@ func (a *App) radioHealthPanel(w http.ResponseWriter, r *http.Request) {
 func (a *App) radioHealthView(csrf string) healthCardView {
 	if !a.supportsDevice("read_radio") {
 		view := a.radioHealthCard(csrf)
-		view.State, view.Severity, view.Message = "Not configured", "warning", "Set STORMWARDEN_PLUGINS_FILE to a device manifest with the read_radio capability."
+		view.State, view.Severity, view.Message = "Not configured", "warning", "Configure a managed device with read_radio using STORMWARDEN_PLUGINS_FILE or STORMWARDEN_PLUGINS_DIR."
 		return view
 	}
 	a.radioHealthMu.RLock()

@@ -313,14 +313,28 @@ func (a *App) updateRadioIncident(ctx context.Context, s ModemSample) {
 	}
 	a.applyRadioIncident(ctx, s)
 }
+func radioIncidentCategory(source string) string {
+	if source == "" || source == "teltonika" {
+		return "radio_poor"
+	}
+	return "radio_poor:" + source
+}
+
+func radioIncidentSource(category string) string {
+	if category == "radio_poor" {
+		return "teltonika"
+	}
+	if id, ok := strings.CutPrefix(category, "radio_poor:"); ok && validRecoveryModemID(id) {
+		return id
+	}
+	return ""
+}
+
 func (a *App) applyRadioIncident(ctx context.Context, s ModemSample) {
 	if radioGrade(s) == "" {
 		return
 	}
-	category := "radio_poor"
-	if s.Source != "" && s.Source != "teltonika" {
-		category += ":" + s.Source
-	}
+	category := radioIncidentCategory(s.Source)
 	observed := map[string]bool{category: true}
 	if radioGrade(s) != "poor" {
 		a.updateIncidents(ctx, nil, observed)

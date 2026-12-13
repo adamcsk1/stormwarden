@@ -183,7 +183,7 @@ Mail is sent for **error** and **critical** incidents in:
 - `external_dns`
 - `dns_resolution_failure`
 - `local_dns`
-- `radio_poor` (Teltonika 4G/5G Poor: RSRQ ≤ -20 dB, SINR ≤ 0 dB, or RSRP < -100 dBm; two 5-minute samples)
+- `radio_poor:<instance-id>` (poor radio readings from a device plugin; two qualifying samples at least five minutes apart). The historical `teltonika` instance uses `radio_poor`. Each instance has its own alert cadence.
 
 Warnings, gateway ICMP, single-path DNS, assets, HTTP/TLS remote, and probe-health events are not mailed.
 
@@ -260,7 +260,7 @@ Keep `STORMWARDEN_PLUGINS_FILE=/opt/stormwarden/plugins/teltonika/devices.json` 
    docker compose cp stormwarden:/opt/stormwarden/plugins/teltonika/devices.json ./plugins/devices.json
    ```
 
-2. Put your [Python radio reader](#write-a-script) at `./plugins/my-router/read_radio.py`. In `./plugins/devices.json`, keep the entire `teltonika` entry first. Add a comma after that object and append the following second object before the closing `]`. This preserves the first router's controls, history, and recovery settings.
+2. Put your [Python radio reader](#write-a-script) at `./plugins/my-router/read_radio.py`. In `./plugins/devices.json`, keep the existing `teltonika` entry and its ID to preserve its history and recovery settings. Add the following object to the array. This reader is not managed, so its position does not change which router supplies the controls.
 
    ```json
    {
@@ -460,7 +460,7 @@ Dashboard generates ZIP reports (day, week, month, custom, all). Each report con
 - `modem-samples.jsonl`: Teltonika radio readings collected during the report period
 - `teltonika-diagnostics.jsonl`: credential-free request timings and fetch outcomes for the report period (a failed request and its failed fetch are separate records)
 - `annotations.json`: manual network-change markers
-- `settings-redacted.json`: diagnostic configuration without secrets
+- `settings-redacted.json`: diagnostic configuration without secrets. Use `local_dns_target`, `managed_device_enabled`, and `device_poll_timeout_ms`. The older keys `pihole_dns_target`, `teltonika_enabled`, and `teltonika_timeout_ms` remain aliases; they do not identify the provider.
 - `system-info.json`: runtime and discovered network context
 
 Raw measurements retain 30 days; rollups and incidents remain. Cleanup runs daily.
