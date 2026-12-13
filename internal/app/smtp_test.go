@@ -738,6 +738,87 @@ func TestFormatSMTPMessageStripsHeaders(t *testing.T) {
 	}
 }
 
+func TestStartupChecksPopulateDNSAndSMTPWithoutSendingMail(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		server := textproto.NewConn(conn)
+		_ = server.PrintfLine("220 localhost")
+		for {
+			line, err := server.ReadLine()
+			if err != nil {
+				return
+			}
+			switch {
+			case strings.HasPrefix(line, "EHLO "), line == "NOOP":
+				_ = server.PrintfLine("250 OK")
+			case line == "QUIT":
+				_ = server.PrintfLine("221 goodbye")
+				return
+			default:
+				_ = server.PrintfLine("500 unexpected command")
+				return
+			}
+		}
+	}()
+	dns := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/auth":
+			_, _ = w.Write([]byte(`{"session":{"valid":true,"sid":null}}`))
+		case "/api/info/ftl":
+			_, _ = w.Write([]byte(`{"ftl":{"pid":12,"uptime":1000}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer dns.Close()
+	a := newTestApp(t)
+	a.dnsAPI = testDNSClient(t, dns.URL+"/api", "unused")
+	a.cfg.SMTPHost, a.cfg.SMTPPort, a.cfg.SMTPTo = "127.0.0.1", listener.Addr().(*net.TCPAddr).Port, "ops@example.test"
+	h, cookie := a.Handler(), login(t, a)
+	cards := []string{"dns-health", "smtp-health"}
+	read := func(card string) string {
+		return sessionRequest(h, "GET", "/ui/connections/"+card, "", cookie).Body.String()
+	}
+	for _, card := range cards {
+		if body := read(card); !strings.Contains(body, `data-poll="2"`) || !strings.Contains(body, `data-source="/ui/connections/`+card+`"`) {
+			t.Fatalf("missing pending refresh: %s", body)
+		}
+	}
+	if body := read("smtp-health"); !strings.Contains(body, ">Checking<") || !strings.Contains(body, ">Send test email<") {
+		t.Fatalf("unexpected pending SMTP card: %s", body)
+	}
+	// Keep unrelated scheduled network probes out of this loopback test.
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
+	a.lastAssetProbe = time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a.Start(ctx)
+	for _, card := range cards {
+		for {
+			body := read(card)
+			if strings.Contains(body, ">Healthy<") && strings.Contains(body, "Last checked:") && !strings.Contains(body, "data-poll") {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("startup result missing for %s: %s", card, body)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+}
+
 func TestSMTPTransmitsMultipartMessage(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

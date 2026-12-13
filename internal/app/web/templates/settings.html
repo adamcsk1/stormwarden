@@ -4,7 +4,7 @@
   <h2 id="connections-title">Connections</h2>
   {{range .PluginHealth}}{{template "plugin-health.html" .}}{{end}}
   {{template "smtp-health.html" .SMTPHealth}}
-  <section id="mqtt-health" class="health-card" role="status" aria-live="polite">{{template "mqtt-health-content.html" .MQTTHealth}}</section>
+  {{template "mqtt-health.html" .MQTTHealth}}
   {{if .Mail.Digest}}{{template "digest-settings.html" .}}{{end}}
 
   {{if .Net}}

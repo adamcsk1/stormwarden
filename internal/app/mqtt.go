@@ -15,6 +15,7 @@ import (
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/eclipse/paho.mqtt.golang/packets"
 )
 
 type telemetryFields map[string]any
@@ -39,6 +40,37 @@ func publishMQTT(ctx context.Context, client mqtt.Client, topic string, retained
 	case <-time.After(5 * time.Second):
 		return mqttTransportError{errors.New("MQTT publish acknowledgement timed out")}
 	}
+}
+
+func mqttConnectionMessage(err error) string {
+	var certificateError *tls.CertificateVerificationError
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, packets.ErrorRefusedBadUsernameOrPassword), errors.Is(err, packets.ErrorRefusedNotAuthorised):
+		return "Broker rejected authentication. Check MQTT credentials and permissions."
+	case errors.Is(err, packets.ErrorRefusedIDRejected):
+		return "Broker rejected the client ID."
+	case errors.Is(err, packets.ErrorRefusedBadProtocolVersion):
+		return "Broker rejected MQTT protocol version 3.1.1."
+	case errors.Is(err, packets.ErrorRefusedServerUnavailable):
+		return "Broker reported that it is unavailable."
+	case errors.As(err, &certificateError):
+		return "Broker TLS certificate verification failed."
+	default:
+		return "Could not establish a broker connection. Check the broker address, port and TLS settings."
+	}
+}
+
+func (a *App) recordMQTTConnectResult(client mqtt.Client, err error) {
+	a.mqttHealthMu.Lock()
+	defer a.mqttHealthMu.Unlock()
+	a.mqttConnectionAt = time.Now()
+	a.mqttConnectError = mqttConnectionMessage(err)
+	if err != nil {
+		client = nil
+	}
+	a.mqttClient = client
 }
 
 func (a *App) runMQTT(ctx context.Context) {
@@ -66,10 +98,8 @@ func (a *App) runMQTT(ctx context.Context) {
 		client := mqtt.NewClient(options)
 		token := client.Connect()
 		token.Wait()
+		a.recordMQTTConnectResult(client, token.Error())
 		if token.Error() == nil {
-			a.mqttHealthMu.Lock()
-			a.mqttClient = client
-			a.mqttHealthMu.Unlock()
 			known := map[string][]byte{}
 			var window mqttWindow
 			var nextSnapshot time.Time
@@ -100,6 +130,8 @@ func (a *App) runMQTT(ctx context.Context) {
 			}
 			a.mqttHealthMu.Lock()
 			a.mqttClient = nil
+			a.mqttConnectError = "Publisher connection interrupted."
+			a.mqttConnectionAt = time.Now()
 			a.mqttHealthMu.Unlock()
 			if client.IsConnectionOpen() {
 				if err := publishMQTT(context.Background(), client, c.prefix+"/availability", true, []byte(offline)); err != nil {

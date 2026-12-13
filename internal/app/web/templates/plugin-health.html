@@ -1,5 +1,5 @@
 {{define "plugin-health.html"}}
-<section id="{{.PanelID}}" class="health-card" role="status" aria-live="polite">
+<section id="{{.PanelID}}" class="health-card" role="status" aria-live="polite" {{if and .Configured (or .Checking (not .HasChecked))}}data-live data-replace data-poll="2" data-source="{{base}}/ui/connections/{{.PanelID}}"{{end}}>
   {{template "plugin-health-content.html" .}}
 </section>
 {{end}}
