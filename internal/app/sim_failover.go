@@ -69,7 +69,7 @@ func (a *App) reconcileSIMConfiguration() error {
 		bindings[id] = d.simBinding()
 	}
 	raw, _ := json.Marshal(bindings)
-	_, err := a.db.Exec(`UPDATE sim_switches SET outcome='Unconfirmed: router configuration changed',finished=?,mail=? WHERE finished=0 AND
+	_, err := a.db.Exec(`UPDATE sim_switches SET outcome_code='configuration_changed',outcome='Unconfirmed: router configuration changed',finished=?,mail=? WHERE finished=0 AND
 		(NOT EXISTS(SELECT 1 FROM json_each(?) WHERE key=source AND value=binding) OR (kind NOT IN ('Manual','Manual default') AND binding<>?))`, time.Now().Unix(), a.cfg.smtpEnabled(), string(raw), binding)
 	return err
 }
@@ -167,7 +167,7 @@ func (a *App) beginSIM(ctx context.Context, status recoveryModemStatus, target, 
 	}
 	defer tx.Rollback()
 	if parent != 0 {
-		r, err := tx.ExecContext(ctx, `UPDATE sim_switches SET finished=?,outcome='Main SIM active; internet trial failed. Rolling back.' WHERE id=? AND source=? AND finished=0`, now.Unix(), parent, a.deviceID())
+		r, err := tx.ExecContext(ctx, `UPDATE sim_switches SET finished=?,outcome_code='trial_failed',outcome='Main SIM active; internet trial failed. Rolling back.' WHERE id=? AND source=? AND finished=0`, now.Unix(), parent, a.deviceID())
 		if err != nil {
 			return 0, err
 		}
@@ -191,13 +191,13 @@ func (a *App) beginSIM(ctx context.Context, status recoveryModemStatus, target, 
 	return id, tx.Commit()
 }
 
-func (a *App) finishSIM(ctx context.Context, id int64, outcome string, now time.Time) error {
+func (a *App) finishSIM(ctx context.Context, id int64, code, outcome string, now time.Time) error {
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE sim_switches SET finished=?,outcome=?,mail=? WHERE id=? AND finished=0`, now.Unix(), outcome, a.cfg.smtpEnabled(), id); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE sim_switches SET finished=?,outcome_code=?,outcome=?,mail=? WHERE id=? AND finished=0`, now.Unix(), code, outcome, a.cfg.smtpEnabled(), id); err != nil {
 		return err
 	}
 	// A successful return to main re-arms outage monitoring immediately. Failed writes consume cooldown.
@@ -257,7 +257,7 @@ func (a *App) automaticSIM(ctx context.Context, now time.Time, status recoveryMo
 			// Require new healthy observations after reconnection, not pre-switch cached readings.
 			good := fresh && (e.State == "healthy" || (e.State == "reachable" || e.State == "degraded") && !p.Quality)
 			if good && pending.ActiveSince != 0 && e.BatchStarted.Unix()-pending.ActiveSince >= 30 && e.Last.Sub(e.Since) >= 30*time.Second {
-				return a.finishSIM(ctx, pending.ID, simInternetConfirmed, now)
+				return a.finishSIM(ctx, pending.ID, "internet_confirmed", simInternetConfirmed, now)
 			}
 			if elapsed < 2*simSwitchTimeout {
 				if canRollback {
@@ -274,16 +274,16 @@ func (a *App) automaticSIM(ctx context.Context, now time.Time, status recoveryMo
 			return nil
 		}
 		if canRollback && elapsed >= 2*simSwitchTimeout {
-			return a.finishSIM(ctx, pending.ID, "Trial expired; automatic rollback not issued. Check active SIM.", now)
+			return a.finishSIM(ctx, pending.ID, "trial_expired", "Trial expired; automatic rollback not issued. Check active SIM.", now)
 		}
 		if canRollback && (!active || !sameModem) {
 			return nil // Wait for a safe, identified reading within the rollback window.
 		}
 		if !observed {
-			return a.finishSIM(ctx, pending.ID, "Unconfirmed: requested SIM not observed active", now)
+			return a.finishSIM(ctx, pending.ID, "unconfirmed", "Unconfirmed: requested SIM not observed active", now)
 		}
 		if !canRollback {
-			return a.finishSIM(ctx, pending.ID, "Confirmed active; internet recovery not verified", now)
+			return a.finishSIM(ctx, pending.ID, "active_confirmed", "Confirmed active; internet recovery not verified", now)
 		}
 		kind, reason, target, parent = "Rollback", "Main SIM did not pass internet verification", pending.Previous, pending.ID
 	} else {
@@ -355,14 +355,14 @@ func (a *App) automaticSIM(ctx context.Context, now time.Time, status recoveryMo
 	if parent != 0 && !time.Now().Before(rollbackDeadline) {
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deviceTimeout)
 		defer cancel()
-		return a.finishSIM(saveCtx, id, "Rollback deadline expired before command; check active SIM.", time.Now())
+		return a.finishSIM(saveCtx, id, "rollback_expired", "Rollback deadline expired before command; check active SIM.", time.Now())
 	}
 	err = a.device.selectSIM(ctx, cards[int(target[0]-'1')], true)
 	var httpErr deviceHTTPError
 	if errors.As(err, &httpErr) && (httpErr == 401 || httpErr == 403) {
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deviceTimeout)
 		defer cancel()
-		return a.finishSIM(saveCtx, id, fmt.Sprintf("Switch denied (HTTP %d). Check router credentials and SIM switch permissions.", httpErr), now)
+		return a.finishSIM(saveCtx, id, "denied", fmt.Sprintf("Switch denied (HTTP %d). Check router credentials and SIM switch permissions.", httpErr), now)
 	}
 	return err
 }

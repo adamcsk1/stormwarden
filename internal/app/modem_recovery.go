@@ -125,6 +125,7 @@ type recoveryMonitor struct {
 	FallbackSince, LastModem, LastCheck time.Time
 	ModemID, SIM, Message               string
 	ModemSafe                           bool
+	LastCheckFailed                     bool
 	CarrierKnown                        bool
 }
 
@@ -199,8 +200,7 @@ func (a *App) observeRecoveryModem(s recoveryModemStatus, err error, now time.Ti
 	defer a.recoveryMu.Unlock()
 	m := &a.recovery
 	m.LastCheck = now
-	m.ModemSafe = err == nil && s.Safe
-	m.CarrierKnown = err == nil && (s.FiveG || s.Fallback)
+	m.LastCheckFailed = err != nil
 	if err != nil {
 		m.FallbackSince = time.Time{}
 		m.OutageSince = time.Time{}
@@ -218,6 +218,7 @@ func (a *App) observeRecoveryModem(s recoveryModemStatus, err error, now time.Ti
 		m.FallbackSince = now
 	}
 	m.LastModem, m.ModemID, m.SIM = now, s.ID, s.SIM
+	m.ModemSafe, m.CarrierKnown = s.Safe, s.FiveG || s.Fallback
 	switch {
 	case !s.Safe:
 		m.Message = "Waiting: modem busy, disabled, or connection state unknown."
@@ -515,7 +516,7 @@ func (v *recoveryView) setRecoveryTiming(m recoveryMonitor, configured bool, now
 		v.RestartStatus = "Observing the previous restart; no new restart is pending."
 	case m.LastCheck.IsZero():
 		v.RestartStatus = "Waiting for the first recovery check."
-	case !m.ModemSafe || m.LastModem.IsZero() || now.Sub(m.LastCheck) > 2*recoveryStatusInterval || now.Sub(m.LastModem) > 2*recoveryStatusInterval:
+	case m.LastCheckFailed || !m.ModemSafe || m.LastModem.IsZero() || now.Sub(m.LastCheck) > 2*recoveryStatusInterval || now.Sub(m.LastModem) > 2*recoveryStatusInterval:
 		v.RestartStatus = "Modem status unavailable, stale, or unsafe; automatic restart is blocked."
 	case !v.CarrierOnly && (m.LastNetwork.IsZero() || now.Sub(m.LastNetwork) > recoveryNetworkFreshness):
 		v.RestartStatus = "Waiting for fresh network checks; automatic restart is blocked."

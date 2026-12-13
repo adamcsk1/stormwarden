@@ -15,6 +15,7 @@ type TCPControl struct {
 }
 
 type Config struct {
+	MQTT                   mqttConfig
 	Plugins                []*devicePlugin
 	BaseHref               string
 	ListenAddr             string
@@ -164,7 +165,12 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	mqtt, err := loadMQTTConfig()
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
+		MQTT:                   mqtt,
 		Plugins:                plugins,
 		BaseHref:               baseHref,
 		ListenAddr:             env("APP_LISTEN_ADDR", ":8080"),
@@ -235,6 +241,7 @@ func normalizeBaseHref(value string) (string, error) {
 
 func parseTCPControls(value string) ([]TCPControl, error) {
 	var controls []TCPControl
+	seen := make(map[string]bool)
 	for _, part := range strings.Split(value, ";") {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -245,6 +252,10 @@ func parseTCPControls(value string) ([]TCPControl, error) {
 		if !ok || name == "" || address == "" {
 			return nil, errors.New("TCP_CONTROLS entries must be name|host:port")
 		}
+		if seen[name] {
+			return nil, errors.New("TCP_CONTROLS names must be unique")
+		}
+		seen[name] = true
 		if _, _, err := net.SplitHostPort(address); err != nil {
 			return nil, errors.New("TCP_CONTROLS address must be host:port")
 		}

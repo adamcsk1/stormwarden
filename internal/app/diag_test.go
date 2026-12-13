@@ -2,10 +2,45 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestFailedTraceMeasurements(t *testing.T) {
+	s := Sample{CreatedAt: time.Now(), ProbeType: "trace", Target: "192.0.2.2"}
+	failure := errors.New("exit status 1")
+	for _, diagnostic := range []string{"", "traceroute: Operation not permitted"} {
+		got := traceSample(s, diagnostic, failure)
+		if got.Severity != Error || !strings.HasPrefix(got.Message, "trace_unavailable:") || mqttSample(got, 0)["hop_count"] != nil {
+			t.Fatalf("command failure published a measurement: %+v", got)
+		}
+	}
+	got := traceSample(s, "1  192.0.2.1  1.0 ms\ntraceroute: interrupted", failure)
+	if got.Success || got.Severity != Warning || mqttSample(got, 0)["hop_count"] != 1 || got.details.Hops[0].Addr != "192.0.2.1" {
+		t.Fatalf("partial trace lost: %+v", got)
+	}
+}
+
+func TestDiscoverISPHopUsesMeasuredHops(t *testing.T) {
+	a := newTestApp(t)
+	a.cfg.ISPHopAuto, a.cfg.TracerouteEnabled, a.cfg.ISPHopAddr = true, true, ""
+	a.ispHop = "192.0.2.9"
+	for _, tc := range []struct{ output, want string }{
+		{"traceroute: Operation not permitted", "192.0.2.9"},
+		{"1  *\n2  192.0.2.1  1 ms", "192.0.2.1"},
+	} {
+		a.netInfo.LANGateway = ""
+		a.trace = func(_ context.Context, addr string, _ int) Sample {
+			return traceSample(Sample{Target: addr}, tc.output, errors.New("exit status 1"))
+		}
+		a.discoverISPHop(context.Background())
+		if a.ispHop != tc.want {
+			t.Fatalf("trace %q: got ISP hop %q, want %q", tc.output, a.ispHop, tc.want)
+		}
+	}
+}
 
 func TestBurstLimiterCooldown(t *testing.T) {
 	now := time.Now()
@@ -82,9 +117,56 @@ func TestBurstLimiterContextCancelDoesNotMatter(t *testing.T) {
 }
 
 func TestParsePingIncompleteWindowsLine(t *testing.T) {
-	sent, recv, loss, minMS, avgMS, maxMS, _ := parsePing("Minimum = 1ms", 10)
-	if sent != 10 || recv != 0 || loss != 100 || minMS != 1 || avgMS != 0 || maxMS != 0 {
-		t.Fatalf("incomplete line panicked or misparsed sent=%d recv=%d loss=%v min=%v avg=%v max=%v", sent, recv, loss, minMS, avgMS, maxMS)
+	p := parsePing("Minimum = 1ms")
+	if p.sent != 0 || p.rttMeasured {
+		t.Fatalf("incomplete line supplied measurements: %+v", p)
+	}
+}
+
+func TestWindowsEchoReplies(t *testing.T) {
+	const bad = "Reply from 192.0.2.1: Destination host unreachable.\r\n"
+	const good = "Reply from 192.0.2.2: bytes=32 time<1ms TTL=64\r\n"
+	const summary = "Packets: Sent = 2, Received = 2, Lost = 0 (0% loss)"
+	for _, tc := range []struct {
+		text     string
+		received int
+		loss     float64
+	}{{bad + bad, 0, 100}, {good + bad, 1, 50}, {good + good, 2, 0}} {
+		s := pingSample(Sample{ProbeType: "icmp-burst"}, tc.text+summary, nil)
+		f := mqttSample(s, 0)
+		if s.Success != (tc.received > 0) || f["packets_received"] != tc.received || f["loss_pct"] != tc.loss {
+			t.Fatal(f)
+		}
+	}
+}
+
+func TestNICDeltaRequiresCompleteCounters(t *testing.T) {
+	before := map[string]int64{"rx_errors": 0, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0}
+	after := map[string]int64{"rx_errors": 850, "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0}
+	if s := nicDeltaSample("test", before, after); s == nil || s.Bytes != 850 {
+		t.Fatal(s)
+	}
+	before["tx_dropped"] = 5
+	if s := nicDeltaSample("test", before, after); s != nil {
+		t.Fatalf("published delta across counter reset: %+v", s)
+	}
+	before["tx_dropped"] = 0
+	before["rx_packets"], after["rx_packets"] = 5000, 20
+	if s := nicDeltaSample("test", before, after); s != nil {
+		t.Fatalf("published error increase across packet counter reset: %+v", s)
+	}
+	delete(before, "rx_packets")
+	if s := nicDeltaSample("test", before, after); s == nil || s.Bytes != 850 {
+		t.Fatal("missing optional packet counter suppressed valid delta")
+	}
+	delete(before, "rx_errors")
+	if s := nicDeltaSample("test", before, after); s != nil {
+		t.Fatal(s)
+	}
+	before["rx_errors"] = 0
+	delete(after, "tx_errors")
+	if s := nicDeltaSample("test", before, after); s != nil {
+		t.Fatal(s)
 	}
 }
 
@@ -92,9 +174,9 @@ func TestParsePingLinux(t *testing.T) {
 	text := `PING 1.1.1.1 (1.1.1.1) 56(84) bytes of data.
 10 packets transmitted, 7 received, 30% packet loss, time 1351ms
 rtt min/avg/max/mdev = 1.200/2.400/5.000/0.800 ms`
-	sent, recv, loss, minMS, avgMS, maxMS, jitter := parsePing(text, 10)
-	if sent != 10 || recv != 7 || loss != 30 || minMS != 1.2 || avgMS != 2.4 || maxMS != 5 || jitter != 0.8 {
-		t.Fatalf("parsed %+v", []any{sent, recv, loss, minMS, avgMS, maxMS, jitter})
+	s := pingSample(Sample{}, text, nil)
+	if s.Bytes != 10 || s.StatusCode != 7 || s.Mbps != 30 || s.DNSMS != 1.2 || s.DurationMS != 2.4 || s.ConnectMS != 5 || s.TLSMS != 0.8 {
+		t.Fatalf("parsed %+v", s)
 	}
 }
 
@@ -108,6 +190,30 @@ func TestParseTraceAndISPHop(t *testing.T) {
 	}
 	if got := pickISPHop(hops, "192.168.88.1"); got != "10.50.0.1" {
 		t.Fatalf("isp hop=%s", got)
+	}
+	hops = parseTrace("1  *\n2  2001:db8::1\n3  2001:db8::2")
+	if got := pickISPHop(hops, "2001:0db8:0:0:0:0:0:1"); got != "2001:db8::2" {
+		t.Fatalf("IPv6 ISP hop=%s", got)
+	}
+}
+
+func TestTraceDestination(t *testing.T) {
+	for _, tc := range []struct {
+		target, output string
+		reached        bool
+	}{
+		{"2001:0db8:0:0:0:0:0:1", "1  2001:db8::1  1 ms", true},
+		{"router.example", "traceroute to router.example (192.0.2.1), 30 hops max\n1  192.0.2.1  1 ms", true},
+		{"router.example", "Tracing route to router.example [192.0.2.1]\n1  <1 ms  <1 ms  <1 ms  192.0.2.1", true},
+		{"localhost", "Tracing route to workstation [127.0.0.1]\n1  <1 ms  <1 ms  <1 ms  127.0.0.1", true},
+		{"router-alias", "Tracing route to canonical.example [192.0.2.1]\n1  <1 ms  <1 ms  <1 ms  192.0.2.2", false},
+		{"router.example", "traceroute to router.example (192.0.2.1), 30 hops max\n1  192.0.2.2  1 ms\n2  *", false},
+		{"router.example", "1  *", false},
+	} {
+		s := traceSample(Sample{Target: tc.target}, tc.output, nil)
+		if s.Success != tc.reached {
+			t.Errorf("%s: got success=%t for %q", tc.target, s.Success, tc.output)
+		}
 	}
 }
 

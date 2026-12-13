@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -136,7 +137,13 @@ func (a *App) maybeBurst(ctx context.Context, samples []Sample) []Sample {
 	}
 	extra := a.runPingBursts(burstCtx)
 	if a.cfg.NICStatsEnabled {
-		if delta := nicDeltaSample(iface, nicBefore, readNIC(iface)); delta != nil {
+		after := readNIC(iface)
+		if len(after) > 0 && a.cfg.MQTT.broker != "" {
+			a.netMu.Lock()
+			a.nicObservedAt, a.nicInterface, a.nicCounters = time.Now(), iface, after
+			a.netMu.Unlock()
+		}
+		if delta := nicDeltaSample(iface, nicBefore, after); delta != nil {
 			extra = append(extra, *delta)
 		}
 	}
@@ -255,7 +262,7 @@ func (a *App) maybeTrace(ctx context.Context) []Sample {
 }
 
 func execPing(ctx context.Context, addr string, count int, interval, perPacket time.Duration) Sample {
-	s := Sample{CreatedAt: time.Now(), ProbeType: "icmp-burst", Target: addr, Severity: Info, Bytes: int64(count)}
+	s := Sample{CreatedAt: time.Now(), ProbeType: "icmp-burst", Target: addr, Severity: Info}
 	if addr == "" {
 		s.Severity, s.Message = Error, "icmp_unavailable: empty address"
 		return s
@@ -263,22 +270,34 @@ func execPing(ctx context.Context, addr string, count int, interval, perPacket t
 	args := pingArgs(addr, count, interval, perPacket)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	out, err := cmd.CombinedOutput()
-	text := string(out)
-	if err != nil && !strings.Contains(text, "transmitted") {
-		s.Severity, s.Message = Error, "icmp_unavailable: "+trimErr(err, text)
+	return pingSample(s, string(out), err)
+}
+
+func pingSample(s Sample, text string, err error) Sample {
+	p := parsePing(text)
+	if p.sent == 0 {
+		s.Severity, s.Message = Error, "icmp_unavailable: missing packet summary"
+		if err != nil {
+			s.Message = "icmp_unavailable: " + trimErr(err, text)
+		}
 		return s
 	}
-	sent, recv, loss, minMS, avgMS, maxMS, jitter := parsePing(text, count)
+	sent, recv := p.sent, p.received
+	loss := float64(sent-recv) * 100 / float64(sent)
+	s.details = &probeDetails{JitterMeasured: p.jitterMeasured, RTTMeasured: &p.rttMeasured}
 	s.Bytes, s.StatusCode = int64(sent), recv
-	s.Mbps, s.DNSMS, s.DurationMS, s.ConnectMS, s.TLSMS = loss, minMS, avgMS, maxMS, jitter
+	s.Mbps, s.DNSMS, s.DurationMS, s.ConnectMS, s.TLSMS = loss, p.min, p.mean, p.max, p.jitter
 	s.Success = recv > 0 && loss < 100
 	switch {
 	case recv == 0:
 		s.Severity, s.Message = Error, fmt.Sprintf("%d sent, 0 recv, 100%% loss", sent)
 	case loss > 0:
-		s.Severity, s.Message = Warning, fmt.Sprintf("%d sent, %d recv, %.0f%% loss, avg %.0fms", sent, recv, loss, avgMS)
+		s.Severity, s.Message = Warning, fmt.Sprintf("%d sent, %d recv, %.0f%% loss", sent, recv, loss)
 	default:
-		s.Message = fmt.Sprintf("%d sent, %d recv, 0%% loss, avg %.0fms", sent, recv, avgMS)
+		s.Message = fmt.Sprintf("%d sent, %d recv, 0%% loss", sent, recv)
+	}
+	if recv > 0 && p.rttMeasured {
+		s.Message += fmt.Sprintf(", avg %.0fms", p.mean)
 	}
 	return s
 }
@@ -298,60 +317,68 @@ func pingArgs(addr string, count int, interval, perPacket time.Duration) []strin
 	return []string{"ping", "-n", "-c", strconv.Itoa(count), "-i", strconv.FormatFloat(intervalSec, 'f', 2, 64), "-W", strconv.Itoa(timeoutSec), addr}
 }
 
-func parsePing(text string, count int) (sent, recv int, loss, minMS, avgMS, maxMS, jitter float64) {
-	sent = count
+type pingResult struct {
+	sent, received              int
+	min, mean, max, jitter      float64
+	rttMeasured, jitterMeasured bool
+}
+
+var unixPingCounts = regexp.MustCompile(`^(\d+) packets transmitted,\s*(\d+) (?:packets )?received\b`)
+var windowsPingCounts = regexp.MustCompile(`^Packets:\s*Sent = (\d+),\s*Received = (\d+),`)
+var windowsPingRTT = regexp.MustCompile(`^Minimum = (\d+)ms,\s*Maximum = (\d+)ms,\s*Average = (\d+)ms`)
+var windowsEchoReply = regexp.MustCompile(`(?i)^Reply from .+: (?:bytes=\d+\s+)?time[=<]\d+ms\b`)
+
+func parsePing(text string) (p pingResult) {
+	echoes := 0
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.Contains(line, "packets transmitted") || strings.Contains(line, "Packets: Sent") {
-			sent = firstInt(line, sent)
-			if i := strings.Index(line, "received"); i > 0 {
-				recv = lastIntBefore(line[:i], recv)
-			}
-			if i := strings.Index(line, "Received"); i > 0 {
-				recv = firstInt(line[i:], recv)
-			}
-			if strings.Contains(line, "% packet loss") || strings.Contains(line, "% loss") {
-				loss = percentBefore(line)
+		if windowsEchoReply.MatchString(line) {
+			echoes++
+		}
+		counts := unixPingCounts.FindStringSubmatch(line)
+		windows := counts == nil
+		if counts == nil {
+			counts = windowsPingCounts.FindStringSubmatch(line)
+		}
+		if counts != nil {
+			sent, e1 := strconv.Atoi(counts[1])
+			received, e2 := strconv.Atoi(counts[2])
+			if e1 == nil && e2 == nil && sent > 0 && received <= sent {
+				if windows {
+					// Windows counts ICMP error replies as received. Count only echo replies.
+					received = min(received, echoes)
+				}
+				p.sent, p.received = sent, received
 			}
 		}
 		if strings.Contains(line, "rtt min/avg/max") || strings.Contains(line, "round-trip") {
-			minMS, avgMS, maxMS, jitter = parseRTT(line)
-		}
-		if strings.Contains(line, "Minimum =") {
-			minMS = firstFloat(line, minMS)
-			if i := strings.Index(strings.ToLower(line), "average"); i >= 0 {
-				avgMS = firstFloat(line[i:], avgMS)
+			_, values, _ := strings.Cut(line, "=")
+			fields := strings.Fields(values)
+			if len(fields) > 0 {
+				numbers := strings.Split(fields[0], "/")
+				if len(numbers) >= 3 {
+					p.setRTT(numbers[0], numbers[1], numbers[2])
+				}
+				if len(numbers) == 4 {
+					var err error
+					p.jitter, err = strconv.ParseFloat(numbers[3], 64)
+					p.jitterMeasured = err == nil
+				}
 			}
-			if i := strings.Index(line, "Maximum"); i >= 0 {
-				maxMS = firstFloat(line[i:], maxMS)
-			}
 		}
-	}
-	if sent > 0 && loss == 0 && recv >= 0 {
-		loss = float64(sent-recv) * 100 / float64(sent)
+		if r := windowsPingRTT.FindStringSubmatch(line); r != nil {
+			p.setRTT(r[1], r[3], r[2])
+		}
 	}
 	return
 }
 
-func parseRTT(line string) (minMS, avgMS, maxMS, jitter float64) {
-	parts := strings.Split(line, "=")
-	if len(parts) < 2 {
-		return
-	}
-	right := strings.Fields(parts[len(parts)-1])
-	if len(right) == 0 {
-		return
-	}
-	fields := strings.Split(right[0], "/")
-	if len(fields) >= 3 {
-		minMS, _ = strconv.ParseFloat(fields[0], 64)
-		avgMS, _ = strconv.ParseFloat(fields[1], 64)
-		maxMS, _ = strconv.ParseFloat(fields[2], 64)
-	}
-	if len(fields) >= 4 {
-		jitter, _ = strconv.ParseFloat(fields[3], 64)
-	}
-	return
+func (p *pingResult) setRTT(minimum, mean, maximum string) {
+	var e1, e2, e3 error
+	p.min, e1 = strconv.ParseFloat(minimum, 64)
+	p.mean, e2 = strconv.ParseFloat(mean, 64)
+	p.max, e3 = strconv.ParseFloat(maximum, 64)
+	p.rttMeasured = e1 == nil && e2 == nil && e3 == nil
 }
 
 func execTrace(ctx context.Context, addr string, maxHops int) Sample {
@@ -363,15 +390,19 @@ func execTrace(ctx context.Context, addr string, maxHops int) Sample {
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	out, err := cmd.CombinedOutput()
-	text := string(out)
-	if err != nil && len(out) == 0 {
+	return traceSample(s, string(out), err)
+}
+
+func traceSample(s Sample, text string, err error) Sample {
+	hops := parseTrace(text)
+	if err != nil && len(hops) == 0 {
 		s.Severity, s.Message = Error, "trace_unavailable: "+trimErr(err, text)
 		return s
 	}
-	hops := parseTrace(text)
 	s.Message = formatHops(hops)
+	s.details = &probeDetails{Hops: hops}
 	s.StatusCode = len(hops)
-	s.Success = reached(hops, addr)
+	s.Success = reached(hops, s.Target, text)
 	if !s.Success {
 		s.Severity = Warning
 	}
@@ -379,9 +410,9 @@ func execTrace(ctx context.Context, addr string, maxHops int) Sample {
 }
 
 type traceHop struct {
-	N    int
-	Addr string
-	RTT  string
+	N    int    `json:"hop"`
+	Addr string `json:"address"`
+	RTT  string `json:"-"`
 }
 
 func parseTrace(text string) []traceHop {
@@ -398,8 +429,8 @@ func parseTrace(text string) []traceHop {
 		}
 		hop := traceHop{N: n, Addr: "*"}
 		for _, f := range fields[1:] {
-			if net.ParseIP(f) != nil {
-				hop.Addr = f
+			if ip := net.ParseIP(f); ip != nil {
+				hop.Addr = ip.String()
 				break
 			}
 		}
@@ -419,9 +450,28 @@ func formatHops(hops []traceHop) string {
 	return strings.Join(parts, " | ")
 }
 
-func reached(hops []traceHop, dest string) bool {
+func reached(hops []traceHop, dest, output string) bool {
+	ip := net.ParseIP(dest)
+	if ip == nil {
+		// traceroute and tracert include their resolved destination in the heading.
+		heading, _, _ := strings.Cut(strings.TrimSpace(output), "\n")
+		words := strings.Fields(heading)
+		for _, word := range words {
+			// Windows may print a canonical hostname instead of the requested alias.
+			if strings.HasPrefix(word, "[") || strings.HasPrefix(word, "(") {
+				ip = net.ParseIP(strings.Trim(word, "[](),"))
+				if ip == nil {
+					continue
+				}
+				break
+			}
+		}
+	}
+	if ip == nil {
+		return false
+	}
 	for _, h := range hops {
-		if h.Addr == dest {
+		if ip.Equal(net.ParseIP(h.Addr)) {
 			return true
 		}
 	}
@@ -429,6 +479,9 @@ func reached(hops []traceHop, dest string) bool {
 }
 
 func pickISPHop(hops []traceHop, gateway string) string {
+	if ip := net.ParseIP(gateway); ip != nil {
+		gateway = ip.String()
+	}
 	after := gateway == ""
 	for _, h := range hops {
 		if h.Addr == "" || h.Addr == "*" {
@@ -530,6 +583,7 @@ func (a *App) refreshNetInfo() {
 		info.ISPHop = a.ispHop
 	}
 	a.netInfo = info
+	a.netObservedAt = time.Now()
 	a.netMu.Unlock()
 }
 
@@ -544,93 +598,37 @@ func readNIC(iface string) map[string]int64 {
 		if err != nil {
 			continue
 		}
-		n, _ := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-		out[name] = n
+		if n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil && n >= 0 {
+			out[name] = n
+		}
 	}
 	return out
 }
 
 func nicDeltaSample(iface string, before, after map[string]int64) *Sample {
-	if len(before) == 0 || len(after) == 0 {
-		return nil
+	for _, key := range []string{"rx_packets", "tx_packets"} {
+		start, haveBefore := before[key]
+		end, haveAfter := after[key]
+		if haveBefore && haveAfter && end < start {
+			return nil
+		}
+	}
+	for _, key := range []string{"rx_errors", "tx_errors", "rx_dropped", "tx_dropped"} {
+		start, haveBefore := before[key]
+		end, haveAfter := after[key]
+		if !haveBefore || !haveAfter || end < start {
+			return nil
+		}
 	}
 	rxE := after["rx_errors"] - before["rx_errors"]
 	txE := after["tx_errors"] - before["tx_errors"]
 	rxD := after["rx_dropped"] - before["rx_dropped"]
 	txD := after["tx_dropped"] - before["tx_dropped"]
-	if rxE < 0 {
-		rxE = 0
-	}
-	if txE < 0 {
-		txE = 0
-	}
-	if rxD < 0 {
-		rxD = 0
-	}
-	if txD < 0 {
-		txD = 0
-	}
 	if rxE == 0 && txE == 0 && rxD == 0 && txD == 0 {
 		return nil
 	}
-	msg := fmt.Sprintf("RX errors increased by %d during this incident.", rxE)
-	if txE > 0 {
-		msg += fmt.Sprintf(" TX errors +%d.", txE)
-	}
-	if rxD > 0 || txD > 0 {
-		msg += fmt.Sprintf(" drops rx+%d tx+%d.", rxD, txD)
-	}
+	msg := fmt.Sprintf("Interface %s: errors RX +%d, TX +%d; drops RX +%d, TX +%d.", iface, rxE, txE, rxD, txD)
 	return &Sample{CreatedAt: time.Now(), ProbeType: "nic", Target: iface, Severity: Warning, Bytes: rxE, StatusCode: int(txE), DNSMS: float64(rxD), ConnectMS: float64(txD), Message: msg}
-}
-
-func firstInt(s string, fallback int) int {
-	n, ok := atoiFirst(s)
-	if !ok {
-		return fallback
-	}
-	return n
-}
-
-func lastIntBefore(s string, fallback int) int {
-	fields := strings.FieldsFunc(s, func(r rune) bool { return r < '0' || r > '9' })
-	if len(fields) == 0 {
-		return fallback
-	}
-	n, _ := strconv.Atoi(fields[len(fields)-1])
-	return n
-}
-
-func percentBefore(s string) float64 {
-	idx := strings.Index(s, "%")
-	if idx <= 0 {
-		return 0
-	}
-	start := idx
-	for start > 0 && (s[start-1] == '.' || (s[start-1] >= '0' && s[start-1] <= '9')) {
-		start--
-	}
-	n, _ := strconv.ParseFloat(s[start:idx], 64)
-	return n
-}
-
-func firstFloat(s string, fallback float64) float64 {
-	for _, f := range strings.FieldsFunc(s, func(r rune) bool {
-		return !((r >= '0' && r <= '9') || r == '.')
-	}) {
-		if n, err := strconv.ParseFloat(f, 64); err == nil {
-			return n
-		}
-	}
-	return fallback
-}
-
-func atoiFirst(s string) (int, bool) {
-	for _, f := range strings.FieldsFunc(s, func(r rune) bool { return r < '0' || r > '9' }) {
-		if n, err := strconv.Atoi(f); err == nil {
-			return n, true
-		}
-	}
-	return 0, false
 }
 
 func trimErr(err error, out string) string {

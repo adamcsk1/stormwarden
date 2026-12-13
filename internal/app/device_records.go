@@ -34,7 +34,7 @@ type radioFields struct {
 	EcIo        *float64 `json:"ecio_db,omitempty"`
 	Band        string   `json:"band,omitempty"`
 	CABands     string   `json:"ca_bands,omitempty"`
-	CACount     int      `json:"ca_count,omitempty"`
+	CACount     *int     `json:"ca_count,omitempty"`
 	Operator    string   `json:"operator,omitempty"`
 	NetworkType string   `json:"network_type,omitempty"`
 	CellID      string   `json:"cell_id,omitempty"`
@@ -48,10 +48,15 @@ type radioFields struct {
 }
 
 func (r pluginRecord) sample() ModemSample {
+	var caCount int
+	if r.CACount != nil {
+		caCount = *r.CACount
+	}
 	return ModemSample{
-		CreatedAt: r.ObservedAt, RSSI: r.RSSI, RSRP: r.RSRP, RSRQ: r.RSRQ,
+		caCountReported: r.CACount != nil,
+		CreatedAt:       r.ObservedAt, RSSI: r.RSSI, RSRP: r.RSRP, RSRQ: r.RSRQ,
 		SINR: r.SINR, RSCP: r.RSCP, EcIo: r.EcIo, Band: r.Band,
-		CABands: r.CABands, CACount: r.CACount, Operator: r.Operator,
+		CABands: r.CABands, CACount: caCount, Operator: r.Operator,
 		NetworkType: r.NetworkType, CellID: r.CellID, TAC: r.TAC,
 		LTEPCI: r.LTEPCI, NRPCI: r.NRPCI, EARFCN: r.EARFCN, NRARFCN: r.NRARFCN,
 		MCC: r.MCC, MNC: r.MNC,
@@ -72,7 +77,7 @@ func decodePluginRecord(raw []byte, push bool) (pluginRecord, error) {
 			return r, errPluginRecord
 		}
 	case "radio_sample":
-		if !r.sample().hasRadio() || r.Event != "" || r.Message != "" {
+		if !r.sample().hasRadio() || r.Event != "" || r.Message != "" || (r.CACount != nil && *r.CACount < 0) {
 			return r, errPluginRecord
 		}
 	default:
@@ -95,7 +100,7 @@ func (a *App) persistPluginRecord(ctx context.Context, p *devicePlugin, r plugin
 		return false, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT INTO plugin_records(source,observed_at,record_id,record) VALUES(?,?,NULLIF(?,''),?) ON CONFLICT(source,record_id) DO NOTHING`, p.ID, dbTime(r.ObservedAt), r.ID, string(raw))
+	result, err := tx.ExecContext(ctx, `INSERT INTO plugin_records(source,observed_at,record_id,record,preserves_zero) VALUES(?,?,NULLIF(?,''),?,1) ON CONFLICT(source,record_id) DO NOTHING`, p.ID, dbTime(r.ObservedAt), r.ID, string(raw))
 	if err != nil {
 		return false, err
 	}
@@ -105,11 +110,20 @@ func (a *App) persistPluginRecord(ctx context.Context, p *devicePlugin, r plugin
 	}
 	if count == 0 {
 		var previous string
-		if err := tx.QueryRowContext(ctx, `SELECT record FROM plugin_records WHERE source=? AND record_id=?`, p.ID, r.ID).Scan(&previous); err != nil {
+		var preservesZero bool
+		if err := tx.QueryRowContext(ctx, `SELECT record,preserves_zero FROM plugin_records WHERE source=? AND record_id=?`, p.ID, r.ID).Scan(&previous, &preservesZero); err != nil {
 			return false, err
 		}
 		if previous != string(raw) {
-			return false, errRecordConflict
+			// Older versions omitted an explicitly reported zero in the stored JSON.
+			if preservesZero || r.CACount == nil || *r.CACount != 0 {
+				return false, errRecordConflict
+			}
+			r.CACount = nil
+			legacy, err := json.Marshal(r)
+			if err != nil || previous != string(legacy) {
+				return false, errRecordConflict
+			}
 		}
 		return false, tx.Commit()
 	}

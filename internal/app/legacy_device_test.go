@@ -687,7 +687,7 @@ func traceTeltonika(ctx context.Context, operation string) (context.Context, fun
 		ConnectDone:       func(_, _ string, _ error) { set(func() { d.TCPMS = duration(tcpStart) }) },
 		TLSHandshakeStart: func() { set(func() { d.Stage = "tls_handshake"; tlsStart = time.Now() }) },
 		TLSHandshakeDone:  func(_ tls.ConnectionState, _ error) { set(func() { d.TLSMS = duration(tlsStart) }) },
-		GotConn:           func(info httptrace.GotConnInfo) { set(func() { d.Reused = info.Reused; d.Stage = "write_request" }) },
+		GotConn:           func(info httptrace.GotConnInfo) { set(func() { d.Reused = &info.Reused; d.Stage = "write_request" }) },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
 			set(func() {
 				if info.Err == nil {

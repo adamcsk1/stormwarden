@@ -8,9 +8,10 @@ import (
 	"time"
 )
 
-const piHoleCorrelationCooldown = 5 * time.Minute
+const dnsCorrelationCooldown = 5 * time.Minute
 
 type dnsAPIClient struct {
+	observe                   func(string, dnsResult, error)
 	plugin                    *devicePlugin
 	gate                      chan struct{}
 	lastAttempt, blockedUntil time.Time
@@ -29,16 +30,17 @@ func newDNSAPIClient(plugin *devicePlugin) *dnsAPIClient {
 }
 
 type dnsResult struct {
+	probeTime        time.Time
 	CleanupUncertain *bool    `json:"cleanup_uncertain"`
 	Failure          string   `json:"failure"`
 	HTTPStatus       int      `json:"http_status"`
 	PID              int      `json:"pid"`
-	UptimeMS         float64  `json:"uptime_ms"`
+	UptimeMS         *float64 `json:"uptime_ms"`
 	Query            string   `json:"query"`
 	Status           string   `json:"status"`
 	Upstream         string   `json:"upstream"`
 	Reply            string   `json:"reply"`
-	ReplyTime        float64  `json:"reply_time"`
+	ReplyTime        *float64 `json:"reply_time"`
 	Types            []string `json:"types"`
 }
 
@@ -73,7 +75,7 @@ func (c *dnsAPIClient) invoke(ctx context.Context, op string, args any) (dnsResu
 	return result, nil
 }
 
-func (c *dnsAPIClient) checkHealth(ctx context.Context) (string, error) {
+func (c *dnsAPIClient) checkHealth(ctx context.Context) (_ string, checkErr error) {
 	if err := c.lock(ctx); err != nil {
 		return "", err
 	}
@@ -82,13 +84,19 @@ func (c *dnsAPIClient) checkHealth(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("API session checks paused until %s after an unconfirmed session cleanup", c.blockedUntil.Format(time.RFC3339))
 	}
 	result, err := c.invoke(ctx, "check_dns_health", nil)
+	if c.observe != nil {
+		defer func() { c.observe("health", result, checkErr) }()
+	}
 	if err != nil {
 		return "", err
 	}
-	if result.PID <= 0 || result.UptimeMS < 0 {
+	if result.PID <= 0 || (result.UptimeMS != nil && *result.UptimeMS < 0) {
 		return "", errors.New("invalid resolver health result")
 	}
-	return fmt.Sprintf("FTL responding (PID %d, uptime %s)", result.PID, (time.Duration(result.UptimeMS) * time.Millisecond).Round(time.Second)), nil
+	if result.UptimeMS == nil {
+		return fmt.Sprintf("Resolver responding (PID %d)", result.PID), nil
+	}
+	return fmt.Sprintf("Resolver responding (PID %d, uptime %s)", result.PID, (time.Duration(*result.UptimeMS) * time.Millisecond).Round(time.Second)), nil
 }
 
 func (c *dnsAPIClient) correlate(ctx context.Context, probeTime time.Time, query string) (string, error) {
@@ -97,7 +105,7 @@ func (c *dnsAPIClient) correlate(ctx context.Context, probeTime time.Time, query
 	}
 	defer c.unlock()
 	now := time.Now()
-	if now.Before(c.blockedUntil) || now.Sub(c.lastAttempt) < piHoleCorrelationCooldown {
+	if now.Before(c.blockedUntil) || now.Sub(c.lastAttempt) < dnsCorrelationCooldown {
 		return "", nil
 	}
 	c.lastAttempt = now
@@ -106,7 +114,10 @@ func (c *dnsAPIClient) correlate(ctx context.Context, probeTime time.Time, query
 	var evidence string
 	switch result.Query {
 	case "observed":
-		evidence = fmt.Sprintf("query=observed status=%s upstream=%s reply=%s reply_time=%.1fms", evidenceValue(result.Status), evidenceValue(result.Upstream), evidenceValue(result.Reply), result.ReplyTime)
+		evidence = fmt.Sprintf("query=observed status=%s upstream=%s reply=%s", evidenceValue(result.Status), evidenceValue(result.Upstream), evidenceValue(result.Reply))
+		if result.ReplyTime != nil {
+			evidence += fmt.Sprintf(" reply_time=%.1fms", *result.ReplyTime)
+		}
 	case "not_observed", "unavailable":
 		evidence = "query=" + result.Query
 	default:
@@ -116,11 +127,11 @@ func (c *dnsAPIClient) correlate(ctx context.Context, probeTime time.Time, query
 		}
 	}
 	if len(result.Types) > 0 {
-		types := result.Types[:min(len(result.Types), 3)]
-		for i := range types {
-			types[i] = evidenceValue(types[i])
-		}
-		evidence += "\n" + prefix + "diagnostic_types=" + strings.Join(types, ",")
+		evidence += "\n" + prefix + "diagnostic_types=" + displayDiagnosticTypes(result.Types)
+	}
+	if c.observe != nil {
+		result.probeTime = probeTime
+		c.observe("correlation", result, err)
 	}
 	return prefix + evidence, err
 }
@@ -149,6 +160,14 @@ func (c *dnsAPIClient) lock(ctx context.Context) error {
 
 func (c *dnsAPIClient) unlock() {
 	c.gate <- struct{}{}
+}
+
+func displayDiagnosticTypes(values []string) string {
+	types := make([]string, min(len(values), 3))
+	for i := range types {
+		types[i] = evidenceValue(values[i])
+	}
+	return strings.Join(types, ",")
 }
 
 func evidenceValue(value string) string {

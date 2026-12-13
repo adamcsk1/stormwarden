@@ -147,6 +147,68 @@ func TestDevicePluginRadioAndRestart(t *testing.T) {
 	}
 }
 
+func TestDevicePluginRadioPresence(t *testing.T) {
+	for _, tc := range []struct {
+		name, modem string
+		reported    bool
+		count       int
+	}{
+		{"missing count", `{"rssi":-78}`, false, 0},
+		{"zero count with band", `{"rssi":-78,"band":"B3","ca_count":0}`, true, 0},
+		{"explicit count", `{"rssi":-78,"band":"B3","ca_count":3}`, true, 3},
+		{"EcIo only", `{"ecio":-9}`, false, 0},
+		{"RSCP only", `{"rscp":-92}`, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/login":
+					fmt.Fprint(w, `{"success":true,"data":{"token":"session","expires":300}}`)
+				case "/api/modems/status":
+					fmt.Fprintf(w, `{"success":true,"data":[%s]}`, tc.modem)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			a := newTestApp(t)
+			p := installTestDevice(t, a, server.URL)
+			if _, skip, err := a.takeModemSample(context.Background(), true); err != nil || skip {
+				t.Fatalf("poll skipped=%t error=%v", skip, err)
+			}
+			states, err := a.mqttSnapshot(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := states["state/plugins/"+p.ID+"/radio"].(telemetryFields)["radio"].(radioFields)
+			if (r.CACount != nil) != tc.reported || r.CACount != nil && *r.CACount != tc.count {
+				t.Fatal(r)
+			}
+			if tc.name == "EcIo only" && (r.EcIo == nil || *r.EcIo != -9) {
+				t.Fatal(r)
+			}
+			if tc.name == "EcIo only" || tc.name == "RSCP only" {
+				label, evidence, display := "Ec/Io", "Ec/Io: -9 dB", "-9.0 dB"
+				if tc.name == "RSCP only" {
+					label, evidence, display = "RSCP", "RSCP: -92 dBm", "-92 dBm"
+				}
+				line, err := a.runRadioHealth(context.Background())
+				if err != nil || !strings.Contains(line, evidence) || strings.Contains(line, "grade=") {
+					t.Fatal(line, err)
+				}
+				for _, path := range []string{"/ui/modem", "/ui/modem?compact=1"} {
+					w := httptest.NewRecorder()
+					a.modemFragment(w, httptest.NewRequest(http.MethodGet, path, nil))
+					body := w.Body.String()
+					if w.Code != http.StatusOK || !strings.Contains(body, label) || !strings.Contains(body, display) {
+						t.Fatalf("%s: %s", path, body)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestDevicePluginDeadlineRetainsDiagnostics(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/login" {
@@ -251,6 +313,12 @@ func TestDevicePluginPushIsolation(t *testing.T) {
 	}
 	r.ID = "late"
 	r.ObservedAt = r.ObservedAt.Add(-time.Hour)
+	count := -1
+	r.CACount = &count
+	if send(token, r) != 400 {
+		t.Fatal("negative carrier count accepted")
+	}
+	count = 0
 	if send(token, r) != 204 {
 		t.Fatal("late observation rejected")
 	}
@@ -261,6 +329,15 @@ func TestDevicePluginPushIsolation(t *testing.T) {
 	var n int
 	if err := a.db.QueryRow("SELECT count(*) FROM modem_samples WHERE source='backup'").Scan(&n); err != nil || n != 2 {
 		t.Fatal("incorrect reading count", n, err)
+	}
+	ecio := -9.0
+	r.ID, r.ObservedAt, r.radioFields = "ecio-only", time.Now().UTC(), radioFields{EcIo: &ecio}
+	if send(token, r) != 204 {
+		t.Fatal("Ec/Io-only push rejected")
+	}
+	s, err = latestModemSample(context.Background(), a.db, "backup")
+	if err != nil || s == nil || s.EcIo == nil || *s.EcIo != ecio || radioGrade(*s) != "" {
+		t.Fatal(s, err)
 	}
 	r.Type = "activate_sim"
 	if send(token, r) != 400 {
