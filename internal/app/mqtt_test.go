@@ -10,7 +10,67 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
+
+type unacknowledgedClient struct {
+	mqtt.Client
+	onPublish func()
+}
+type pendingPublish struct{ mqtt.Token }
+
+func (unacknowledgedClient) IsConnectionOpen() bool { return true }
+func (c unacknowledgedClient) Publish(string, byte, bool, interface{}) mqtt.Token {
+	if c.onPublish != nil {
+		c.onPublish()
+	}
+	return pendingPublish{}
+}
+func (pendingPublish) Done() <-chan struct{} { return nil }
+
+func TestMQTTHealthSettings(t *testing.T) {
+	a := newTestApp(t)
+	h := a.Handler()
+	cookie := login(t, a)
+	s, _ := a.sessions.get(cookie.Value)
+	page := func() string { return sessionRequest(h, "GET", "/ui/settings", "", cookie).Body.String() }
+	post := func(body string) *httptest.ResponseRecorder {
+		return sessionRequest(h, "POST", "/ui/mqtt-health", body, cookie)
+	}
+	form := "csrf=" + s.CSRF
+	if body := page(); !strings.Contains(body, "MQTT telemetry") || strings.Contains(body, ">Test publish<") || post(form).Code != http.StatusNotFound {
+		t.Fatal("wrong unconfigured MQTT controls")
+	}
+	a.cfg.MQTT.broker = "tcp://localhost:1883"
+	if body := page(); !strings.Contains(body, ">Enabled<") || !strings.Contains(body, ">Test publish<") {
+		t.Fatal("missing configured MQTT controls")
+	}
+	if post("").Code != http.StatusForbidden {
+		t.Fatal("missing CSRF accepted")
+	}
+	if res := post(form); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "Publisher disconnected") {
+		t.Fatal(res.Body.String())
+	}
+	previous := a.mqttHealth
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.mqttClient = unacknowledgedClient{onPublish: cancel}
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/ui/mqtt-health", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(cookie)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if ctx.Err() == nil || a.mqttHealth != previous {
+		t.Fatal("cancellation during publish must preserve the last completed check")
+	}
+	a.mqttClient = unacknowledgedClient{}
+	if res := post(form); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "not acknowledged") {
+		t.Fatal(res.Body.String())
+	}
+	if body := page(); !strings.Contains(body, "not acknowledged") || !strings.Contains(body, "Last checked:") {
+		t.Fatal("test result lost on reload")
+	}
+}
 
 func (a *App) mqttSnapshot(ctx context.Context) (map[string]any, error) {
 	return a.collectMQTT(ctx, &mqttWindow{})

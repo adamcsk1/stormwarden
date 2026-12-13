@@ -18,6 +18,8 @@ Use an explicit port. `ssl://` verifies the broker certificate and hostname usin
 
 The default prefix is `stormwarden`. Use a distinct prefix for each installation sharing a broker. The prefix also determines the publisher's client ID.
 
+Under **Settings → Connections → MQTT telemetry**, **Enabled** means a broker is configured. Select **Test publish** to send a non-retained QoS 1 message to `<prefix>/diagnostics/test` using the active publisher connection. The result and time of the last test appear in the card. Success means the broker acknowledged the publish; it does not confirm delivery to a subscriber.
+
 ## Discover and read
 
 Subscribe to `<prefix>/inventory`. Its retained JSON lists the current `state_topics` and `event_topics` relative to the prefix, and maps plugin instance IDs to their capabilities. Consumers should discover IDs from this inventory and ignore additional fields they do not recognize. Topic names do not depend on device display names. TCP and asset IDs are the first 20 lowercase hexadecimal digits of SHA-256 of their configured UTF-8 name; changing that name creates a new ID.
