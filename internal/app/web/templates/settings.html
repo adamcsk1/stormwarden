@@ -4,6 +4,7 @@
   <h2 id="connections-title">Connections</h2>
   {{range .PluginHealth}}{{template "plugin-health.html" .}}{{end}}
   {{template "smtp-health.html" .SMTPHealth}}
+  {{if .Digest}}{{template "digest-settings.html" .}}{{end}}
 
   {{if .Net}}
   <section id="network-info" class="settings-card" aria-labelledby="network-info-heading">
@@ -24,6 +25,26 @@
   {{template "maintenance-actions.html" .}}
   </section>
 </div>
+{{end}}
+
+{{define "digest-settings.html"}}
+  <section id="digest-settings" class="settings-card" aria-labelledby="digest-heading">
+    <h3 id="digest-heading">Email digests</h3>
+    {{if .DigestSaved}}<p class="alert success" role="status">Digest frequency saved.</p>{{end}}
+    <form method="post" action="{{base}}/ui/settings/digests" data-region="#digest-settings" data-replace>
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <label>Digest frequency
+        <select name="cadence" aria-describedby="digest-schedule">
+          <option value="both" {{if eq .Digest "both"}}selected{{end}}>Weekly and monthly</option>
+          <option value="weekly" {{if eq .Digest "weekly"}}selected{{end}}>Weekly</option>
+          <option value="monthly" {{if eq .Digest "monthly"}}selected{{end}}>Monthly</option>
+          <option value="off" {{if eq .Digest "off"}}selected{{end}}>Off</option>
+        </select>
+      </label>
+      <small id="digest-schedule" class="muted">Weekly on Mondays and monthly on the first, at 08:00 in the configured time zone. Uses the same recipients as incident alerts.</small>
+      <button type="submit" class="primary">Save digest frequency</button>
+    </form>
+  </section>
 {{end}}
 
 {{define "probe-settings.html"}}

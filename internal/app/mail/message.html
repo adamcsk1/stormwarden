@@ -12,11 +12,25 @@
         </table>
       </td></tr>
       <tr><td style="padding-top:20px"><h1 style="margin:0;font-size:21px;line-height:1.35;color:#e9f4ef;overflow-wrap:anywhere;word-break:break-word">{{.Title}}</h1></td></tr>
-      {{range $index, $section := .Sections}}
+      {{with .Digest}}
+      <tr><td style="padding:6px 0;color:#bdcec7;font-size:14px">{{.Period}}</td></tr>
+      <tr><td style="padding:4px 0 16px;font-weight:bold;color:{{if .Incomplete}}#d4dfda{{else if .NeedsAttention}}#ffd084{{else}}#a0e9c9{{end}}">{{.Status}}</td></tr>
+      <tr><td><table role="presentation" width="100%" cellpadding="0" cellspacing="2" style="table-layout:fixed"><tr>
+        {{range .Metrics}}<td valign="top" bgcolor="#15352a" style="padding:12px 6px;text-align:center;border-radius:8px">
+          <div aria-hidden="true">{{.Icon}}</div>
+          <strong style="display:block;color:#d4ffeb;font-size:24px;line-height:1.2">{{.Value}}</strong>
+          <div style="font-size:13px;color:#c3dfd1">{{.Label}}</div>
+        </td>{{end}}
+      </tr></table></td></tr>
+      {{if .Details}}<tr><td style="padding:18px 0 4px"><h2 style="margin:0;font-size:17px">What happened</h2></td></tr>{{end}}
+      {{range .Details}}<tr><td style="padding:9px 0;border-top:1px solid #27443b">
+        <strong>{{.Icon}} {{.Title}}</strong><div style="margin-top:3px;color:#c3d3cc;font-size:14px">{{.Description}}</div>
+      </td></tr>{{end}}
+      {{else}}{{range $index, $section := .Sections}}
       <tr><td style="padding:12px 0;{{if $index}}border-top:1px solid #27443b;{{end}}overflow-wrap:anywhere;word-break:break-word">
         <p style="margin:0;font-size:{{if $index}}15{{else}}13{{end}}px;line-height:1.5;color:{{if $index}}#e9f4ef{{else}}#90aaa0{{end}}">{{range $section}}{{.}}<br>{{end}}</p>
       </td></tr>
-      {{end}}
+      {{end}}{{end}}
       <tr><td style="padding-top:12px;border-top:1px solid #27443b;color:#90aaa0;font-size:12px;line-height:1.5">Sent by your Stormwarden instance. Measurements describe observed conditions, not proof of their cause.</td></tr>
     </table>
   </td></tr></table>

@@ -135,6 +135,7 @@ func (a *App) routes() http.Handler {
 	mux.Handle("POST /ui/annotations", a.requireAuth(http.HandlerFunc(a.createAnnotation)))
 	mux.Handle("GET /ui/settings", a.requireAuth(http.HandlerFunc(a.settingsFragment)))
 	mux.Handle("POST /ui/settings", a.requireAuth(http.HandlerFunc(a.saveSettings)))
+	mux.Handle("POST /ui/settings/digests", a.requireAuth(http.HandlerFunc(a.saveDigestSettings)))
 	mux.Handle("POST /ui/modem-recovery", a.requireAuth(http.HandlerFunc(a.saveModemRecovery)))
 	mux.Handle("GET /ui/modem-recovery", a.requireAuth(http.HandlerFunc(a.modemRecoveryFragment)))
 	mux.Handle("POST /ui/clear-data", a.requireAuth(http.HandlerFunc(a.clearData)))
@@ -778,7 +779,41 @@ func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, templateNam
 		cards = append(cards, dns)
 	}
 	cards = append(cards, a.radioHealthView(s.CSRF))
-	a.render(w, templateName, map[string]any{"Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
+	var digest string
+	if a.cfg.smtpEnabled() && templateName == "settings.html" {
+		var err error
+		digest, err = setting(r.Context(), a.db, "mail_digest")
+		if err != nil {
+			http.Error(w, "digest settings unavailable", http.StatusInternalServerError)
+			return
+		}
+	}
+	a.render(w, templateName, map[string]any{"Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Digest": digest, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
+}
+
+func (a *App) saveDigestSettings(w http.ResponseWriter, r *http.Request) {
+	if !a.cfg.smtpEnabled() {
+		http.NotFound(w, r)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	if err := r.ParseForm(); err != nil || !a.validCSRF(r) {
+		http.Error(w, "invalid request", http.StatusForbidden)
+		return
+	}
+	mode := r.PostForm.Get("cadence")
+	switch mode {
+	case "off", "weekly", "monthly", "both":
+	default:
+		http.Error(w, "invalid digest frequency", http.StatusBadRequest)
+		return
+	}
+	if err := setSetting(r.Context(), a.db, "mail_digest", mode); err != nil {
+		http.Error(w, "could not save digest settings", http.StatusInternalServerError)
+		return
+	}
+	s := r.Context().Value(sessionContextKey).(session)
+	a.render(w, "digest-settings.html", map[string]any{"Digest": mode, "CSRF": s.CSRF, "DigestSaved": true})
 }
 
 func (a *App) clearData(w http.ResponseWriter, r *http.Request) {

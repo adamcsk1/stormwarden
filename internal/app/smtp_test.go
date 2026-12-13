@@ -452,6 +452,48 @@ func TestSMTPHealthRequiresCSRF(t *testing.T) {
 	}
 }
 
+func TestDigestSettings(t *testing.T) {
+	a := newTestApp(t)
+	h := a.Handler()
+	cookie := login(t, a)
+	s, _ := a.sessions.get(cookie.Value)
+	post := func(mode, csrf string) int {
+		form := url.Values{"cadence": {mode}, "csrf": {csrf}}
+		return sessionRequest(h, "POST", "/ui/settings/digests", form.Encode(), cookie).Code
+	}
+	page := func() string {
+		t.Helper()
+		w := sessionRequest(h, "GET", "/ui/settings", "", cookie)
+		if w.Code != http.StatusOK {
+			t.Fatal(w.Code)
+		}
+		return w.Body.String()
+	}
+	if strings.Contains(page(), `id="digest-settings"`) || post("off", s.CSRF) != http.StatusNotFound {
+		t.Fatal("digest settings exposed without SMTP")
+	}
+	a.cfg.SMTPHost, a.cfg.SMTPTo = "smtp.example", "ops@example"
+	if !strings.Contains(page(), `value="both" selected`) {
+		t.Fatal("both digests should default on")
+	}
+	if post("off", "") != http.StatusForbidden || post("daily", s.CSRF) != http.StatusBadRequest {
+		t.Fatal("accepted invalid request")
+	}
+	for _, mode := range []string{"weekly", "monthly", "both", "off"} {
+		if post(mode, s.CSRF) != http.StatusOK || !strings.Contains(page(), `value="`+mode+`" selected`) {
+			t.Fatal("did not save", mode)
+		}
+	}
+	if err := migrate(a.db); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(page(), `value="off" selected`) {
+		t.Fatal("startup reset saved preference")
+	}
+	a.sendMail = func(subject, body string) error { t.Fatal("disabled digest sent"); return nil }
+	a.sendDigests(context.Background(), time.Date(2027, 11, 1, 8, 0, 0, 0, time.UTC))
+}
+
 func TestSMTPHealthSendAndRedact(t *testing.T) {
 	a := newTestApp(t)
 	ctx := context.Background()
@@ -500,7 +542,7 @@ func TestRedactSMTPErr(t *testing.T) {
 }
 
 func TestFormatSMTPMessageStripsHeaders(t *testing.T) {
-	raw, err := formatSMTPMessage("a@x", "b@x", "sub\r\nX-Inject: 1", "body")
+	raw, err := formatSMTPMessage("a@x", "b@x", "sub\r\nX-Inject: 1", "body", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
