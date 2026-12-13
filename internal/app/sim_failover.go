@@ -69,7 +69,7 @@ func (a *App) reconcileSIMConfiguration() error {
 		bindings[id] = d.simBinding()
 	}
 	raw, _ := json.Marshal(bindings)
-	_, err := a.db.Exec(`UPDATE sim_switches SET outcome_code='configuration_changed',outcome='Unconfirmed: router configuration changed',finished=?,mail=? WHERE finished=0 AND
+	_, err := a.db.Exec(`UPDATE sim_switches SET outcome_code='configuration_changed',outcome='Unconfirmed: router configuration changed',finished=?,mail=(? AND (SELECT sim FROM email_preferences WHERE id=1)) WHERE finished=0 AND
 		(NOT EXISTS(SELECT 1 FROM json_each(?) WHERE key=source AND value=binding) OR (kind NOT IN ('Manual','Manual default') AND binding<>?))`, time.Now().Unix(), a.cfg.smtpEnabled(), string(raw), binding)
 	return err
 }
@@ -197,7 +197,7 @@ func (a *App) finishSIM(ctx context.Context, id int64, code, outcome string, now
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE sim_switches SET finished=?,outcome_code=?,outcome=?,mail=? WHERE id=? AND finished=0`, now.Unix(), code, outcome, a.cfg.smtpEnabled(), id); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE sim_switches SET finished=?,outcome_code=?,outcome=?,mail=(? AND (SELECT sim FROM email_preferences WHERE id=1)) WHERE id=? AND finished=0`, now.Unix(), code, outcome, a.cfg.smtpEnabled(), id); err != nil {
 		return err
 	}
 	// A successful return to main re-arms outage monitoring immediately. Failed writes consume cooldown.

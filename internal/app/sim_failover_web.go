@@ -146,15 +146,14 @@ func (a *App) simHistory(w http.ResponseWriter, r *http.Request) {
 func (e simEvent) Time() string { return time.Unix(e.Started, 0).UTC().Format(time.RFC3339) }
 
 func (a *App) sendSIMMail(ctx context.Context, now time.Time) {
-	e, err := scanSIMEvent(a.db.QueryRowContext(ctx, `SELECT `+simEventCols+` FROM sim_switches WHERE mail=1 AND last_mail<=? ORDER BY id LIMIT 1`, now.Unix()-int64(mailRetrySecs)))
+	e, err := scanSIMEvent(a.db.QueryRowContext(ctx, `UPDATE sim_switches SET last_mail=?
+WHERE id=(SELECT id FROM sim_switches WHERE mail=1 AND last_mail<=? ORDER BY id LIMIT 1)
+RETURNING `+simEventCols, now.Unix(), now.Unix()-int64(mailRetrySecs)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return
 	}
 	if err != nil {
-		a.logger.Error("SIM notification lookup failed")
-		return
-	}
-	if _, err = a.db.ExecContext(ctx, `UPDATE sim_switches SET last_mail=? WHERE id=?`, now.Unix(), e.ID); err != nil {
+		a.logger.Error("SIM notification claim failed", "error", err)
 		return
 	}
 	body := fmt.Sprintf("%s · %s\nEvent time: %s\nSIM %s to SIM %s\nReason: %s\nOutcome: %s", a.deviceName(e.Source), e.Kind, e.Time(), e.Previous, e.Target, e.Reason, e.Outcome)

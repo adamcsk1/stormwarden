@@ -65,6 +65,7 @@ type App struct {
 	baseMu             sync.Mutex
 	baseline           *Baseline
 	mailMu             sync.Mutex
+	incidentMailMu     sync.Mutex
 	sendMail           func(subject, body string) error
 	smtpHealthMu       sync.RWMutex
 	smtpHealth         healthCheckStatus

@@ -781,16 +781,56 @@ func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, templateNam
 		cards = append(cards, dns)
 	}
 	cards = append(cards, a.radioHealthView(s.CSRF))
-	var digest string
+	var mail emailPreferences
 	if a.cfg.smtpEnabled() && templateName == "settings.html" {
-		var err error
-		digest, err = setting(r.Context(), a.db, "mail_digest")
-		if err != nil {
-			http.Error(w, "digest settings unavailable", http.StatusInternalServerError)
+		if err := a.loadEmailPreferences(r.Context(), &mail); err != nil {
+			http.Error(w, "email settings unavailable", http.StatusInternalServerError)
 			return
 		}
 	}
-	a.render(w, templateName, map[string]any{"Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Digest": digest, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "MQTTHealth": a.mqttHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
+	a.render(w, templateName, map[string]any{"Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Mail": mail, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "MQTTHealth": a.mqttHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
+}
+
+type emailPreferences struct {
+	Digest                   string
+	Incidents, Recovery, SIM bool
+}
+
+func (a *App) loadEmailPreferences(ctx context.Context, p *emailPreferences) error {
+	return a.db.QueryRowContext(ctx, `SELECT value,incidents,recovery,sim FROM settings,email_preferences WHERE key='mail_digest' AND id=1`).Scan(&p.Digest, &p.Incidents, &p.Recovery, &p.SIM)
+}
+
+func (a *App) saveEmailPreferences(ctx context.Context, p emailPreferences) error {
+	// A running incident send must finish updating its cadence before we clear it.
+	a.incidentMailMu.Lock()
+	defer a.incidentMailMu.Unlock()
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE email_preferences SET incidents=?, recovery=?, sim=? WHERE id=1`, p.Incidents, p.Recovery, p.SIM); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE settings SET value=? WHERE key='mail_digest'`, p.Digest); err != nil {
+		return err
+	}
+	if !p.Incidents {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key=?`, mailCadenceKey); err != nil {
+			return err
+		}
+	}
+	if !p.Recovery {
+		if _, err := tx.ExecContext(ctx, `UPDATE modem_recovery_attempts SET mail_suppressed=1 WHERE outcome<>'' AND mailed_at='' AND mail_suppressed=0`); err != nil {
+			return err
+		}
+	}
+	if !p.SIM {
+		if _, err := tx.ExecContext(ctx, `UPDATE sim_switches SET mail=0 WHERE mail=1`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (a *App) saveDigestSettings(w http.ResponseWriter, r *http.Request) {
@@ -810,12 +850,23 @@ func (a *App) saveDigestSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid digest frequency", http.StatusBadRequest)
 		return
 	}
-	if err := setSetting(r.Context(), a.db, "mail_digest", mode); err != nil {
-		http.Error(w, "could not save digest settings", http.StatusInternalServerError)
+	p := emailPreferences{Digest: mode, Incidents: r.PostForm.Has("incidents"), Recovery: r.PostForm.Has("recovery"), SIM: r.PostForm.Has("sim")}
+	var err error
+	if r.PostForm.Has("email_preferences") {
+		err = a.saveEmailPreferences(r.Context(), p)
+	} else {
+		// An already-open digest-only form must not disable the new checkboxes.
+		err = setSetting(r.Context(), a.db, "mail_digest", mode)
+		if err == nil {
+			err = a.loadEmailPreferences(r.Context(), &p)
+		}
+	}
+	if err != nil {
+		http.Error(w, "could not save email preferences", http.StatusInternalServerError)
 		return
 	}
 	s := r.Context().Value(sessionContextKey).(session)
-	a.render(w, "digest-settings.html", map[string]any{"Digest": mode, "CSRF": s.CSRF, "DigestSaved": true})
+	a.render(w, "digest-settings.html", map[string]any{"Mail": p, "CSRF": s.CSRF, "DigestSaved": true})
 }
 
 func (a *App) clearData(w http.ResponseWriter, r *http.Request) {
