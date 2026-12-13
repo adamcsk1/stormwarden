@@ -2,8 +2,8 @@
 {{if not .Configured}}<p class="muted">Device not configured.</p>{{else if not .Sample}}<p class="muted">No radio samples recorded yet.</p>{{else}}
 <p class="radio-summary"><strong>Observed carriers: {{.Sample.CarrierNetwork}}</strong>{{if .Grade}} <span class="badge {{.GradeSeverity}}">{{.Grade}}</span>{{end}}</p>
 {{if .Sample.NetworkType}}<p class="muted">Router-reported mode: {{.Sample.NetworkType}}</p>{{end}}
-<p>{{.Sample.Operator}}{{if .Sample.Band}} / {{.Sample.Band}}{{end}}</p>
-<dl class="radio-values"><div><dt>RSRP</dt><dd>{{.RSRP}}</dd></div><div><dt>SINR</dt><dd>{{.SINR}}</dd></div></dl>
+<p>{{.Sample.Operator}}{{if .Sample.Band}} / {{.Sample.Band}}{{end}}{{template "radio-carriers.html" .Sample}}</p>
+<dl class="radio-values"><div><dt>RSRP</dt><dd>{{.RSRP}}</dd></div><div><dt>SINR</dt><dd>{{.SINR}}</dd></div>{{if .RSCP}}<div><dt>RSCP</dt><dd>{{.RSCP}}</dd></div>{{end}}{{if .EcIo}}<div><dt>Ec/Io</dt><dd>{{.EcIo}}</dd></div>{{end}}</dl>
 <p>{{template "sample-time.html" .Sample.CreatedAt}}</p>
 {{if .Stale}}<p class="badge warning">Radio sample stale</p>{{end}}
 {{end}}

@@ -87,27 +87,27 @@ def correlate(api, args, result):
                 if not isinstance(reply, dict):
                     raise ValueError("invalid query reply")
                 seconds = reply.get("time")
-                if seconds is None:
-                    seconds = 0
-                if type(seconds) not in (int, float) or seconds < 0:
-                    raise ValueError("invalid reply time")
-                milliseconds = seconds * 1000.0
-                if not math.isfinite(milliseconds):
-                    raise ValueError("invalid reply time")
+                if seconds is not None:
+                    if type(seconds) not in (int, float) or seconds < 0:
+                        raise ValueError("invalid reply time")
+                    milliseconds = seconds * 1000.0
+                    if not math.isfinite(milliseconds):
+                        raise ValueError("invalid reply time")
+                    result["reply_time"] = milliseconds
                 result.update(
                     query="observed",
                     status=query_text(row.get("status")),
                     upstream=query_text(row.get("upstream")),
                     reply=query_text(reply.get("type")),
-                    reply_time=milliseconds,
                 )
                 break
         else:
             result["query"] = "not_observed"
+    except APIError as err:
+        result.update(failure="queries", http_status=err.status)
     except (
         OSError,
         http.client.HTTPException,
-        APIError,
         ValueError,
         TypeError,
         KeyError,
@@ -153,7 +153,7 @@ def run(capability):
         if capability == "check_dns_health":
             stage = "health"
             ftl = api.read("/info/ftl")["ftl"]
-            result.update(pid=ftl["pid"], uptime_ms=ftl.get("uptime", 0))
+            result.update(pid=ftl["pid"], uptime_ms=ftl.get("uptime"))
         else:
             stage = "messages"
             correlate(api, envelope["arguments"], result)
@@ -161,15 +161,22 @@ def run(capability):
         result.update(failure=stage, http_status=err.status)
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError):
         result["failure"] = stage
+        result.pop("http_status", None)
     finally:
         if api.sid:
             result["cleanup_uncertain"] = True
+            logout_status = None
             try:
-                status, _ = api.request("DELETE", "/auth", limit=4096)
-                result["cleanup_uncertain"] = not (200 <= status < 300 or status == 404)
+                logout_status, _ = api.request("DELETE", "/auth", limit=4096)
+                result["cleanup_uncertain"] = not (
+                    200 <= logout_status < 300 or logout_status == 404
+                )
             except (OSError, http.client.HTTPException, ValueError):
                 pass
             if result["cleanup_uncertain"]:
                 result["failure"] = "logout"
-                result.pop("http_status", None)
+                if logout_status is None:
+                    result.pop("http_status", None)
+                else:
+                    result["http_status"] = logout_status
     print(json.dumps({"result": result}, allow_nan=False))

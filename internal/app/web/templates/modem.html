@@ -3,6 +3,8 @@
 <article class="dns-path"><span>RSRQ</span><strong>{{.RSRQ}}</strong></article>
 <article class="dns-path"><span>SINR</span><strong>{{.SINR}}</strong><small>24h {{.MinSINR}} … {{.MaxSINR}}</small></article>
 <article class="dns-path"><span>RSSI</span><strong>{{.RSSI}}</strong></article>
+{{if .RSCP}}<article class="dns-path"><span>RSCP</span><strong>{{.RSCP}}</strong></article>{{end}}
+{{if .EcIo}}<article class="dns-path"><span>Ec/Io</span><strong>{{.EcIo}}</strong></article>{{end}}
 </div>
 {{if or .Sample.CellID .Sample.TAC .Sample.LTEPCI .Sample.NRPCI .Sample.EARFCN .Sample.NRARFCN .Sample.MCC .Sample.MNC}}<details><summary>Cell info and frequencies</summary><div class="dns-path-grid cell-info-grid">
 {{if .Sample.CellID}}<article class="dns-path"><span>Cell ID</span><strong>{{.Sample.CellID}}</strong></article>{{end}}
@@ -12,5 +14,6 @@
 {{if .Sample.MCC}}<article class="dns-path"><span>Mobile country code</span><strong>{{.Sample.MCC}}</strong></article>{{end}}
 {{if .Sample.MNC}}<article class="dns-path"><span>Mobile network code</span><strong>{{.Sample.MNC}}</strong></article>{{end}}
 </div></details>{{end}}
-<p class="muted layer-net">{{if .Grade}}<span class="badge {{.GradeSeverity}}">{{.Grade}}</span> {{end}}{{if .Stale}}<span class="badge warning">stale</span> {{end}}Observed carriers: {{.Sample.CarrierNetwork}}{{if .Sample.Operator}} · {{.Sample.Operator}}{{end}}{{if .Sample.Band}} · band {{.Sample.Band}}{{end}}{{if gt .Sample.CACount 0}} · CA {{.Sample.CACount}}{{if .Sample.CABands}} ({{.Sample.CABands}}){{end}}{{end}} · {{template "sample-time.html" .Sample.CreatedAt}} · {{.Samples24}} samples/24h</p>
+<p class="muted layer-net">{{if .Grade}}<span class="badge {{.GradeSeverity}}">{{.Grade}}</span> {{end}}{{if .Stale}}<span class="badge warning">stale</span> {{end}}Observed carriers: {{.Sample.CarrierNetwork}}{{if .Sample.Operator}} · {{.Sample.Operator}}{{end}}{{if .Sample.Band}} · band {{.Sample.Band}}{{end}}{{template "radio-carriers.html" .Sample}} · {{template "sample-time.html" .Sample.CreatedAt}} · {{.Samples24}} samples/24h</p>
 {{if .Sample.NetworkType}}<p class="muted">Router-reported mode: {{.Sample.NetworkType}}</p>{{end}}{{end}}{{end}}
+{{define "radio-carriers.html"}}{{with .ReportedCACount}} · CA {{.}}{{end}}{{if and .CABands (ne .CABands .Band)}} · bands {{.CABands}}{{end}}{{end}}

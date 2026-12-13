@@ -23,7 +23,7 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func newTestApp(t *testing.T) *App {
+func newTestApp(t testing.TB) *App {
 	t.Helper()
 	dir := t.TempDir()
 	a, err := New(Config{Password: "correct-password", DataPath: filepath.Join(dir, "test.db"), ExportDir: filepath.Join(dir, "exports"), LocalDNSAddr: "192.0.2.1:53", PublicDNS: "1.1.1.1:53", HTTPURL: "https://example.test", TransferURL: "https://example.test/file", HTTPExpectedStatus: 204, Timezone: time.UTC}, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -63,28 +63,33 @@ func TestTrafficProfiles(t *testing.T) {
 
 func TestDNSResponseValidation(t *testing.T) {
 	query := dnsQuery(42, "example.com")
-	if err := validateDNSResponse(query, query, 42); err == nil {
+	if details, err := validateDNSResponse(query, query, 42); err == nil || details != nil {
 		t.Fatal("query echo accepted as response")
 	}
 	empty := append([]byte(nil), query...)
 	empty[2], empty[3] = 0x81, 0x80
-	if err := validateDNSResponse(empty, query, 42); err == nil {
+	if _, err := validateDNSResponse(empty, query, 42); err == nil {
 		t.Fatal("zero-answer response accepted")
 	}
 	nxdomain := negativeDNSResponse(t, query, dnsmessage.RCodeNameError)
-	if err := validateDNSResponse(nxdomain, query, 42); err != nil {
+	for _, invalid := range [][]byte{nxdomain[:8], negativeDNSResponse(t, dnsQuery(41, "example.com"), dnsmessage.RCodeServerFailure), negativeDNSResponse(t, dnsQuery(42, "other.example"), dnsmessage.RCodeRefused)} {
+		if details, err := validateDNSResponse(invalid, query, 42); err == nil || details != nil {
+			t.Fatal("unmatched or malformed response produced details", details, err)
+		}
+	}
+	if _, err := validateDNSResponse(nxdomain, query, 42); err != nil {
 		t.Fatalf("valid NXDOMAIN rejected: %v", err)
 	}
 	var request dnsmessage.Message
 	_ = request.Unpack(query)
 	referral := dnsmessage.Message{Header: dnsmessage.Header{ID: 42, Response: true, RecursionAvailable: true}, Questions: request.Questions, Authorities: []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: request.Questions[0].Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: [4]byte{1, 2, 3, 4}}}}}
 	referralBytes, _ := referral.Pack()
-	if err := validateDNSResponse(referralBytes, query, 42); err == nil {
+	if _, err := validateDNSResponse(referralBytes, query, 42); err == nil {
 		t.Fatal("referral accepted as negative answer")
 	}
 	valid := append(empty, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4)
 	binary.BigEndian.PutUint16(valid[6:8], 1)
-	if err := validateDNSResponse(valid, query, 42); err != nil {
+	if _, err := validateDNSResponse(valid, query, 42); err != nil {
 		t.Fatalf("valid response rejected: %v", err)
 	}
 }
@@ -249,10 +254,10 @@ func TestSlowTransferRemainsSuccessful(t *testing.T) {
 
 func TestAggregateCriticalAfterConsecutiveFailures(t *testing.T) {
 	a := newTestApp(t)
-	failure := func(target string) Sample {
-		return Sample{ProbeType: "tcp", Target: target, Severity: Error, Message: "failed"}
+	failure := func(kind, target string) Sample {
+		return Sample{ProbeType: kind, Target: target, Severity: Error, Message: "failed"}
 	}
-	samples := []Sample{failure("pihole"), failure("pihole-udp"), failure("public-dns"), failure("direct-doh"), failure("internet-tcp")}
+	samples := []Sample{failure("dns", "pihole"), failure("dns", "pihole-udp"), failure("dns", "public-dns"), failure("doh", "direct-doh"), failure("tcp", "tcp:internet-tcp")}
 	if got := a.aggregateSample(samples); got.Severity != Error {
 		t.Fatalf("first cycle = %s", got.Severity)
 	}
@@ -792,6 +797,14 @@ func TestExportContainsBoundedAIData(t *testing.T) {
 	rsrp := -96.0
 	_ = insertModemSample(context.Background(), a.db, ModemSample{CreatedAt: time.Now(), RSRP: &rsrp, Operator: "Yettel", CellID: "123456", TAC: "4321", LTEPCI: "315", NRPCI: "218", EARFCN: "1850", NRARFCN: "427010", MCC: "999", MNC: "01"})
 	_ = insertModemSample(context.Background(), a.db, ModemSample{CreatedAt: time.Now().Add(-48 * time.Hour), RSRP: &rsrp, Operator: "Old Carrier"})
+	for _, sample := range []ModemSample{
+		{CreatedAt: inside.CreatedAt, CACount: 0, caCountReported: true},
+		{CreatedAt: inside.CreatedAt, CACount: 2},
+	} {
+		if err := insertModemSample(context.Background(), a.db, sample); err != nil {
+			t.Fatal(err)
+		}
+	}
 	_, _ = a.db.Exec(`INSERT INTO incidents(started_at, severity, category, summary, evidence) VALUES (?, 'error', 'outage', 'overlapping', '')`, dbTime(time.Now().Add(-48*time.Hour)))
 	job := exportJob{ID: "test-export", RangeName: "day", From: time.Now().Add(-24 * time.Hour), To: time.Now().Add(time.Minute)}
 	_, _ = a.db.Exec(`INSERT INTO exports(id, created_at, range_name, path, size, status) VALUES (?, ?, 'day', '', 0, 'pending')`, job.ID, dbTime(time.Now()))
@@ -835,9 +848,22 @@ func TestExportContainsBoundedAIData(t *testing.T) {
 			if strings.Contains(string(data), "Old Carrier") {
 				t.Fatal("modem export ignored time bounds")
 			}
+			lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+			if len(lines) != 3 {
+				t.Fatalf("expected 3 modem records, got %d", len(lines))
+			}
 			var sample map[string]any
-			if err := json.Unmarshal(data, &sample); err != nil || sample["operator"] != "Yettel" || sample["created_at"] == nil || sample["rsrp"] == nil || sample["cell_id"] != "123456" || sample["tac"] != "4321" || sample["lte_pci"] != "315" || sample["nr_pci"] != "218" || sample["earfcn"] != "1850" || sample["nr_arfcn"] != "427010" || sample["mcc"] != "999" || sample["mnc"] != "01" {
+			if err := json.Unmarshal(lines[0], &sample); err != nil || sample["operator"] != "Yettel" || sample["created_at"] == nil || sample["rsrp"] == nil || sample["cell_id"] != "123456" || sample["tac"] != "4321" || sample["lte_pci"] != "315" || sample["nr_pci"] != "218" || sample["earfcn"] != "1850" || sample["nr_arfcn"] != "427010" || sample["mcc"] != "999" || sample["mnc"] != "01" {
 				t.Fatalf("modem export=%s err=%v", data, err)
+			}
+			for i, want := range []struct {
+				count    float64
+				reported bool
+			}{{0, false}, {0, true}, {2, false}} {
+				var record map[string]any
+				if err := json.Unmarshal(lines[i], &record); err != nil || record["ca_count"] != want.count || record["ca_count_reported"] != want.reported {
+					t.Fatalf("unexpected count or provenance in %s: %v", lines[i], err)
+				}
 			}
 		}
 	}

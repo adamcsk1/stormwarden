@@ -333,28 +333,45 @@ func (a *App) summaryFragment(w http.ResponseWriter, r *http.Request) {
 	a.render(w, "summary.html", summary)
 }
 
-func (a *App) dashboardSummary(ctx context.Context) (DashboardSummary, error) {
+func (a *App) windowSummary(ctx context.Context) (DashboardSummary, int, error) {
 	s := DashboardSummary{Severity: Info, Status: "Collecting data", Availability24: 100}
 	cutoff := dbTime(time.Now().Add(-24 * time.Hour))
 	var total, successful int
 	err := a.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success),0)
 FROM samples WHERE probe_type='aggregate' AND created_at >= ?`, cutoff).Scan(&total, &successful)
 	if err != nil {
-		return s, err
+		return s, 0, err
 	}
 	if total > 0 {
 		s.Availability24 = float64(successful) * 100 / float64(total)
 	}
 	err = a.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(severity='warning'),0), COALESCE(SUM(severity='error'),0), COALESCE(SUM(severity='critical'),0)
 FROM incidents WHERE started_at>=? OR ended_at IS NULL OR ended_at>=?`, cutoff, cutoff).Scan(&s.Warnings24, &s.Errors24, &s.Critical24)
+	return s, total, err
+}
+
+func (a *App) latestNetwork(ctx context.Context, s *DashboardSummary) error {
+	var last string
+	var severity Severity
+	if err := a.db.QueryRowContext(ctx, `SELECT created_at, severity FROM samples WHERE probe_type='aggregate' ORDER BY created_at DESC,id DESC LIMIT 1`).Scan(&last, &severity); err == nil {
+		s.LastSampleAt, err = parseDBTime(last)
+		if err != nil {
+			return err
+		}
+		s.Severity, s.Status = severity, "Internet healthy"
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return nil
+}
+
+func (a *App) dashboardSummary(ctx context.Context) (DashboardSummary, error) {
+	s, _, err := a.windowSummary(ctx)
 	if err != nil {
 		return s, err
 	}
-	var last string
-	var severity Severity
-	if err := a.db.QueryRowContext(ctx, `SELECT created_at, severity FROM samples WHERE probe_type='aggregate' ORDER BY id DESC LIMIT 1`).Scan(&last, &severity); err == nil {
-		s.LastSampleAt, _ = parseDBTime(last)
-		s.Severity, s.Status = severity, "Internet healthy"
+	if err := a.latestNetwork(ctx, &s); err != nil {
+		return s, err
 	}
 	s.ActiveIncident, err = activeIncident(ctx, a.db)
 	if s.ActiveIncident != nil {
@@ -680,6 +697,12 @@ func (a *App) writeModem(w http.ResponseWriter, r *http.Request, fetchErr string
 		view["RSRP"] = radioText(sample.RSRP, "dBm", 0)
 		view["RSRQ"] = radioText(sample.RSRQ, "dB", 0)
 		view["SINR"] = radioText(sample.SINR, "dB", 1)
+		if sample.RSCP != nil {
+			view["RSCP"] = radioText(sample.RSCP, "dBm", 0)
+		}
+		if sample.EcIo != nil {
+			view["EcIo"] = radioText(sample.EcIo, "dB", 1)
+		}
 		view["MinRSRP"] = nullRadio(stats.MinRSRP, "dBm", 0)
 		view["MaxRSRP"] = nullRadio(stats.MaxRSRP, "dBm", 0)
 		view["MinSINR"] = nullRadio(stats.MinSINR, "dB", 1)

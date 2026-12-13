@@ -45,8 +45,9 @@ type extracted struct {
 func extract(s Snapshot) extracted {
 	e := extracted{byTarget: map[string]Sample{}, bursts: map[string]Sample{}, baseline: s.Baseline}
 	for _, sample := range s.Samples {
-		e.byTarget[sample.Target] = sample
 		switch sample.ProbeType {
+		case "dns", "doh":
+			e.byTarget[sample.Target] = sample
 		case "tcp":
 			e.tcp = append(e.tcp, sample)
 		case "http":

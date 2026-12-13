@@ -23,7 +23,7 @@ type deviceDiagnostic struct {
 	ElapsedMS   float64   `json:"elapsed_ms"`
 	LockWaitMS  float64   `json:"lock_wait_ms"`
 	TimeoutMS   float64   `json:"timeout_ms"`
-	Reused      bool      `json:"connection_reused"`
+	Reused      *bool     `json:"connection_reused,omitempty"`
 	TCPMS       *float64  `json:"tcp_ms,omitempty"`
 	TLSMS       *float64  `json:"tls_ms,omitempty"`
 	FirstByteMS *float64  `json:"first_byte_ms,omitempty"`

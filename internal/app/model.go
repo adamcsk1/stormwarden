@@ -15,6 +15,7 @@ const (
 )
 
 type Sample struct {
+	details         *probeDetails
 	ID              int64     `json:"id"`
 	CreatedAt       time.Time `json:"created_at"`
 	ProbeType       string    `json:"probe_type"`
@@ -38,6 +39,15 @@ type Sample struct {
 	dnsQueryAt      time.Time
 	incidentContext string
 	diagnosis       *Diagnosis
+}
+
+type probeDetails struct {
+	RTTMeasured    *bool      `json:"rtt_measured,omitempty"`
+	BodyRead       bool       `json:"body_read,omitempty"`
+	JitterMeasured bool       `json:"jitter_measured,omitempty"`
+	DNSRCode       *int       `json:"dns_rcode,omitempty"`
+	AnswerCount    *int       `json:"answer_count,omitempty"`
+	Hops           []traceHop `json:"hops,omitempty"`
 }
 
 const (

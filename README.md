@@ -67,6 +67,9 @@ docker compose up -d --build
 
 Open `http://HOST-IP:8080`.
 
+To publish observations to an MQTT broker, set `MQTT_BROKER` in `.env`.
+See [MQTT telemetry](docs/mqtt.md) for authentication, TLS, discovery, topic schemas, and event delivery.
+
 To serve under a subpath, set `BASE_HREF=/stormwarden/` in `.env`, recreate the
 container, and open `http://HOST-IP:8080/stormwarden/`. The reverse proxy must
 forward the full path unchanged (do not strip `/stormwarden`). Empty or `/`

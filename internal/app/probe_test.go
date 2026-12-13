@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -14,6 +15,68 @@ import (
 )
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func TestDNSFailureDetailsAcrossTransports(t *testing.T) {
+	reply := func(query []byte, code byte) []byte {
+		query[2], query[3] = 0x81, code // matching question, recursion unavailable
+		return query
+	}
+	check := func(sample Sample, code int) {
+		t.Helper()
+		fields := mqttSample(sample, 0)
+		d, ok := fields["details"].(*probeDetails)
+		if fields["success"] != false || !ok || d.DNSRCode == nil || *d.DNSRCode != code || d.AnswerCount == nil || *d.AnswerCount != 0 {
+			t.Fatalf("missing matched failure details: %+v", sample)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	go func() {
+		var query [512]byte
+		if n, peer, err := udp.ReadFrom(query[:]); err == nil && n >= 12 {
+			_, _ = udp.WriteTo(reply(query[:n], 2), peer)
+		}
+	}()
+	check(probeDNS(ctx, "resolver", udp.LocalAddr().String()), 2)
+
+	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	go func() {
+		conn, err := tcp.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var size uint16
+		if binary.Read(conn, binary.BigEndian, &size) != nil || size < 12 {
+			return
+		}
+		query := make([]byte, size)
+		if _, err := io.ReadFull(conn, query); err == nil && binary.Write(conn, binary.BigEndian, size) == nil {
+			_, _ = conn.Write(reply(query, 5))
+		}
+	}()
+	check(probeDNSTCP(ctx, "resolver", tcp.Addr().String()), 5)
+	doh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query, err := io.ReadAll(r.Body)
+		if err != nil || len(query) < 12 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(reply(query, 2))
+	}))
+	defer doh.Close()
+	check(probeDoH(ctx, "direct-doh", doh.URL), 2)
+}
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 

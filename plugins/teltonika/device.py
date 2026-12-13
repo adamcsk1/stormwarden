@@ -305,12 +305,9 @@ def radio(data):
         )
     )
     count = field(data, "ca_count", "scc_count", "ca")
-    record.update(
-        ca_bands="+".join(bands),
-        ca_count=int(count)
-        if count.isdecimal() and 1 <= int(count) <= 16
-        else len(bands),
-    )
+    record["ca_bands"] = "+".join(bands)
+    if count.isdecimal() and 0 <= int(count) <= 16:
+        record["ca_count"] = int(count)
     return record
 
 
@@ -378,7 +375,14 @@ def execute(router, op, args):
             reading = radio(device)
             if any(
                 k in reading
-                for k in ("rssi_dbm", "rsrp_dbm", "rsrq_db", "sinr_db", "rscp_dbm")
+                for k in (
+                    "rssi_dbm",
+                    "rsrp_dbm",
+                    "rsrq_db",
+                    "sinr_db",
+                    "rscp_dbm",
+                    "ecio_db",
+                )
             ):
                 return dict(
                     version=1,

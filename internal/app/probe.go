@@ -317,7 +317,8 @@ func probeDNS(ctx context.Context, target, address string) Sample {
 		return s
 	}
 	s.DurationMS, s.DNSMS = ms(time.Since(started)), ms(time.Since(started))
-	if err := validateDNSResponse(response, query, id); err != nil {
+	s.details, err = validateDNSResponse(response, query, id)
+	if err != nil {
 		s.Severity, s.Message = Error, err.Error()
 		return s
 	}
@@ -345,7 +346,8 @@ func probeDNSTCP(ctx context.Context, target, address string) Sample {
 		s.Severity, s.Message = Error, err.Error()
 		return s
 	}
-	if err := validateDNSResponse(response, query, id); err != nil {
+	s.details, err = validateDNSResponse(response, query, id)
+	if err != nil {
 		s.Severity, s.Message = Error, err.Error()
 		return s
 	}
@@ -428,7 +430,8 @@ func probeDoH(ctx context.Context, target, endpoint string) Sample {
 		s.NetworkResult = networkDNSProtocolError
 		return s
 	}
-	if err := validateDNSResponse(response, query, id); err != nil {
+	s.details, err = validateDNSResponse(response, query, id)
+	if err != nil {
 		s.Severity, s.Message = Error, err.Error()
 		s.NetworkResult = networkDNSProtocolError
 		return s
@@ -478,47 +481,49 @@ func exchangeDNS(ctx context.Context, network, address string, query []byte) ([]
 	return response, err
 }
 
-func validateDNSResponse(response, query []byte, id uint16) error {
+func validateDNSResponse(response, query []byte, id uint16) (*probeDetails, error) {
 	var queryMessage, responseMessage dnsmessage.Message
 	if err := queryMessage.Unpack(query); err != nil {
-		return fmt.Errorf("invalid DNS query: %w", err)
+		return nil, fmt.Errorf("invalid DNS query: %w", err)
 	}
 	if err := responseMessage.Unpack(response); err != nil {
-		return fmt.Errorf("invalid DNS response: %w", err)
+		return nil, fmt.Errorf("invalid DNS response: %w", err)
 	}
 	if !responseMessage.Header.Response || responseMessage.Header.OpCode != 0 {
-		return errors.New("invalid DNS response flags")
+		return nil, errors.New("invalid DNS response flags")
 	}
 	if responseMessage.Header.ID != id {
-		return errors.New("DNS response ID mismatch")
+		return nil, errors.New("DNS response ID mismatch")
 	}
 	if responseMessage.Header.Truncated {
-		return errors.New("DNS response was truncated")
-	}
-	if !responseMessage.Header.RecursionAvailable {
-		return errors.New("DNS recursion unavailable")
+		return nil, errors.New("DNS response was truncated")
 	}
 	if len(queryMessage.Questions) != 1 || len(responseMessage.Questions) != 1 {
-		return errors.New("DNS response question count mismatch")
+		return nil, errors.New("DNS response question count mismatch")
 	}
 	want, got := queryMessage.Questions[0], responseMessage.Questions[0]
 	if want.Name.String() != got.Name.String() || want.Type != got.Type || want.Class != got.Class {
-		return errors.New("DNS response question mismatch")
+		return nil, errors.New("DNS response question mismatch")
 	}
+	rcode, count := int(responseMessage.Header.RCode), len(responseMessage.Answers)
+	details := &probeDetails{DNSRCode: &rcode, AnswerCount: &count}
 	if responseMessage.Header.RCode != dnsmessage.RCodeSuccess && responseMessage.Header.RCode != dnsmessage.RCodeNameError {
-		return fmt.Errorf("DNS response code %d", responseMessage.Header.RCode)
+		return details, fmt.Errorf("DNS response code %d", responseMessage.Header.RCode)
+	}
+	if !responseMessage.Header.RecursionAvailable {
+		return details, errors.New("DNS recursion unavailable")
 	}
 	if len(responseMessage.Answers) > 0 {
-		return nil
+		return details, nil
 	}
 	for _, authority := range responseMessage.Authorities {
 		if authority.Header.Type == dnsmessage.TypeSOA {
 			if _, ok := authority.Body.(*dnsmessage.SOAResource); ok {
-				return nil
+				return details, nil
 			}
 		}
 	}
-	return errors.New("DNS negative response lacks SOA authority")
+	return details, errors.New("DNS negative response lacks SOA authority")
 }
 
 func newDNSQuery() (uint16, string, []byte, error) {
@@ -629,6 +634,7 @@ func probeHTTPStatusResolver(ctx context.Context, probeType, url string, limit i
 		return s
 	}
 	bodyReadStarted := time.Now()
+	s.details = &probeDetails{BodyRead: true}
 	s.Bytes, err = io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
 	s.DurationMS = ms(time.Since(started))
 	bodyDuration := time.Since(bodyReadStarted)

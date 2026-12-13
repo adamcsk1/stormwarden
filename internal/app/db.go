@@ -18,6 +18,9 @@ const dbTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
 func dbTime(value time.Time) string { return value.UTC().Format(dbTimeLayout) }
 
+// Only these MQTT probe streams are identified by both kind and stored target.
+const probeHistoryTarget = `CASE WHEN probe_type IN ('dns','doh','tcp','asset','icmp-burst') THEN target ELSE '' END`
+
 func parseDBTime(value string) (time.Time, error) {
 	if parsed, err := time.Parse(dbTimeLayout, value); err == nil {
 		return parsed, nil
@@ -98,6 +101,7 @@ CREATE TABLE IF NOT EXISTS incidents (
 );
 CREATE INDEX IF NOT EXISTS idx_incidents_started ON incidents(started_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_active_category ON incidents(category) WHERE ended_at IS NULL;
+CREATE TABLE IF NOT EXISTS expired_plugin_streams(source TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(source,kind)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS plugin_records(source TEXT NOT NULL, observed_at TEXT NOT NULL, record_id TEXT, record TEXT NOT NULL, UNIQUE(source,record_id));
 CREATE INDEX IF NOT EXISTS idx_plugin_records_time ON plugin_records(observed_at);
 CREATE TABLE IF NOT EXISTS radio_evidence(source TEXT PRIMARY KEY, observed_at TEXT NOT NULL, counted_at TEXT NOT NULL, poor BOOLEAN NOT NULL, cycles INTEGER NOT NULL, first_evidence TEXT NOT NULL);
@@ -233,6 +237,18 @@ CREATE TABLE IF NOT EXISTS daily_rollups_v2 (
 )`); err != nil {
 		return err
 	}
+	if err := ensureColumn(db, "samples", "probe_details", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "modem_samples", "ca_count_reported", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "plugin_records", "preserves_zero", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "sim_switches", "outcome_code", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	for _, table := range []string{"modem_samples", "modem_recovery_attempts"} {
 		if err := ensureColumn(db, table, "source", "TEXT NOT NULL DEFAULT 'teltonika'"); err != nil {
 			return err
@@ -282,10 +298,34 @@ SELECT CASE WHEN instr(bucket,'.')=0 THEN replace(bucket,'Z','.000000000Z') ELSE
 			return err
 		}
 	}
-	return nil
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS expired_probe_streams(probe_type TEXT NOT NULL,target TEXT NOT NULL,PRIMARY KEY(probe_type,target)) WITHOUT ROWID`); err != nil {
+		return err
+	}
+	result, err := tx.Exec(`INSERT OR IGNORE INTO settings(key,value) VALUES('expired_probe_streams_v1','done')`)
+	if err != nil {
+		return err
+	}
+	created, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if created != 0 {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO expired_probe_streams SELECT DISTINCT probe_type,` + probeHistoryTarget + ` FROM daily_rollups_v2 WHERE samples>0`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-func ensureColumn(db *sql.DB, table, column, definition string) error {
+func ensureColumn(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+	Exec(string, ...any) (sql.Result, error)
+}, table, column, definition string) error {
 	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return err
@@ -387,26 +427,37 @@ func applyPrivacyMigration(db *sql.DB, exportDir string) error {
 }
 
 func insertSample(ctx context.Context, db *sql.DB, s Sample) error {
+	var details string
+	if s.details != nil {
+		raw, err := json.Marshal(s.details)
+		if err != nil {
+			return err
+		}
+		details = string(raw)
+	}
 	_, err := db.ExecContext(ctx, `INSERT INTO samples
-(created_at, probe_type, target, severity, success, duration_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, bytes, mbps, status_code, message, network_result, probe_control, probe_stage)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, dbTime(s.CreatedAt), s.ProbeType,
-		s.Target, s.Severity, s.Success, s.DurationMS, s.DNSMS, s.ConnectMS, s.TLSMS, s.TTFBMS, s.Bytes, s.Mbps, s.StatusCode, s.Message, s.NetworkResult, s.ProbeControl, s.ProbeStage)
+(created_at, probe_type, target, severity, success, duration_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, bytes, mbps, status_code, message, network_result, probe_control, probe_stage, probe_details)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, dbTime(s.CreatedAt), s.ProbeType,
+		s.Target, s.Severity, s.Success, s.DurationMS, s.DNSMS, s.ConnectMS, s.TLSMS, s.TTFBMS, s.Bytes, s.Mbps, s.StatusCode, s.Message, s.NetworkResult, s.ProbeControl, s.ProbeStage, details)
 	return err
 }
 
 func scanSample(rows interface{ Scan(...any) error }) (Sample, error) {
 	var s Sample
-	var created string
+	var created, details string
 	err := rows.Scan(&s.ID, &created, &s.ProbeType, &s.Target, &s.Severity, &s.Success, &s.DurationMS,
-		&s.DNSMS, &s.ConnectMS, &s.TLSMS, &s.TTFBMS, &s.Bytes, &s.Mbps, &s.StatusCode, &s.Message, &s.NetworkResult, &s.ProbeControl, &s.ProbeStage)
+		&s.DNSMS, &s.ConnectMS, &s.TLSMS, &s.TTFBMS, &s.Bytes, &s.Mbps, &s.StatusCode, &s.Message, &s.NetworkResult, &s.ProbeControl, &s.ProbeStage, &details)
 	if err != nil {
 		return s, err
 	}
 	s.CreatedAt, err = parseDBTime(created)
+	if err == nil && details != "" {
+		err = json.Unmarshal([]byte(details), &s.details)
+	}
 	return s, err
 }
 
-const sampleColumns = `id, created_at, probe_type, target, severity, success, duration_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, bytes, mbps, status_code, message, network_result, probe_control, probe_stage`
+const sampleColumns = `id, created_at, probe_type, target, severity, success, duration_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, bytes, mbps, status_code, message, network_result, probe_control, probe_stage, probe_details`
 
 func recentDegradedSamples(ctx context.Context, db *sql.DB, since time.Time, limit int) ([]Sample, error) {
 	return listSamples(ctx, db, `SELECT `+sampleColumns+` FROM samples WHERE created_at >= ? AND severity != 'info' ORDER BY created_at DESC LIMIT ?`, dbTime(since), limit)
@@ -767,15 +818,17 @@ func insertModemSample(ctx context.Context, db sampleWriter, s ModemSample) erro
 	if s.Source == "" {
 		s.Source = "teltonika"
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO modem_samples(created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message,source)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?)`,
+	_, err := db.ExecContext(ctx, `INSERT INTO modem_samples(created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message,source,ca_count_reported)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)`,
 		dbTime(s.CreatedAt), nullFloat(s.RSSI), nullFloat(s.RSRP), nullFloat(s.RSRQ), nullFloat(s.SINR), nullFloat(s.RSCP), nullFloat(s.EcIo),
-		s.CACount, s.Band, s.CABands, s.Operator, s.NetworkType, s.CellID, s.TAC, s.LTEPCI, s.NRPCI, s.EARFCN, s.NRARFCN, s.MCC, s.MNC, s.Message, s.Source)
+		s.CACount, s.Band, s.CABands, s.Operator, s.NetworkType, s.CellID, s.TAC, s.LTEPCI, s.NRPCI, s.EARFCN, s.NRARFCN, s.MCC, s.MNC, s.Message, s.Source, s.caCountReported)
 	return err
 }
 
+const modemColumns = `id, created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message,source,ca_count_reported`
+
 func latestModemSample(ctx context.Context, db *sql.DB, source ...string) (*ModemSample, error) {
-	row := db.QueryRowContext(ctx, `SELECT id, created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message,source FROM modem_samples WHERE source=? ORDER BY created_at DESC,id DESC LIMIT 1`, sourceID(source))
+	row := db.QueryRowContext(ctx, `SELECT `+modemColumns+` FROM modem_samples WHERE source=? ORDER BY created_at DESC,id DESC LIMIT 1`, sourceID(source))
 	s, err := scanModemSample(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -787,7 +840,7 @@ func latestModemSample(ctx context.Context, db *sql.DB, source ...string) (*Mode
 }
 
 func modemSamplesBetween(ctx context.Context, db *sql.DB, from, to time.Time, limit int) ([]ModemSample, error) {
-	rows, err := db.QueryContext(ctx, `SELECT id, created_at, rssi, rsrp, rsrq, sinr, rscp, ecio, ca_count, band, ca_bands, operator, network_type, cell_id, tac, lte_pci, nr_pci, earfcn, nr_arfcn, mcc, mnc, message,source
+	rows, err := db.QueryContext(ctx, `SELECT `+modemColumns+`
 FROM modem_samples WHERE created_at>=? AND created_at<? ORDER BY created_at LIMIT ?`, dbTime(from), dbTime(to), limit)
 	if err != nil {
 		return nil, err
@@ -824,12 +877,18 @@ func scanModemSample(row modemRow) (ModemSample, error) {
 	var s ModemSample
 	var created string
 	var rssi, rsrp, rsrq, sinr, rscp, ecio sql.NullFloat64
-	err := row.Scan(&s.ID, &created, &rssi, &rsrp, &rsrq, &sinr, &rscp, &ecio, &s.CACount, &s.Band, &s.CABands, &s.Operator, &s.NetworkType, &s.CellID, &s.TAC, &s.LTEPCI, &s.NRPCI, &s.EARFCN, &s.NRARFCN, &s.MCC, &s.MNC, &s.Message, &s.Source)
+	err := row.Scan(&s.ID, &created, &rssi, &rsrp, &rsrq, &sinr, &rscp, &ecio, &s.CACount, &s.Band, &s.CABands, &s.Operator, &s.NetworkType, &s.CellID, &s.TAC, &s.LTEPCI, &s.NRPCI, &s.EARFCN, &s.NRARFCN, &s.MCC, &s.MNC, &s.Message, &s.Source, &s.caCountReported)
 	if err != nil {
 		return ModemSample{}, err
 	}
-	s.CreatedAt, _ = parseDBTime(created)
+	s.CreatedAt, err = parseDBTime(created)
+	if err != nil {
+		return ModemSample{}, err
+	}
 	s.RSSI, s.RSRP, s.RSRQ, s.SINR, s.RSCP, s.EcIo = scanNullFloat(rssi), scanNullFloat(rsrp), scanNullFloat(rsrq), scanNullFloat(sinr), scanNullFloat(rscp), scanNullFloat(ecio)
+	if s.CACount < 0 {
+		s.CACount, s.caCountReported = 0, false
+	}
 	return s, nil
 }
 
@@ -840,11 +899,20 @@ func clearRecordedData(ctx context.Context, db *sql.DB) error {
 	}
 	defer tx.Rollback()
 	for _, table := range []string{
-		"samples", "incidents", "modem_samples", "teltonika_diagnostics", "plugin_records", "radio_evidence",
+		"samples", "incidents", "modem_samples", "teltonika_diagnostics", "plugin_records", "radio_evidence", "expired_probe_streams", "expired_plugin_streams",
 		"quarter_hour_rollups", "hourly_rollups", "daily_rollups",
 		"quarter_hour_rollups_v2", "hourly_rollups_v2", "daily_rollups_v2",
 	} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table); err != nil {
+			return err
+		}
+	}
+	var hasOutbox bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='mqtt_outbox')`).Scan(&hasOutbox); err != nil {
+		return err
+	}
+	if hasOutbox {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM mqtt_outbox WHERE topic='events/incidents' OR topic GLOB 'events/plugins/*/device' OR topic GLOB 'events/plugins/*/dns/correlation'`); err != nil {
 			return err
 		}
 	}
@@ -879,7 +947,16 @@ avg_mbps=((avg_mbps*samples)+(excluded.avg_mbps*excluded.samples))/(samples+excl
 			return err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO expired_probe_streams SELECT DISTINCT probe_type,`+probeHistoryTarget+` FROM samples WHERE created_at < ?`, cutoff); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM samples WHERE created_at < ?`, cutoff); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO expired_plugin_streams(source,kind)
+SELECT source,'device' FROM plugin_records WHERE observed_at < ? AND json_valid(record) AND json_extract(record,'$.type')='device_event'
+UNION SELECT source,'radio' FROM modem_samples WHERE created_at < ?
+UNION SELECT COALESCE(json_extract(record,'$.source'),'teltonika'),'diagnostic' FROM teltonika_diagnostics WHERE created_at < ? AND json_valid(record)`, cutoff, cutoff, cutoff); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM plugin_records WHERE observed_at < ?`, cutoff); err != nil {

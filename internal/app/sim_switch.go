@@ -101,7 +101,11 @@ func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
 		}
 		if s.Target == "" {
 			if s.EventID != 0 {
-				if err := a.finishSIM(ctx, s.EventID, s.Message, now); err != nil {
+				outcome := "unconfirmed"
+				if confirmed {
+					outcome = "active_default_confirmed"
+				}
+				if err := a.finishSIM(ctx, s.EventID, outcome, s.Message, now); err != nil {
 					a.logger.Error("SIM result save failed")
 					return
 				}
@@ -225,7 +229,7 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 			if a.sim.DefaultAttempted {
 				a.sim.Message = "SIM " + target + " was observed active. Default SIM write denied. Check router write permissions."
 			}
-			if saveErr := a.finishSIM(context.WithoutCancel(ctx), id, a.sim.Message, time.Now()); saveErr != nil {
+			if saveErr := a.finishSIM(context.WithoutCancel(ctx), id, "denied", a.sim.Message, time.Now()); saveErr != nil {
 				return saveErr
 			}
 			return errors.New(a.sim.Message)

@@ -9,10 +9,15 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type App struct {
+	mqttStop           context.CancelFunc
+	mqttDone           chan struct{}
+	mqttDNSMu          sync.Mutex
+	mqttDNS            map[string]telemetryFields
 	cfg                Config
 	db                 *sql.DB
 	logger             *slog.Logger
@@ -25,8 +30,10 @@ type App struct {
 	assetMu            sync.Mutex
 	incidentMu         sync.Mutex
 	dataMu             sync.RWMutex
+	historyGeneration  atomic.Uint64
 	healthMu           sync.RWMutex
 	lastPersist        time.Time
+	lastPersistAttempt time.Time
 	lastPersistErr     error
 	lastTransfer       time.Time
 	lastAssetProbe     time.Time
@@ -36,15 +43,19 @@ type App struct {
 	exportJobs         chan exportJob
 	loginLimiter       *loginLimiter
 	dnsAPI             *dnsAPIClient
-	dnsHealthMu     sync.RWMutex
-	dnsHealth       healthCheckStatus
-	dnsCheck        *dnsHealthCheck
+	dnsHealthMu        sync.RWMutex
+	dnsHealth          healthCheckStatus
+	dnsCheck           *dnsHealthCheck
 	burst              *burstLimiter
 	traceLimit         *burstLimiter
 	ping               pingFn
 	trace              traceFn
 	netMu              sync.RWMutex
 	netInfo            NetInfo
+	netObservedAt      time.Time
+	nicObservedAt      time.Time
+	nicInterface       string
+	nicCounters        map[string]int64
 	ispHop             string
 	baseMu             sync.Mutex
 	baseline           *Baseline
@@ -57,8 +68,8 @@ type App struct {
 	devices            map[string]*App
 	device             deviceAdapter
 	lastModemAttempt   time.Time
-	radioHealthMu  sync.RWMutex
-	radioHealth    healthCheckStatus
+	radioHealthMu      sync.RWMutex
+	radioHealth        healthCheckStatus
 	recoveryActionMu   sync.Mutex
 	simMu              sync.Mutex
 	sim                simSwitchState
@@ -259,6 +270,13 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		p.record = device.recordDeviceDiagnostic
 		a.devices[p.ID] = device
 	}
+	if err := configureMQTTStore(db, cfg.MQTT.destination()); err != nil {
+		a.Close()
+		return nil, err
+	}
+	if a.dnsAPI != nil && cfg.MQTT.broker != "" {
+		a.dnsAPI.observe = a.observeDNS
+	}
 	if err := a.reconcileSIMConfiguration(); err != nil {
 		a.Close()
 		return nil, err
@@ -294,6 +312,10 @@ func initializeAssetSettings(ctx context.Context, db *sql.DB, configuredDefault 
 }
 
 func (a *App) Close() error {
+	if a.mqttStop != nil {
+		a.mqttStop()
+		<-a.mqttDone
+	}
 	for _, p := range a.cfg.Plugins {
 		if p.state != "" {
 			os.RemoveAll(p.state)
@@ -316,9 +338,18 @@ func (a *App) clearRecordedData(ctx context.Context) error {
 	defer a.dataMu.Unlock()
 	a.incidentMu.Lock()
 	defer a.incidentMu.Unlock()
+	a.mqttDNSMu.Lock()
+	defer a.mqttDNSMu.Unlock()
 	if err := clearRecordedData(ctx, a.db); err != nil {
 		return err
 	}
+	a.historyGeneration.Add(1)
+	if a.dnsAPI != nil {
+		delete(a.mqttDNS, "state/plugins/"+a.dnsAPI.plugin.ID+"/dns/correlation")
+	}
+	a.netMu.Lock()
+	a.nicObservedAt, a.nicInterface, a.nicCounters = time.Time{}, "", nil
+	a.netMu.Unlock()
 	a.incidentStates = make(map[string]*incidentState)
 	a.criticalCycles = 0
 	a.baseMu.Lock()
@@ -328,6 +359,14 @@ func (a *App) clearRecordedData(ctx context.Context) error {
 }
 
 func (a *App) Start(ctx context.Context) {
+	if a.cfg.MQTT.broker != "" {
+		worker, cancel := context.WithCancel(ctx)
+		a.mqttStop, a.mqttDone = cancel, make(chan struct{})
+		go func() {
+			defer close(a.mqttDone)
+			a.runMQTT(worker)
+		}()
+	}
 	for _, device := range a.devices {
 		go device.modemLoop(ctx)
 		go device.modemRecoveryLoop(ctx)
@@ -583,17 +622,21 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 	}
 	aggregate, issues, observed := a.diagnoseSamples(samples)
 	a.correlateDNSIncident(ctx, issues)
-	if err := insertSample(ctx, a.db, aggregate); err != nil {
+	err = insertSample(ctx, a.db, aggregate)
+	a.recordPersistAttempt(time.Now(), err)
+	if err != nil {
 		a.logger.Error("aggregate persistence failed", "error", err)
-		a.healthMu.Lock()
-		a.lastPersistErr = err
-		a.healthMu.Unlock()
-	} else {
-		a.healthMu.Lock()
-		a.lastPersist, a.lastPersistErr = time.Now(), nil
-		a.healthMu.Unlock()
 	}
 	a.updateIncidents(ctx, issues, observed)
+}
+
+func (a *App) recordPersistAttempt(at time.Time, err error) {
+	a.healthMu.Lock()
+	defer a.healthMu.Unlock()
+	a.lastPersistAttempt, a.lastPersistErr = at, err
+	if err == nil {
+		a.lastPersist = at
+	}
 }
 
 func (a *App) runForced(ctx context.Context, mode string) (string, error) {
@@ -720,7 +763,9 @@ func (a *App) diagnoseSamples(samples []Sample) (Sample, []Sample, map[string]bo
 	var httpSample, transfer Sample
 	hasHTTP, hasTransfer := false, false
 	for _, sample := range samples {
-		byTarget[sample.Target] = sample
+		if sample.ProbeType == "dns" || sample.ProbeType == "doh" {
+			byTarget[sample.Target] = sample
+		}
 		if sample.ProbeType == "http" {
 			httpSample, hasHTTP = sample, true
 		}
@@ -1010,21 +1055,13 @@ func (a *App) discoverISPHop(ctx context.Context) {
 	traceCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	sample := trace(traceCtx, addr, min(a.cfg.TracerouteMaxHops, 8))
-	hops := parseTrace(strings.ReplaceAll(sample.Message, " | ", "\n"))
-	if len(hops) == 0 {
-		var rebuilt []traceHop
-		for i, part := range strings.Split(sample.Message, " | ") {
-			fields := strings.Fields(part)
-			if len(fields) >= 2 {
-				rebuilt = append(rebuilt, traceHop{N: i + 1, Addr: fields[len(fields)-1]})
-			}
-		}
-		hops = rebuilt
+	if sample.details == nil || len(sample.details.Hops) == 0 {
+		return
 	}
 	a.netMu.RLock()
 	gw := a.netInfo.LANGateway
 	a.netMu.RUnlock()
-	if hop := pickISPHop(hops, gw); hop != "" {
+	if hop := pickISPHop(sample.details.Hops, gw); hop != "" {
 		a.netMu.Lock()
 		a.ispHop = hop
 		a.netMu.Unlock()

@@ -53,6 +53,19 @@ func TestClassifyPiholeOnly(t *testing.T) {
 	}
 }
 
+func TestNICNameDoesNotIdentifyDNSProbe(t *testing.T) {
+	a := newTestApp(t)
+	nic := Sample{ProbeType: "nic", Target: "pihole", Severity: Warning, Bytes: 1}
+	samples := append(healthyDNS(), nic)
+	if e := extract(Snapshot{Samples: samples}); !e.pihole.Success || e.nic == nil {
+		t.Fatal("NIC evidence replaced the local DNS observation")
+	}
+	_, _, observed := a.diagnoseSamples([]Sample{nic})
+	if observed["pihole_tcp_path"] {
+		t.Fatal("NIC evidence marked an unchecked DNS path as observed")
+	}
+}
+
 func TestClassifyLANFailure(t *testing.T) {
 	samples := append(healthyDNS(),
 		tcpSample("cloudflare", Error, 4000, false),

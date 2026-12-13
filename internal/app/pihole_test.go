@@ -487,31 +487,42 @@ func TestDNSHealthCardHiddenWhenUnconfigured(t *testing.T) {
 }
 
 func TestPiHoleCorrelationLogsOutAfterReadFailure(t *testing.T) {
-	var logouts atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost:
-			_, _ = io.WriteString(w, `{"session":{"valid":true,"sid":"test-sid"}}`)
-		case r.Method == http.MethodDelete:
-			logouts.Add(1)
-			w.WriteHeader(http.StatusNoContent)
-		case r.URL.Path == "/api/queries":
-			http.Error(w, "failed", http.StatusServiceUnavailable)
-		case r.URL.Path == "/api/info/messages":
-			_, _ = io.WriteString(w, `{"messages":[]}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
+	for _, tc := range []struct {
+		name, messages, wantError string
+		logoutStatus              int
+	}{
+		{"query HTTP failure", `{"messages":[]}`, "queries: HTTP 403", 204},
+		{"invalid messages after query failure", `{`, "messages failed", 204},
+		{"logout supersedes query failure", `{"messages":[]}`, "logout: HTTP 503", 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logouts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost:
+					_, _ = io.WriteString(w, `{"session":{"valid":true,"sid":"test-sid"}}`)
+				case r.Method == http.MethodDelete:
+					logouts.Add(1)
+					w.WriteHeader(tc.logoutStatus)
+				case r.URL.Path == "/api/queries":
+					http.Error(w, "failed", http.StatusForbidden)
+				case r.URL.Path == "/api/info/messages":
+					_, _ = io.WriteString(w, tc.messages)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
 
-	client := testDNSClient(t, server.URL+"/api", "app-password")
-	evidence, err := client.correlate(context.Background(), time.Now(), "abc.example.com")
-	if err == nil || !strings.Contains(evidence, "query=unavailable") {
-		t.Fatalf("correlation = %q, %v", evidence, err)
-	}
-	if logouts.Load() != 1 {
-		t.Fatalf("logout count = %d", logouts.Load())
+			client := testDNSClient(t, server.URL+"/api", "app-password")
+			evidence, err := client.correlate(context.Background(), time.Now(), "abc.example.com")
+			if err == nil || err.Error() != tc.wantError || !strings.Contains(evidence, "query=unavailable") {
+				t.Fatalf("correlation = %q, %v", evidence, err)
+			}
+			if logouts.Load() != 1 {
+				t.Fatalf("logout count = %d", logouts.Load())
+			}
+		})
 	}
 }
 

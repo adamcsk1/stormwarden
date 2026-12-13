@@ -23,30 +23,31 @@ var modemEvidenceCategories = map[string]bool{
 }
 
 type ModemSample struct {
-	record      *pluginRecord
-	Source      string    `json:"source,omitempty"`
-	ID          int64     `json:"id"`
-	CreatedAt   time.Time `json:"created_at"`
-	RSSI        *float64  `json:"rssi,omitempty"`
-	RSRP        *float64  `json:"rsrp,omitempty"`
-	RSRQ        *float64  `json:"rsrq,omitempty"`
-	SINR        *float64  `json:"sinr,omitempty"`
-	RSCP        *float64  `json:"rscp,omitempty"`
-	EcIo        *float64  `json:"ecio,omitempty"`
-	CACount     int       `json:"ca_count"`
-	Band        string    `json:"band,omitempty"`
-	CABands     string    `json:"ca_bands,omitempty"`
-	Operator    string    `json:"operator,omitempty"`
-	NetworkType string    `json:"network_type,omitempty"`
-	CellID      string    `json:"cell_id,omitempty"`
-	TAC         string    `json:"tac,omitempty"`
-	LTEPCI      string    `json:"lte_pci,omitempty"`
-	NRPCI       string    `json:"nr_pci,omitempty"`
-	EARFCN      string    `json:"earfcn,omitempty"`
-	NRARFCN     string    `json:"nr_arfcn,omitempty"`
-	MCC         string    `json:"mcc,omitempty"`
-	MNC         string    `json:"mnc,omitempty"`
-	Message     string    `json:"message,omitempty"`
+	caCountReported bool
+	record          *pluginRecord
+	Source          string    `json:"source,omitempty"`
+	ID              int64     `json:"id"`
+	CreatedAt       time.Time `json:"created_at"`
+	RSSI            *float64  `json:"rssi,omitempty"`
+	RSRP            *float64  `json:"rsrp,omitempty"`
+	RSRQ            *float64  `json:"rsrq,omitempty"`
+	SINR            *float64  `json:"sinr,omitempty"`
+	RSCP            *float64  `json:"rscp,omitempty"`
+	EcIo            *float64  `json:"ecio,omitempty"`
+	CACount         int       `json:"ca_count"`
+	Band            string    `json:"band,omitempty"`
+	CABands         string    `json:"ca_bands,omitempty"`
+	Operator        string    `json:"operator,omitempty"`
+	NetworkType     string    `json:"network_type,omitempty"`
+	CellID          string    `json:"cell_id,omitempty"`
+	TAC             string    `json:"tac,omitempty"`
+	LTEPCI          string    `json:"lte_pci,omitempty"`
+	NRPCI           string    `json:"nr_pci,omitempty"`
+	EARFCN          string    `json:"earfcn,omitempty"`
+	NRARFCN         string    `json:"nr_arfcn,omitempty"`
+	MCC             string    `json:"mcc,omitempty"`
+	MNC             string    `json:"mnc,omitempty"`
+	Message         string    `json:"message,omitempty"`
 }
 
 type deviceHTTPError int
@@ -54,7 +55,15 @@ type deviceHTTPError int
 func (e deviceHTTPError) Error() string { return fmt.Sprintf("device HTTP %d", int(e)) }
 
 func (s ModemSample) hasRadio() bool {
-	return s.RSSI != nil || s.RSRP != nil || s.RSRQ != nil || s.SINR != nil || s.RSCP != nil
+	return s.RSSI != nil || s.RSRP != nil || s.RSRQ != nil || s.SINR != nil || s.RSCP != nil || s.EcIo != nil
+}
+
+// Older samples can contain counts inferred from bands instead of a modem reading.
+func (s *ModemSample) ReportedCACount() *int {
+	if !s.caCountReported {
+		return nil
+	}
+	return &s.CACount
 }
 
 var (
@@ -103,15 +112,20 @@ func (s ModemSample) evidenceLine() string {
 	if s.RSSI != nil {
 		parts = append(parts, fmt.Sprintf("rssi=%.0fdBm", *s.RSSI))
 	}
+	if s.RSCP != nil {
+		parts = append(parts, fmt.Sprintf("RSCP: %g dBm", *s.RSCP))
+	}
+	if s.EcIo != nil {
+		parts = append(parts, fmt.Sprintf("Ec/Io: %g dB", *s.EcIo))
+	}
 	if s.Band != "" {
 		parts = append(parts, "band="+s.Band)
 	}
-	if s.CACount > 0 {
-		ca := fmt.Sprintf("ca=%d", s.CACount)
-		if s.CABands != "" {
-			ca += "(" + s.CABands + ")"
-		}
-		parts = append(parts, ca)
+	if count := s.ReportedCACount(); count != nil {
+		parts = append(parts, fmt.Sprintf("ca=%d", *count))
+	}
+	if s.CABands != "" && s.CABands != s.Band {
+		parts = append(parts, "bands="+s.CABands)
 	}
 	if s.Operator != "" {
 		parts = append(parts, "operator="+s.Operator)
