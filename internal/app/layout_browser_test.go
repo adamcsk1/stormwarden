@@ -32,6 +32,8 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	now := time.Now()
 	a.recovery = recoveryMonitor{ModemSafe: true, CarrierKnown: true, LastCheck: now, LastModem: now, LastNetwork: now, Network: "healthy", FallbackSince: now.Add(-4 * time.Minute)}
 	for _, s := range []Sample{
+		{CreatedAt: now, ProbeType: "tcp", Target: "wan-a", Success: true, Severity: Info, ConnectMS: 10},
+		{CreatedAt: now, ProbeType: "tcp", Target: "wan-b", Success: true, Severity: Info, ConnectMS: 20},
 		{CreatedAt: time.Now().Add(-2 * time.Minute), ProbeType: "aggregate", Target: "internet", Success: true, Severity: Info},
 		{CreatedAt: time.Now(), ProbeType: "http", Target: strings.Repeat("long-target-", 35), Severity: Warning},
 	} {
@@ -303,6 +305,39 @@ const layoutBrowserScript = `
     for (const width of [360, 768, 1280]) {
       for (const path of ['', 'diagnostics', 'history', 'settings']) {
         const d = await open(path, width);
+        if (path === 'history' && width === 360) {
+          const charts = d.getElementById('history-charts');
+          const week = charts.querySelector('[data-source*="range=week"]');
+          week.focus();
+          assert(d.activeElement === week, 'Chart period is not keyboard focusable');
+          week.click();
+          await until(() => charts.querySelector('[data-source*="range=week"][aria-pressed=true]'), 'Chart period did not change');
+          assert(d.activeElement === charts.querySelector('[aria-label="Chart period"] [aria-pressed=true]'), 'Chart period lost focus');
+          const target = charts.querySelector('[aria-label="TCP target"] [aria-pressed=false]');
+          target.focus();
+          target.click();
+          await until(() => !target.isConnected, 'Target selection did not render');
+          assert(d.activeElement === charts.querySelector('[aria-label="TCP target"] [aria-pressed=true]') && d.activeElement.textContent === target.textContent, 'Chart target lost focus');
+          const day = charts.querySelector('[data-focus-key="period:24h"]');
+          const otherTarget = charts.querySelector('[aria-label="TCP target"] [aria-pressed=false]');
+          day.focus();
+          day.click();
+          otherTarget.focus();
+          await until(() => !day.isConnected, '24-hour chart did not render');
+          assert(d.activeElement.dataset.focusKey === otherTarget.dataset.focusKey && d.activeElement.getAttribute('aria-pressed') === 'false', 'Refresh lost focus on the unselected target');
+          const nextWeek = charts.querySelector('[data-focus-key="period:week"]');
+          const outside = d.querySelector('.skip-link');
+          nextWeek.focus();
+          nextWeek.click();
+          outside.focus();
+          await until(() => !nextWeek.isConnected, 'Weekly chart did not render');
+          assert(d.activeElement === outside, 'Chart refresh stole focus from outside its panel');
+          const details = charts.querySelector('details');
+          details.open = true;
+          assert(details.querySelectorAll('tbody tr').length === 168, 'Missing hourly chart data');
+          assert(d.documentElement.scrollWidth <= d.documentElement.clientWidth + 1, 'Chart table overflows mobile page');
+          details.open = false;
+        }
         assert(d.documentElement.scrollWidth <= d.documentElement.clientWidth + 1, 'Horizontal page overflow: ' + path + ' at ' + width);
         for (const button of d.querySelectorAll('button')) {
           if (button.getClientRects().length) assert(button.getBoundingClientRect().height >= 44, 'Button touch target too short: ' + button.textContent);

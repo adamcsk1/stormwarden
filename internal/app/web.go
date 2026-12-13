@@ -132,6 +132,8 @@ func (a *App) routes() http.Handler {
 	mux.Handle("POST /ui/modem/sim", a.requireAuth(http.HandlerFunc(a.switchSIM)))
 	mux.Handle("POST /ui/force-probes", a.requireAuth(http.HandlerFunc(a.forceProbes)))
 	mux.Handle("GET /ui/compare", a.requireAuth(http.HandlerFunc(a.compareFragment)))
+	mux.Handle("GET /ui/history-charts", a.requireAuth(http.HandlerFunc(a.chartFragment)))
+	mux.Handle("GET /ui/radio-chart", a.requireAuth(http.HandlerFunc(a.chartFragment)))
 	mux.Handle("POST /ui/annotations", a.requireAuth(http.HandlerFunc(a.createAnnotation)))
 	mux.Handle("GET /ui/settings", a.requireAuth(http.HandlerFunc(a.settingsFragment)))
 	mux.Handle("GET /ui/connections/{card}", a.requireAuth(http.HandlerFunc(a.connectionCard)))
@@ -155,6 +157,7 @@ func (a *App) routes() http.Handler {
 		panel := http.NewServeMux()
 		panel.HandleFunc("GET /diagnostics", device.dashboard)
 		panel.HandleFunc("GET /ui/modem", device.modemFragment)
+		panel.HandleFunc("GET /ui/radio-chart", device.chartFragment)
 		panel.HandleFunc("POST /ui/modem/fetch", device.fetchModem)
 		panel.HandleFunc("GET /ui/modem/sim", device.simFragment)
 		panel.HandleFunc("POST /ui/modem/sim", device.switchSIM)
@@ -1284,6 +1287,7 @@ func (a *App) render(w http.ResponseWriter, name string, data any) {
 		},
 		"duration": func(start time.Time) string { return time.Since(start).Round(time.Second).String() },
 		"f1":       func(value float64) string { return strconv.FormatFloat(value, 'f', 1, 64) },
+		"observed": formatObserved,
 	}
 	t, err := template.New("").Funcs(funcs).ParseFS(webFiles, "web/templates/*.html")
 	if err != nil {
