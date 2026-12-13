@@ -426,6 +426,22 @@ func TestLoadConfigSMTP(t *testing.T) {
 	}
 }
 
+func TestRadioMailKeepsInstanceIdentity(t *testing.T) {
+	issues := collectMailIssues([]Incident{
+		{Category: "radio_poor", Severity: Error},
+		{Category: "radio_poor:backup", Severity: Error},
+		{Category: "radio_poor:third", Severity: Warning},
+	})
+	if len(issues) != 2 {
+		t.Fatal(issues)
+	}
+	for _, key := range []string{"radio_poor", "radio_poor:backup"} {
+		if _, ok := issues[key]; !ok {
+			t.Fatal("missing alert", key)
+		}
+	}
+}
+
 func TestSMTPHealthUnconfigured(t *testing.T) {
 	a := newTestApp(t)
 	cookie := login(t, a)

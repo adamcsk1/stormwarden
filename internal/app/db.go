@@ -885,9 +885,14 @@ func latestModemSample(ctx context.Context, db *sql.DB, source ...string) (*Mode
 	return &s, nil
 }
 
-func modemSamplesBetween(ctx context.Context, db *sql.DB, from, to time.Time, limit int) ([]ModemSample, error) {
-	rows, err := db.QueryContext(ctx, `SELECT `+modemColumns+`
-FROM modem_samples WHERE created_at>=? AND created_at<? ORDER BY created_at LIMIT ?`, dbTime(from), dbTime(to), limit)
+func modemSamplesBetween(ctx context.Context, db *sql.DB, from, to time.Time, limit int, source string) ([]ModemSample, error) {
+	query := `SELECT ` + modemColumns + ` FROM modem_samples WHERE created_at>=? AND created_at<?`
+	args := []any{dbTime(from), dbTime(to)}
+	if source != "" {
+		query += ` AND source=?`
+		args = append(args, source)
+	}
+	rows, err := db.QueryContext(ctx, query+` ORDER BY created_at,id LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

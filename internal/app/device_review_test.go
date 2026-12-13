@@ -73,6 +73,19 @@ func TestIncidentTimelineFiltersBeforeLimit(t *testing.T) {
 	if !strings.Contains(strings.Join(v.Timeline, "\n"), "wan_failover") {
 		t.Fatal("later radio samples hid the failover")
 	}
+	// Backup readings already exceed the timeline limit. The legacy router's
+	// later reading must still appear on its own incident.
+	if err := insertModemSample(context.Background(), a.db, ModemSample{CreatedAt: at.Add(time.Second), Source: "teltonika", RSRP: &value}); err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.Join(a.toIncidentView(Incident{StartedAt: at, Category: "radio_poor"}, true).Timeline, "\n")
+	if !strings.Contains(legacy, "[teltonika]") || strings.Contains(legacy, "backup") {
+		t.Fatal(legacy)
+	}
+	backup := strings.Join(a.toIncidentView(Incident{StartedAt: at, Category: "radio_poor:backup"}, true).Timeline, "\n")
+	if !strings.Contains(backup, "[backup]") || !strings.Contains(backup, "wan_failover") || strings.Contains(backup, "[teltonika]") {
+		t.Fatal(backup)
+	}
 }
 
 func TestHostOutageDoesNotRestartSecondaryRouter(t *testing.T) {
