@@ -442,7 +442,7 @@ func TestMQTTBaselineClearDuringRefresh(t *testing.T) {
 	a := newTestApp(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := insertSample(ctx, a.db, Sample{CreatedAt: time.Now(), ProbeType: "tcp", Success: true, Severity: Info, ConnectMS: 42}); err != nil {
+	if err := insertSample(ctx, a.db, Sample{CreatedAt: time.Now(), ProbeType: "tcp", Success: true, Severity: Info, ConnectMS: 42, details: newDetails("tcp")}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -464,7 +464,7 @@ func TestMQTTBaselineClearDuringRefresh(t *testing.T) {
 		}
 	}
 	refreshed := make(chan struct{})
-	go func() { defer close(refreshed); a.currentBaseline(ctx) }()
+	go func() { defer close(refreshed); a.currentBaseline(ctx, nil) }()
 	waitForDB(waits + 1)
 	if a.baseMu.TryLock() {
 		a.baseMu.Unlock()

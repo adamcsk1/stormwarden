@@ -185,6 +185,10 @@ func (a *App) syncMQTT(ctx context.Context, client mqtt.Client, destination stri
 	}
 	sort.Strings(events)
 	states["inventory"] = telemetryFields{"version": 1, "state_topics": topics, "event_topics": events, "plugins": a.mqttPlugins()}
+	// Validate the full inventory before removing any previously retained topics.
+	if raw, err := json.Marshal(states["inventory"]); err != nil || len(raw) > 256<<10 || len(topics)+len(events) > 512 {
+		return errors.New("MQTT inventory exceeds v1 companion limits")
+	}
 	states["availability"] = telemetryFields{"version": 1, "state": "online"}
 	rows, err := a.db.QueryContext(ctx, `SELECT topic FROM mqtt_retained WHERE destination=?`, destination)
 	if err != nil {
@@ -218,7 +222,7 @@ func (a *App) syncMQTT(ctx context.Context, client mqtt.Client, destination stri
 	}
 	for _, topic := range append(topics, "inventory", "availability") {
 		payload, err := json.Marshal(states[topic])
-		if err != nil {
+		if err != nil || len(payload) > 256<<10 {
 			payload, err = json.Marshal(a.unavailable(topic))
 			if err != nil {
 				return err

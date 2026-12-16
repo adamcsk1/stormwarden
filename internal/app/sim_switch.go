@@ -44,6 +44,15 @@ func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
 	}
 	ctx, flush := collectDeviceDiagnostics(ctx, "sim_status", a.recordDeviceDiagnostic)
 	defer flush()
+	root := a.historyOwner()
+	generation := root.historyGeneration.Load()
+	var observedAt time.Time
+	var detail *radioDetail
+	defer func() {
+		if detail != nil {
+			root.recordRadioDetail(ctx, generation, a.deviceID(), observedAt, detail)
+		}
+	}()
 	if !a.recoveryActionMu.TryLock() {
 		return
 	}
@@ -66,11 +75,17 @@ func (a *App) pollSIMStatus(ctx context.Context, now time.Time) {
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 3*deviceTimeout)
 	defer cancel()
-	status, err := a.device.recoveryStatus(readCtx)
+	status, err := a.readModemStatus(readCtx, now)
 	s.AttemptedAt = now
 	if err != nil {
 		s.Error = "SIM status unavailable: " + deviceErrorCategory(err)
 	} else {
+		observedAt = status.observedAt
+		detail, status.detail = status.detail, nil
+		if detail == nil && root.cfg.Diagnostics.WANSource == a.deviceID() {
+			// A successful status read without diagnostics breaks the counter baseline.
+			detail = &radioDetail{}
+		}
 		s.Status, s.CheckedAt, s.Error = status, now, ""
 	}
 	if s.Target != "" {
@@ -163,7 +178,7 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*deviceTimeout)
 	defer cancel()
-	status, err := a.device.recoveryStatus(ctx)
+	status, err := a.readModemStatus(ctx, time.Now())
 	if err != nil {
 		return fmt.Errorf("Cannot check the active SIM: %s.", deviceErrorCategory(err))
 	}
@@ -189,7 +204,7 @@ func (a *App) startSIMSwitch(ctx context.Context, target string) error {
 		return nil
 	}
 	// Recheck after configuration lookup, especially before the non-idempotent cycle action.
-	current, err := a.device.recoveryStatus(ctx)
+	current, err := a.readModemStatus(ctx, time.Now())
 	if err != nil || !current.SwitchSafe || current.ID != status.ID || current.SIM != status.SIM {
 		return errors.New("Modem state changed during the check. Refresh and retry.")
 	}

@@ -6,7 +6,10 @@ import (
 	"strings"
 )
 
-const retransmissionWindowMS = 150
+const (
+	retransmissionWindowMS = 150
+	slowTLSMS              = 1500
+)
 
 func retransmissionSuspected(ms float64) bool {
 	if ms <= 0 {
@@ -43,8 +46,17 @@ type extracted struct {
 }
 
 func extract(s Snapshot) extracted {
-	e := extracted{byTarget: map[string]Sample{}, bursts: map[string]Sample{}, baseline: s.Baseline}
-	for _, sample := range s.Samples {
+	e := extractControls(s.Samples, true)
+	e.baseline = s.Baseline
+	return e
+}
+
+func extractControls(samples []Sample, measuredOnly bool) extracted {
+	e := extracted{byTarget: map[string]Sample{}, bursts: map[string]Sample{}}
+	for _, sample := range samples {
+		if measuredOnly && !validObservation(sample) {
+			continue
+		}
 		switch sample.ProbeType {
 		case "dns", "doh":
 			e.byTarget[sample.Target] = sample
@@ -67,9 +79,11 @@ func extract(s Snapshot) extracted {
 }
 
 func classify(s Snapshot) Diagnosis {
-	e := extract(s)
-	d := Diagnosis{Classification: "unknown", Confidence: "low", Severity: Warning, Summary: "Insufficient evidence to locate the failure."}
+	return extract(s).classify()
+}
 
+// Local, resolver and gateway rules take precedence in both policies.
+func (e extracted) localDiagnosis() Diagnosis {
 	if e.nicRising() && e.loss("gateway") > 0 && e.loss("pihole") > 0 {
 		return e.finish(Diagnosis{
 			Classification: "host_or_nic", Confidence: "high", Severity: Error,
@@ -127,68 +141,78 @@ func classify(s Snapshot) Diagnosis {
 		})
 	}
 
-	badTCP, goodTCP, retransTCP := e.tcpCounts()
+	return Diagnosis{}
+}
+
+func (e extracted) classify() Diagnosis {
+	if local := e.localDiagnosis(); local.Classification != "" {
+		return local
+	}
+	badTCP, goodTCP, retransTCP, badName := e.tcpCounts()
 	if badTCP == 1 && goodTCP >= 1 && e.layerOKOrUnknown("gateway") && e.dnsMostlyOK() {
-		var badName string
-		for _, t := range e.tcp {
-			if t.Severity != Info {
-				badName = t.Target
-				break
-			}
-		}
 		return e.finish(Diagnosis{
 			Classification: "destination_or_route_specific", Confidence: "high", Severity: Warning,
 			Evidence: e.collect(fmt.Sprintf("1/%d TCP controls degraded (%s)", badTCP+goodTCP, badName), fmt.Sprintf("%d independent TCP controls healthy", goodTCP)),
-			Summary:  "One TCP control failed while others stayed healthy. Destination or path-specific, not a general outage.",
+			Summary:  "One TCP destination degraded while others stayed healthy. A destination or path-specific issue is possible.",
 		})
 	}
 
-	if e.httpTLSOnly() {
+	upstreamLoss := e.upstreamLoss()
+	observedLoss := e.layerOK("gateway") && e.piholeHealthy() && upstreamLoss > 0
+	// A slow but otherwise healthy request must not displace independent path failures.
+	if e.httpTLSOnly() && (e.http.Severity != Info || badTCP == 0 && !observedLoss) {
+		ev := e.collect("TCP connect healthy")
+		if !e.http.Success && e.http.ProbeStage == stageTLS {
+			ev = append(ev, "TLS handshake failed")
+		}
+		if e.http.TLSMS > 0 {
+			ev = append(ev, fmt.Sprintf("TLS handshake %.0fms", e.http.TLSMS))
+		}
 		return e.finish(Diagnosis{
 			Classification: "tls_or_remote_service", Confidence: "high", Severity: Warning,
-			Evidence: e.collect("DNS healthy", "TCP connect healthy", fmt.Sprintf("TLS handshake %.0fms", e.http.TLSMS)),
+			Evidence: ev,
 			Summary:  "TLS handshake was slow or failed after a healthy TCP connect. Remote service or TLS path more likely than local WAN loss.",
 		})
 	}
 
 	if e.httpServerOnly() {
+		ev := e.collect("TCP connect healthy")
+		if e.http.TLSMS > 0 {
+			ev = append(ev, fmt.Sprintf("TLS handshake %.0fms", e.http.TLSMS))
+		}
+		if e.http.TTFBMS > 0 {
+			ev = append(ev, fmt.Sprintf("TTFB %.0fms", e.http.TTFBMS))
+		}
+		if e.http.StatusCode > 0 {
+			ev = append(ev, fmt.Sprintf("HTTP status %d", e.http.StatusCode))
+		}
+		if !e.http.Success && e.http.ProbeStage != "" {
+			ev = append(ev, e.http.ProbeStage+": "+e.http.NetworkLabel())
+		}
 		return e.finish(Diagnosis{
 			Classification: "http_or_server", Confidence: "medium", Severity: Warning,
-			Evidence: e.collect("TCP connect healthy", "TLS healthy", fmt.Sprintf("TTFB %.0fms status %d", e.http.TTFBMS, e.http.StatusCode)),
-			Summary:  "HTTP application timing or status failed after healthy connect and TLS.",
+			Evidence: ev,
+			Summary:  "HTTP request degraded after a healthy TCP connect.",
 		})
 	}
 
-	upstreamLoss := e.upstreamLoss()
-	gatewayHealthy := e.layerOKOrUnknown("gateway")
-	piholeHealthy := e.piholeHealthy()
-	if gatewayHealthy && piholeHealthy && (upstreamLoss > 0 || (badTCP >= 2 && retransTCP >= 1) || (badTCP >= 1 && retransTCP >= 1 && e.httpConnectSlow() && goodTCP == 0)) {
+	if observedLoss {
 		conf := "medium"
-		if upstreamLoss > 0 && badTCP >= 2 {
-			conf = "high"
-		}
-		if upstreamLoss > 0 && retransTCP >= 1 {
+		if badTCP >= 2 || retransTCP >= 1 {
 			conf = "high"
 		}
 		ev := e.collect("gateway packet loss "+e.lossTextOr("gateway", "not sampled"), "pihole remained healthy")
-		if upstreamLoss > 0 {
-			ev = append(ev, fmt.Sprintf("internet/ISP target packet loss %.0f%%", upstreamLoss))
-		}
+		ev = append(ev, fmt.Sprintf("internet/ISP target packet loss %.0f%%", upstreamLoss))
 		if badTCP > 0 {
 			ev = append(ev, fmt.Sprintf("%d/%d tcp controls exceeded threshold", badTCP, badTCP+goodTCP))
 		}
-		if retransTCP > 0 {
-			ev = append(ev, "tcp connect times clustered near retransmission intervals")
-		}
+		ev = append(ev, e.retryNotes()...)
 		if e.dnsMostlyOK() {
 			ev = append(ev, "dns controls remained healthy")
 		}
 		contra := []string{}
 		if e.layerOK("isp_hop") && upstreamLoss > 0 && e.loss("internet") > 0 {
 			contra = append(contra, "isp first-hop probe remained healthy")
-		}
-		if !e.hasBurst("internet") && !e.hasBurst("isp_hop") {
-			contra = append(contra, "no ICMP burst yet; WAN/ISP inferred from TCP timing only")
 		}
 		sev := Warning
 		if badTCP >= 2 || upstreamLoss >= 20 || retransTCP >= 2 {
@@ -197,35 +221,66 @@ func classify(s Snapshot) Diagnosis {
 		return e.finish(Diagnosis{
 			Classification: "wan_or_isp_packet_loss", Confidence: conf, Severity: sev,
 			Evidence: ev, Contradictions: contra,
-			Summary: "LAN DNS and gateway look healthy. Multiple outbound TCP paths show retransmission-like delays" + icmpClause(upstreamLoss) + ".",
+			Summary: fmt.Sprintf("Gateway replied. Upstream ICMP loss %.0f%%; this does not locate the loss.", upstreamLoss),
 		})
 	}
 
-	if retransTCP > 0 && e.dnsMostlyOK() {
+	if retransTCP > 0 && (e.dnsMostlyOK() || badTCP >= 2) {
+		sev := Warning
+		if badTCP >= 2 {
+			sev = Error
+		}
+		ev := e.retryNotes()
+		if e.dnsMostlyOK() {
+			ev = append(ev, "most DNS controls succeeded")
+		}
 		return e.finish(Diagnosis{
-			Classification: "tcp_connect_establishment", Confidence: "medium", Severity: Warning,
-			Evidence:       e.collect("tcp connect times clustered near retransmission intervals", "dns controls remained healthy"),
-			Contradictions: e.contradictIf(!e.hasBurst("internet"), "no upstream ICMP burst to confirm packet loss"),
-			Summary:        retransmissionNote() + " Independent ICMP evidence was not enough to name WAN vs destination.",
+			Classification: "tcp_connect_establishment", Confidence: "medium", Severity: sev,
+			Evidence:       ev,
+			Contradictions: e.contradictIf(!e.hasBurst("gateway"), "gateway not sampled"),
+			Summary:        fmt.Sprintf("TCP establishment degraded on %d destination(s). %s. Cause undetermined.", badTCP, ev[0]),
 		})
 	}
 
 	if badTCP > 0 && e.dnsMostlyOK() {
 		return e.finish(Diagnosis{
 			Classification: "tcp_connect_establishment", Confidence: "low", Severity: Warning,
-			Evidence: e.collect(fmt.Sprintf("%d TCP control(s) degraded", badTCP)),
-			Summary:  "TCP connection degraded. Not enough independent evidence to locate the layer.",
+			Evidence:       e.collect(fmt.Sprintf("%d TCP control(s) degraded", badTCP)),
+			Contradictions: e.contradictIf(!e.hasBurst("gateway"), "gateway not sampled"),
+			Summary:        "TCP connection degraded. Not enough independent evidence to locate the layer.",
 		})
 	}
 
+	d := Diagnosis{Classification: "unknown", Confidence: "low", Severity: Warning, Summary: "Insufficient evidence to locate the failure."}
+	if badTCP == 0 {
+		for _, t := range e.tcp {
+			if t.slowDialFastConnect() {
+				d.Summary = t.dialTiming()
+				break
+			}
+		}
+	}
 	return e.finish(d)
 }
 
-func icmpClause(loss float64) string {
-	if loss > 0 {
-		return fmt.Sprintf("; upstream ICMP loss %.0f%%", loss)
+func (e extracted) retryNotes() []string {
+	var confirmed, suspected int
+	for _, s := range e.tcp {
+		switch s.connectEvidence() {
+		case retryConfirmed:
+			confirmed++
+		case retrySuspected:
+			suspected++
+		}
 	}
-	return ""
+	var notes []string
+	if confirmed > 0 {
+		notes = append(notes, fmt.Sprintf("kernel confirmed retransmissions on %d connect(s)", confirmed))
+	}
+	if suspected > 0 {
+		notes = append(notes, "tcp connect times clustered near retransmission intervals (suspected only)")
+	}
+	return notes
 }
 
 func (e extracted) finish(d Diagnosis) Diagnosis {
@@ -342,7 +397,7 @@ func (e extracted) piholeHealthy() bool {
 	if e.hasBurst("pihole") {
 		return e.layerOK("pihole")
 	}
-	return (!e.hasPihole || e.pihole.Success) && (!e.hasPiholeUDP || e.piholeUDP.Success)
+	return (e.hasPihole || e.hasPiholeUDP) && (!e.hasPihole || e.pihole.Success) && (!e.hasPiholeUDP || e.piholeUDP.Success)
 }
 
 func (e extracted) tcpIPHealthy() bool {
@@ -357,18 +412,108 @@ func (e extracted) tcpIPHealthy() bool {
 	return true
 }
 
-func (e extracted) tcpCounts() (bad, good, retrans int) {
+func (s Sample) sustainedTCPDeviation() bool {
+	return s.ProbeType == "tcp" && s.details != nil && s.details.DeviationP95MS > 0
+}
+
+// A hostname dial also includes resolution and possibly other address attempts.
+func (s Sample) slowDialFastConnect() bool {
+	return s.Success && s.DurationMS > 250 && s.ConnectMS > 0 && s.ConnectMS <= 250 &&
+		!s.sustainedTCPDeviation() && s.connectEvidence() != retryConfirmed
+}
+
+func (s Sample) tcpConnectHealthy() bool {
+	return s.Success && (!s.diagnosticSymptom() || s.slowDialFastConnect())
+}
+
+func (s Sample) dialTiming() string {
+	text := fmt.Sprintf("TCP dial %.1f ms; successful connect %.1f ms.", s.DurationMS, s.ConnectMS)
+	if s.details != nil && s.details.ResolveMS != nil {
+		text += fmt.Sprintf(" Name resolution took %.1f ms.", *s.details.ResolveMS)
+	}
+	return text
+}
+
+func (e extracted) tcpCounts() (bad, good, retrans int, badName string) {
+	peers := map[string]bool{}
+	retries := map[string]bool{}
 	for _, t := range e.tcp {
-		if t.Severity == Info && t.Success {
+		key := t.destination()
+		if key == "" || probeHealthIssue(t) || t.NetworkResult == networkParentCancelled {
+			continue
+		}
+		if t.tcpConnectHealthy() {
+			if _, ok := peers[key]; !ok {
+				peers[key] = true
+			}
+			continue
+		}
+		peers[key] = false
+		if badName == "" {
+			badName = t.Target
+		}
+		if ev := t.connectEvidence(); ev == retrySuspected || ev == retryConfirmed {
+			retries[key] = true
+		}
+	}
+	for _, ok := range peers {
+		if ok {
+			good++
+		} else {
+			bad++
+		}
+	}
+	return bad, good, len(retries), badName
+}
+
+type httpAlertTiming struct{ connect, tls, ttfb float64 }
+
+func (s Sample) forHTTPAlert() Sample {
+	if t := s.alertHTTP; t != nil {
+		s.ConnectMS, s.TLSMS, s.TTFBMS = t.connect, t.tls, t.ttfb
+	}
+	return s
+}
+
+// Alert keys and mail thresholds predate peer deduplication and TCP_INFO.
+// Count named controls and whole dials here only, never as evidence of loss.
+func (e extracted) legacyAlert() (string, Severity) {
+	if local := e.localDiagnosis(); local.Classification != "" {
+		return local.Classification, local.Severity
+	}
+	bad, good := 0, 0
+	timing := false
+	for _, s := range e.tcp {
+		if s.Severity == Info && s.Success {
 			good++
 			continue
 		}
 		bad++
-		if retransmissionSuspected(t.ConnectMS) || retransmissionSuspected(t.DurationMS) {
-			retrans++
-		}
+		timing = timing || retransmissionSuspected(s.DurationMS)
 	}
-	return
+	if bad == 1 && good > 0 && e.layerOKOrUnknown("gateway") && e.dnsMostlyOK() {
+		return "destination_or_route_specific", Warning
+	}
+	e.http = e.http.forHTTPAlert()
+	// Fast TLS failures used to follow the generic HTTP failure rule.
+	if e.http.Severity != Info && e.http.TLSMS > slowTLSMS && e.httpTLSOnly() {
+		return "tls_or_remote_service", Warning
+	}
+	if e.httpServerOnly() {
+		return "http_or_server", Warning
+	}
+	loss := e.upstreamLoss()
+	localOK := e.piholeHealthy() || !e.hasPihole && !e.hasPiholeUDP && !e.hasBurst("pihole")
+	if e.layerOKOrUnknown("gateway") && localOK && (loss > 0 || timing && (bad >= 2 || good == 0 && e.httpConnectSlow())) {
+		if bad >= 2 || loss >= 20 {
+			return "wan_or_isp_packet_loss", Error
+		}
+		return "wan_or_isp_packet_loss", Warning
+	}
+	if bad > 0 && e.dnsMostlyOK() {
+		return "tcp_connect_establishment", Warning
+	}
+	return "unknown", Warning
 }
 
 func (e extracted) httpConnectSlow() bool {
@@ -376,11 +521,15 @@ func (e extracted) httpConnectSlow() bool {
 }
 
 func (e extracted) httpTLSOnly() bool {
-	if !e.hasHTTP || e.http.Severity == Info {
+	if !e.hasHTTP || !e.http.tlsSymptom() {
 		return false
 	}
 	connectOK := e.http.ConnectMS > 0 && e.http.ConnectMS <= 250 && !e.http.connectFailed
-	return connectOK && e.http.TLSMS > 1500 && e.dnsMostlyOK()
+	return connectOK && e.dnsMostlyOK()
+}
+
+func (s Sample) tlsSymptom() bool {
+	return s.TLSMS > slowTLSMS || !s.Success && s.ProbeStage == stageTLS
 }
 
 func (e extracted) httpServerOnly() bool {
@@ -388,7 +537,7 @@ func (e extracted) httpServerOnly() bool {
 		return false
 	}
 	connectOK := e.http.ConnectMS > 0 && e.http.ConnectMS <= 250 && !e.http.connectFailed
-	tlsOK := e.http.TLSMS <= 1500
+	tlsOK := e.http.TLSMS <= slowTLSMS
 	return connectOK && tlsOK && e.dnsMostlyOK() && (e.http.TTFBMS > 1000 || e.http.StatusCode >= 400 || !e.http.Success)
 }
 

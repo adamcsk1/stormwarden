@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -278,6 +277,12 @@ func (a *App) takeModemSample(ctx context.Context, force bool) (ModemSample, boo
 		return ModemSample{}, true, nil
 	}
 	a.lastModemAttempt = time.Now()
+	root := a.historyOwner()
+	generation := root.historyGeneration.Load()
+	if a.supportsDevice("read_modem_state") {
+		h := &a.evidence.wan
+		defer h.finish(h.begin(a.lastModemAttempt), nil)
+	}
 	pollCtx, cancel := context.WithTimeout(ctx, deviceTimeout)
 	defer cancel()
 	sample, err := a.device.fetch(pollCtx)
@@ -291,16 +296,17 @@ func (a *App) takeModemSample(ctx context.Context, force bool) (ModemSample, boo
 	if err != nil {
 		return ModemSample{}, false, err
 	}
+	root.dataMu.RLock()
+	defer root.dataMu.RUnlock()
+	if generation != root.historyGeneration.Load() {
+		return ModemSample{}, true, nil
+	}
 	if sample.CreatedAt.IsZero() {
 		sample.CreatedAt = time.Now()
 	}
 	sample.Source = a.deviceID()
 	if sample.record != nil {
-		raw, err := json.Marshal(sample.record)
-		if err != nil {
-			return ModemSample{}, false, err
-		}
-		inserted, err := a.persistPluginRecord(ctx, a.cfg.managedDevice(), *sample.record, raw)
+		inserted, err := a.persistPluginRecord(ctx, a.cfg.managedDevice(), *sample.record, false)
 		return sample, !inserted && err == nil, err
 	}
 	if err := insertModemSample(ctx, a.db, sample); err != nil {
@@ -359,10 +365,11 @@ func (a *App) applyRadioIncident(ctx context.Context, s ModemSample) {
 }
 
 func wantsModemEvidence(issue Sample) bool {
-	if modemEvidenceCategories[issue.Target] {
-		return true
+	class := issue.alertClass
+	if class == "" && issue.diagnosis != nil {
+		class = issue.diagnosis.Classification
 	}
-	return issue.diagnosis != nil && modemEvidenceCategories[issue.diagnosis.Classification]
+	return modemEvidenceCategories[issue.Target] || modemEvidenceCategories[class]
 }
 
 func (a *App) attachModemEvidence(ctx context.Context, issue *Sample) {

@@ -1,2 +1,9 @@
-{{define "incident-detail.html"}}<pre class="timeline">{{range .Timeline}}{{.}}
-{{end}}</pre>{{end}}
+{{define "incident-detail.html"}}
+{{range .Boundaries}}<p>{{.}}</p>{{end}}
+<pre class="timeline" tabindex="-1" data-focus-key="timeline-page">{{range .Timeline}}{{.}}
+{{end}}</pre>
+{{if or .HasNext .HasPrevious}}<nav class="pagination" aria-label="Timeline pages">
+{{$path := printf "incidents/%d" .ID}}{{if .WindowID}}{{$path = printf "windows/%d" .WindowID}}{{end}}
+{{if .HasPrevious}}<button data-focus-key="timeline-page" data-region="timeline" data-source="{{base}}/ui/{{$path}}?page={{.PreviousPage}}">Earlier samples</button>{{end}}
+{{if .HasNext}}<button data-focus-key="timeline-page" data-region="timeline" data-source="{{base}}/ui/{{$path}}?page={{.NextPage}}">Later samples</button>{{end}}
+</nav>{{end}}{{end}}

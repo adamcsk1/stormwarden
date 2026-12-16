@@ -3,6 +3,8 @@ package app
 import (
 	"errors"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -15,6 +17,7 @@ type TCPControl struct {
 }
 
 type Config struct {
+	Diagnostics            diagnosticConfig
 	MQTT                   mqttConfig
 	Plugins                []*devicePlugin
 	BaseHref               string
@@ -169,7 +172,25 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	diagnostics, err := loadDiagnosticConfig(plugins)
+	if err != nil {
+		return Config{}, err
+	}
+	httpURL := env("HTTP_PROBE_URL", "https://www.google.com/generate_204")
+	u, err := url.Parse(httpURL)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return Config{}, errors.New("HTTP_PROBE_URL must be an absolute HTTP(S) URL")
+	}
+	if u.Port() != "" {
+		if port, err := strconv.ParseUint(u.Port(), 10, 16); err != nil || port == 0 {
+			return Config{}, errors.New("HTTP_PROBE_URL port must be between 1 and 65535")
+		}
+	}
+	if diagnostics.Pair && (u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery) {
+		return Config{}, errors.New("HTTP_PAIR_ENABLED requires an HTTP(S) probe URL without credentials, fragment or query")
+	}
 	return Config{
+		Diagnostics:            diagnostics,
 		MQTT:                   mqtt,
 		Plugins:                plugins,
 		BaseHref:               baseHref,
@@ -181,7 +202,7 @@ func LoadConfig() (Config, error) {
 		PublicDNS:              env("PUBLIC_DNS_ADDR", "1.1.1.1:53"),
 		DoHURL:                 env("DOH_PROBE_URL", "https://1.1.1.1/dns-query"),
 		AssetTargets:           assetTargets,
-		HTTPURL:                env("HTTP_PROBE_URL", "https://www.google.com/generate_204"),
+		HTTPURL:                httpURL,
 		HTTPDNSAddr:            env("HTTP_DNS_ADDR", localDNSAddr),
 		TransferURL:            env("TRANSFER_PROBE_URL", "https://speed.cloudflare.com/__down?bytes=262144"),
 		HTTPExpectedStatus:     expectedStatus,
@@ -212,6 +233,78 @@ func LoadConfig() (Config, error) {
 		SMTPSSL:                smtpSSL,
 		SMTPInsecureSkipVerify: smtpInsecure,
 	}, nil
+}
+
+type diagnosticConfig struct {
+	TCPOff, PublicTCP, Extended, Pair, MQTT  bool
+	WANSource                                string
+	Pre, Post, Duration, Interval, Retention time.Duration
+	Concurrency, MaxBytes                    int
+}
+
+func loadDiagnosticConfig(plugins []*devicePlugin) (diagnosticConfig, error) {
+	var c diagnosticConfig
+	switch env("TCP_INFO_MODE", "auto") {
+	case "auto":
+	case "off":
+		c.TCPOff = true
+	default:
+		return c, errors.New("TCP_INFO_MODE must be auto or off")
+	}
+	for name, dst := range map[string]*bool{"PUBLIC_DNS_TCP_ENABLED": &c.PublicTCP, "DIAG_EXTENDED_ENABLED": &c.Extended, "HTTP_PAIR_ENABLED": &c.Pair, "MQTT_DIAGNOSTICS_ENABLED": &c.MQTT} {
+		value, err := envBool(name, false)
+		if err != nil {
+			return c, err
+		}
+		*dst = value
+	}
+	for _, d := range []struct {
+		name, def string
+		dst       *time.Duration
+		low, high time.Duration
+	}{
+		{"DIAG_PRE_WINDOW", "90s", &c.Pre, 15 * time.Second, 5 * time.Minute},
+		{"DIAG_POST_WINDOW", "60s", &c.Post, 15 * time.Second, 5 * time.Minute},
+		{"DIAG_EXTENDED_DURATION", "20s", &c.Duration, time.Second, 20 * time.Second},
+		{"DIAG_EXTENDED_INTERVAL", "5s", &c.Interval, 5 * time.Second, 20 * time.Second},
+		{"DIAG_EVIDENCE_RETENTION", "168h", &c.Retention, time.Hour, 168 * time.Hour},
+	} {
+		value, err := envDuration(d.name, d.def)
+		if err != nil || value < d.low || value > d.high {
+			return c, errors.New(d.name + " outside permitted duration")
+		}
+		*d.dst = value
+	}
+	var err error
+	c.Concurrency, err = envInt("DIAG_EXTENDED_CONCURRENCY", 2)
+	if err != nil || c.Concurrency < 1 || c.Concurrency > 2 {
+		return c, errors.New("DIAG_EXTENDED_CONCURRENCY must be 1 or 2")
+	}
+	c.MaxBytes, err = envInt("DIAG_EVIDENCE_MAX_BYTES", 64<<20)
+	if err != nil || c.MaxBytes < 65536 || c.MaxBytes > 64<<20 {
+		return c, errors.New("DIAG_EVIDENCE_MAX_BYTES must be 65536-67108864")
+	}
+	// Burst traffic must stay within the metered sockets, including DNS.
+	if c.Extended || c.PublicTCP {
+		if addr, err := netip.ParseAddrPort(env("PUBLIC_DNS_ADDR", "1.1.1.1:53")); err != nil || addr.Port() == 0 {
+			return c, errors.New("PUBLIC_DNS_ADDR must be IP:port for diagnostic DNS")
+		}
+	}
+	if c.Extended {
+		if addr, err := netip.ParseAddrPort(env("LOCAL_DNS_ADDR", "127.0.0.1:53")); err != nil || addr.Port() == 0 {
+			return c, errors.New("LOCAL_DNS_ADDR must be IP:port for extended diagnostics")
+		}
+	}
+	c.WANSource = strings.TrimSpace(os.Getenv("WAN_COUNTER_SOURCE"))
+	if c.WANSource != "" {
+		for _, p := range plugins {
+			if p.ID == c.WANSource && (p.PushTokenEnv != "" || p.Scripts["read_radio"] != "" || p.Scripts["read_modem_state"] != "") {
+				return c, nil
+			}
+		}
+		return c, errors.New("WAN_COUNTER_SOURCE must name a configured telemetry plugin")
+	}
+	return c, nil
 }
 
 func (c Config) tcpControls() []TCPControl {

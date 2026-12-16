@@ -373,7 +373,7 @@ func (p *devicePlugin) run(ctx context.Context, capability string, args any) ([]
 	return p.invoke(ctx, capability, args, nil)
 }
 
-func (p *devicePlugin) invoke(ctx context.Context, capability string, args any, started *bool) ([]byte, error) {
+func (p *devicePlugin) invoke(ctx context.Context, capability string, args any, finishedAt *time.Time) ([]byte, error) {
 	script := p.Scripts[capability]
 	if script == "" {
 		return nil, errors.New("unsupported capability")
@@ -407,10 +407,11 @@ func (p *devicePlugin) invoke(ctx context.Context, capability string, args any, 
 	var progress diagnosticOutput
 	cmd.Stderr = &progress
 	if err = cmd.Start(); err == nil {
-		if started != nil {
-			*started = true
-		}
 		err = cmd.Wait()
+		// Stamp every process that ran, including failures, before releasing the device gate.
+		if finishedAt != nil {
+			*finishedAt = time.Now().UTC()
+		}
 	}
 	if err != nil {
 		lines := bytes.Split(progress.data.Bytes(), []byte("\n"))
@@ -513,6 +514,10 @@ func (p *devicePlugin) prepareBundledScripts() error {
 	return nil
 }
 
+func (p *devicePlugin) hasManagedStatus() bool {
+	return p.Managed && p.Scripts["read_modem_state"] != ""
+}
+
 func (c Config) managedDevice() *devicePlugin {
 	for _, p := range c.Plugins {
 		if p.Primary {
@@ -584,7 +589,8 @@ func (p *devicePlugin) fetch(ctx context.Context) (ModemSample, error) {
 func (p *devicePlugin) recoveryStatus(ctx context.Context) (recoveryModemStatus, error) {
 	ctx, flush := collectDeviceDiagnostics(ctx, "recovery", p.record)
 	defer flush()
-	raw, err := p.run(ctx, "read_modem_state", nil)
+	var observedAt time.Time
+	raw, err := p.invoke(ctx, "read_modem_state", nil, &observedAt)
 	if err != nil {
 		return recoveryModemStatus{}, err
 	}
@@ -594,6 +600,7 @@ func (p *devicePlugin) recoveryStatus(ctx context.Context) (recoveryModemStatus,
 		SwitchSafe      bool   `json:"switch_safe"`
 		HardwareID      string `json:"hardware_id"`
 		Radio           pluginRecord
+		Diagnostics     json.RawMessage
 	}
 	if strictJSON(raw, &result) != nil || !validRecoveryModemID(result.ID) || ((result.Safe || result.SwitchSafe) && result.SIM != "1" && result.SIM != "2") {
 		return recoveryModemStatus{}, errPluginRecord
@@ -602,7 +609,13 @@ func (p *devicePlugin) recoveryStatus(ctx context.Context) (recoveryModemStatus,
 	if result.HardwareID != "" && !validRecoveryModemID(result.HardwareID) {
 		return recoveryModemStatus{}, errPluginRecord
 	}
-	return recoveryModemStatus{ID: result.ID, HardwareID: result.HardwareID, SIM: result.SIM, Safe: result.Safe, SwitchSafe: result.SwitchSafe, Connected: result.Connected, FiveG: carrier == "5G NR", Fallback: carrier == "LTE"}, nil
+	status := recoveryModemStatus{ID: result.ID, HardwareID: result.HardwareID, SIM: result.SIM, Safe: result.Safe, SwitchSafe: result.SwitchSafe, Connected: result.Connected, FiveG: carrier == "5G NR", Fallback: carrier == "LTE"}
+	status.observedAt = observedAt
+	var detail *radioDetail
+	if strictJSON(result.Diagnostics, &detail) == nil && detail != nil && detail.valid() {
+		status.detail = detail
+	}
+	return status, nil
 }
 
 func (p *devicePlugin) simCards(ctx context.Context, id string) ([2]deviceSIMCard, error) {

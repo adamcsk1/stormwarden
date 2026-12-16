@@ -103,6 +103,7 @@ func probeAsset(ctx context.Context, target AssetTarget, dnsAddress string) Samp
 	sample.Target = assetSampleTarget(target)
 	if sample.Success {
 		if sample.Bytes == 0 {
+			sample.NetworkResult = "empty_asset"
 			sample.Success, sample.Severity, sample.Message = false, Error, "asset response was empty"
 		} else if sample.DurationMS > 5000 {
 			sample.Severity, sample.Message = Error, "asset load exceeded 5 seconds"

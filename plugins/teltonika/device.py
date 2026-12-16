@@ -223,13 +223,13 @@ def field(data, *aliases):
     return ""
 
 
-def signal(data, aliases):
+def signal(data, aliases, unit):
     for layer in fields(data):
         for key, raw in layer:
             if key not in aliases or type(raw) not in (str, float, int):
                 continue
             try:
-                number = float(str(raw).strip().removesuffix("dBm").removesuffix("dB"))
+                number = float(str(raw).strip().lower().removesuffix(unit))
             except ValueError:
                 continue
             if math.isfinite(number):
@@ -247,7 +247,8 @@ def radio(data):
         ("rscp", "dbm"),
         ("ecio", "db"),
     ):
-        number = signal(data, (key, "ec/io", "ec_io") if key == "ecio" else (key,))
+        names = (key, "ec/io", "ec_io") if key == "ecio" else (key,)
+        number = signal(data, names, units)
         if number is not None:
             record[f"{key}_{units}"] = number
     aliases = {
@@ -311,6 +312,95 @@ def radio(data):
     return record
 
 
+def unsigned(value, maximum=2**64 - 1):
+    if type(value) not in (str, int):
+        return None
+    text = str(value).strip()
+    if re.fullmatch(r"[0-9]{1,20}", text) and int(text) <= maximum:
+        return int(text)
+    return None
+
+
+def carrier(row, source, index):
+    if not isinstance(row, dict):
+        return None
+    item = {}
+    for key, rat, maximum in (
+        ("nr-arfcn", "NR", 3279165),
+        ("nr_arfcn", "NR", 3279165),
+        ("earfcn", "LTE", 262143),
+        ("arfcn", "", 3279165),
+    ):
+        channel = unsigned(row.get(key), maximum)
+        if channel is not None and (rat != "NR" or channel > 0):
+            item["channel"] = channel
+            if rat:
+                item["rat"] = rat
+            break
+    band = str(row.get("band", "")).strip()
+    if re.fullmatch(r"(?i)(?:(?:LTE|NR|5G NR) )?[bn]?[1-9][0-9]{0,2}", band):
+        item["band"] = band
+    if not item:
+        return None
+    item["key"] = f"{source}-{index}"
+    if type(row.get("primary")) is bool:
+        item["role"] = "primary" if row["primary"] else "secondary"
+    for key, maximum in (("pci", 1007), ("cell_id", 2**36 - 1), ("tac", 2**24 - 1)):
+        value = unsigned(
+            row.get({"pci": "pcid", "cell_id": "cellid"}.get(key), row.get(key)),
+            maximum,
+        )
+        if value is not None:
+            item[key] = value
+    width = re.fullmatch(r"(?i)(\d+(?:\.\d+)?)\s*MHz", str(row.get("bandwidth", "")))
+    if width and 0.001 <= float(width[1]) <= 400:
+        item["bandwidth_mhz"] = float(width[1])
+    for key, unit, low, high in (
+        ("rsrp", "dbm", -160, 0),
+        ("rsrq", "db", -50, 20),
+        ("rssi", "dbm", -160, 0),
+        ("sinr", "db", -50, 80),
+    ):
+        value = signal({key: row.get(key)}, (key,), unit)
+        if value is not None and low <= value <= high:
+            item[f"{key}_{unit}"] = value
+    return item
+
+
+def diagnostics(data):
+    # Each array is independent. A common band or PCI is not a join key.
+    result = {}
+    cells = []
+    for source in ("cell_info", "ca_signal"):
+        rows = data.get(source)
+        if isinstance(rows, list):
+            for index, row in enumerate(rows[:16]):
+                if item := carrier(row, source, index):
+                    cells.append(item)
+    if cells:
+        result["carriers"] = cells
+    if data.get("data_conn_state") in ("Connected", "Disconnected", "Unknown"):
+        result["data_state"] = data["data_conn_state"]
+    for key in ("netstate_id", "operator_state_id", "uptime_s", "reconnects"):
+        if (value := unsigned(data.get(key), 2**32 - 1)) is not None:
+            result[key] = value
+    if data.get("conntype") in ("5G (NSA)", "5G (SA)", "LTE", "4G", "5G"):
+        result["mode"] = data["conntype"]
+    for key in ("ca_active", "endc", "nr_active"):
+        if type(data.get(key)) is bool:
+            result[key] = data[key]
+    mcc, mnc = str(data.get("mcc", "")), str(data.get("mnc", ""))
+    if re.fullmatch("[0-9]{3}", mcc) and re.fullmatch("[0-9]{2,3}", mnc):
+        result["plmn"] = mcc + mnc
+    rx, tx = unsigned(data.get("rxbytes")), unsigned(data.get("txbytes"))
+    if rx is not None and tx is not None:
+        result["counters"] = {"point": "modem", "rx_bytes": rx, "tx_bytes": tx}
+        slot = str(data.get("active_sim", ""))
+        if slot in ("1", "2"):
+            result["counters"]["profile"] = "link-" + slot
+    return result or None
+
+
 def identifier(value):
     if (
         not isinstance(value, str)
@@ -343,6 +433,7 @@ def modem_state(data):
         "switch_safe": switch_safe,
         "connected": conn == "Connected",
         "radio": radio(data),
+        "diagnostics": diagnostics(data),
     }
     imei = str(data.get("imei", ""))
     if re.fullmatch(r"[0-9]{15}", imei) and len(set(imei)) > 1:
@@ -388,6 +479,7 @@ def execute(router, op, args):
                     version=1,
                     type="radio_sample",
                     observed_at=datetime.now(timezone.utc).isoformat(),
+                    diagnostics=diagnostics(device) if len(devices) == 1 else None,
                     **reading,
                 )
         raise ValueError("missing radio readings")

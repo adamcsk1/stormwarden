@@ -49,6 +49,7 @@ function regionFor(source) {
   const selector = source.dataset.region;
   if (!selector) return source;
   if (selector === 'next') return source.nextElementSibling;
+  if (selector === 'timeline') return source.closest('.timeline-slot');
   return document.querySelector(selector);
 }
 
@@ -89,10 +90,10 @@ export function mountPanels(root = document.body) {
   updateAges();
 }
 
-function refreshGroup(name) {
+function refreshGroup(name, options) {
   if (document.hidden) return;
   for (const panel of document.querySelectorAll(`[data-events~="${CSS.escape(name)}"]`)) {
-    if (!panel.hasAttribute('data-load')) loadPanel(panel);
+    if (!panel.hasAttribute('data-load')) loadPanel(panel, options);
   }
 }
 
@@ -117,7 +118,11 @@ export async function loadPanel(source, options = {}) {
   const detail = {source, pause: '', cancelRead: region => { if (!pending.get(region)?.form) cancel(region); }};
   if (!region.dispatchEvent(new CustomEvent('panel-request', {bubbles: true, cancelable: true, detail}))) return;
   const previous = pending.get(region);
-  if (previous && (auto || previous.form)) return;
+  if (previous && (auto || previous.form)) {
+    // The pending poll may already have read the state before the click.
+    if (options.refresh && previous.source === source && !previous.form) previous.refresh = true;
+    return;
+  }
   if (!form && region.querySelector('form[data-unsaved]')) return;
   const reason = auto && (detail.pause || paused(source));
   if (auto && (document.hidden || reason)) {
@@ -209,6 +214,7 @@ export async function loadPanel(source, options = {}) {
     if (initial) panel.querySelector('.loading')?.remove();
     feedback(error.validation ? source : panel, expired ? 'Session expired. Reload this page to sign in.' :
       form ? error.validation || 'Request failed. Check the current state before trying again.' :
+      error.status === 429 ? 'Server busy. Try again shortly.' :
       initial ? 'Could not load this section.' : 'Refresh failed. Last displayed values may be stale.', true,
     !expired && !form ? () => loadPanel(source, {...options, region, url: path}) : undefined);
     if (expired) {
@@ -230,6 +236,7 @@ export async function loadPanel(source, options = {}) {
     }
     document.dispatchEvent(new CustomEvent('panel-complete', {detail: {source, target: changed, success}}));
     if (eventName) refreshGroup(eventName);
+    if (request.refresh && success) loadPanel(source);
   }
 }
 
@@ -243,7 +250,7 @@ document.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (!button) return;
   if (button.dataset.source) loadPanel(button);
-  else if (button.id === 'refresh-view') refreshGroup('refresh-view');
+  else if (button.id === 'refresh-view') refreshGroup('refresh-view', {refresh: true});
 });
 document.addEventListener('input', event => {
   const form = event.target.closest('form');

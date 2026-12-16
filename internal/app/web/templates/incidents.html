@@ -1,11 +1,15 @@
 {{define "incidents.html"}}
 <div data-history-page="{{.Page}}">
+{{if .Windows}}<details><summary>Recent evidence windows, including short symptoms</summary>
+<ul class="evidence">{{range .Windows}}<li>{{.Text}}
+<button class="quiet" data-source="{{base}}/ui/windows/{{.ID}}" data-region="next">Load window #{{.ID}}</button><div class="timeline-slot"></div></li>{{end}}</ul></details>{{end}}
 {{if .Incidents}}<div class="incident-list">
 {{range .Incidents}}
 <article class="incident">
   {{if not $.ActiveOnly}}<time class="incident-start" datetime="{{isoTime .StartedAt}}">{{localTime .StartedAt}}</time>{{end}}
   <span class="badge {{.Severity}}">{{.Severity}}</span>
-  <div class="incident-content"><strong>{{.Summary}}</strong><p>{{if $.ActiveOnly}}{{localTime .StartedAt}} / {{end}}{{.Category}}{{if .Confidence}} / {{.Confidence}}{{end}} / {{if .EndedAt}}recovered{{else}}active{{end}}</p>
+  <div class="incident-content"><strong>{{.Summary}}</strong><p>{{if $.ActiveOnly}}{{localTime .StartedAt}} / {{end}}Alert category: {{.Category}} / {{if .EndedAt}}recovered{{else}}active{{end}}</p>
+    {{if .Classification}}<p>Diagnosis: {{.Classification}}{{if .Confidence}} ({{.Confidence}} confidence){{end}}</p>{{end}}
     <details id="incident-{{.ID}}"><summary>Evidence and timeline</summary>
       {{if .EvidenceItems}}<ul class="evidence">{{range .EvidenceItems}}<li>{{.}}</li>{{end}}</ul>{{end}}
       {{if .ContradictionItems}}<p class="muted">Contradictions</p><ul class="contradictions">{{range .ContradictionItems}}<li>{{.}}</li>{{end}}</ul>{{end}}

@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -125,6 +126,7 @@ func (a *App) routes() http.Handler {
 	mux.Handle("GET /ui/assets", a.requireAuth(http.HandlerFunc(a.assetsFragment)))
 	mux.Handle("GET /ui/incidents", a.requireAuth(http.HandlerFunc(a.incidentsFragment)))
 	mux.Handle("GET /ui/incidents/{id}", a.requireAuth(http.HandlerFunc(a.incidentDetailFragment)))
+	mux.Handle("GET /ui/windows/{id}", a.requireAuth(http.HandlerFunc(a.windowDetailFragment)))
 	mux.Handle("GET /ui/layers", a.requireAuth(http.HandlerFunc(a.layersFragment)))
 	mux.Handle("GET /ui/modem", a.requireAuth(http.HandlerFunc(a.modemFragment)))
 	mux.Handle("POST /ui/modem/fetch", a.requireAuth(http.HandlerFunc(a.fetchModem)))
@@ -341,11 +343,11 @@ func (a *App) summaryFragment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) windowSummary(ctx context.Context) (DashboardSummary, int, error) {
-	s := DashboardSummary{Severity: Info, Status: "Collecting data", Availability24: 100}
+	s := DashboardSummary{Severity: Info, Status: "Collecting data"}
 	cutoff := dbTime(time.Now().Add(-24 * time.Hour))
 	var total, successful int
 	err := a.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success),0)
-FROM samples WHERE probe_type='aggregate' AND created_at >= ?`, cutoff).Scan(&total, &successful)
+FROM samples WHERE probe_type='aggregate' AND forced=0 AND created_at >= ?`, cutoff).Scan(&total, &successful)
 	if err != nil {
 		return s, 0, err
 	}
@@ -373,10 +375,11 @@ func (a *App) latestNetwork(ctx context.Context, s *DashboardSummary) error {
 }
 
 func (a *App) dashboardSummary(ctx context.Context) (DashboardSummary, error) {
-	s, _, err := a.windowSummary(ctx)
+	s, total, err := a.windowSummary(ctx)
 	if err != nil {
 		return s, err
 	}
+	s.Cycles24 = total
 	if err := a.latestNetwork(ctx, &s); err != nil {
 		return s, err
 	}
@@ -403,20 +406,28 @@ type dnsPathView struct {
 }
 
 func (a *App) dnsPathsFragment(w http.ResponseWriter, r *http.Request) {
-	definitions := []struct{ target, label string }{
-		{"pihole", "Local DNS TCP"},
-		{"pihole-udp", "Local DNS UDP"},
-		{"public-dns", "Direct UDP"},
-		{"direct-doh", "Direct DoH"},
+	definitions := []struct{ kind, target, label string }{
+		{"dns", "pihole", "Local DNS TCP"},
+		{"dns", "pihole-udp", "Local DNS UDP"},
+		{"dns", "public-dns", "Direct UDP"},
+		{"doh", "direct-doh", "Direct DoH"},
 	}
 	paths := make([]dnsPathView, 0, len(definitions))
 	for _, definition := range definitions {
-		sample, err := latestSampleByTarget(r.Context(), a.db, definition.target)
+		sample, err := latestSampleByTarget(r.Context(), a.db, definition.kind, definition.target)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		paths = append(paths, dnsPathView{Label: definition.label, Sample: sample, Stale: sample != nil && time.Since(sample.CreatedAt) > 45*time.Second})
+	}
+	if a.cfg.Diagnostics.PublicTCP {
+		s, err := a.publicTCP(r.Context())
+		if err != nil {
+			http.Error(w, "DNS control unavailable", http.StatusInternalServerError)
+			return
+		}
+		paths = append(paths, dnsPathView{Label: "Direct TCP (diagnostic)", Sample: s, Stale: s != nil && time.Since(s.CreatedAt) > 45*time.Second})
 	}
 	a.render(w, "dns-paths.html", map[string]any{"Paths": paths})
 }
@@ -437,7 +448,7 @@ func (a *App) assetsFragment(w http.ResponseWriter, r *http.Request) {
 	}
 	assets := make([]assetPathView, 0, len(targets))
 	for _, target := range targets {
-		sample, err := latestSampleByTarget(r.Context(), a.db, assetSampleTarget(target))
+		sample, err := latestSampleByTarget(r.Context(), a.db, "asset", assetSampleTarget(target))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -477,20 +488,30 @@ func (a *App) incidentsFragment(w http.ResponseWriter, r *http.Request) {
 	for _, incident := range incidents {
 		views = append(views, a.toIncidentView(incident, false))
 	}
-	a.render(w, "incidents.html", map[string]any{"Incidents": views, "ActiveOnly": active, "Page": page, "DisplayPage": page + 1, "Previous": !active && page > 0, "PreviousPage": max(page-1, 0), "Next": hasMore, "NextPage": page + 1})
+	var windows []windowSummary
+	if !active && page == 0 {
+		windows = a.recentWindows(r.Context())
+	}
+	a.render(w, "incidents.html", map[string]any{"Windows": windows, "Incidents": views, "ActiveOnly": active, "Page": page, "DisplayPage": page + 1, "Previous": !active && page > 0, "PreviousPage": max(page-1, 0), "Next": hasMore, "NextPage": page + 1})
 }
 
 type incidentView struct {
 	Incident
-	EvidenceItems      []string
-	ContradictionItems []string
-	Events             string
-	Timeline           []string
+	Classification         string
+	WindowID               int64
+	EvidenceItems          []string
+	ContradictionItems     []string
+	Events                 string
+	Timeline               []string
+	Boundaries             []string
+	PreviousPage, NextPage int
+	HasPrevious, HasNext   bool
 }
 
 func (a *App) toIncidentView(incident Incident, withTimeline bool) incidentView {
 	view := incidentView{Incident: incident}
 	doc := parseEvidenceDoc(incident.Evidence)
+	view.Classification = doc.Classification
 	view.EvidenceItems, view.ContradictionItems = doc.Evidence, doc.Contradictions
 	if len(doc.Contradictions) == 0 && incident.Contradictions != "" {
 		view.ContradictionItems = strings.Split(incident.Contradictions, "\n")
@@ -500,19 +521,7 @@ func (a *App) toIncidentView(incident Incident, withTimeline bool) incidentView 
 		view.Events = incident.Evidence
 	}
 	if withTimeline {
-		end := time.Now()
-		if incident.EndedAt != nil {
-			end = incident.EndedAt.Add(30 * time.Second)
-		}
-		samples, _ := samplesBetween(context.Background(), a.db, incident.StartedAt.Add(-30*time.Second), end, 80)
-		source := radioIncidentSource(incident.Category)
-		modem, _ := modemSamplesBetween(context.Background(), a.db, incident.StartedAt.Add(-10*time.Minute), end, 20, source)
-		history, _ := a.recordHistory(context.Background(), incident.StartedAt.Add(-30*time.Second), end, 80, true, source)
-		var events []timelineEntry
-		for _, item := range history {
-			events = append(events, timelineEntry{item.Record.ObservedAt, item.Name + ": " + item.Record.Summary()})
-		}
-		view.Timeline = formatIncidentTimeline(samples, modem, a.cfg.Timezone, events...)
+		a.incidentTimeline(context.Background(), &view, 0)
 	}
 	return view
 }
@@ -536,12 +545,61 @@ func formatIncidentTimeline(samples []Sample, modem []ModemSample, loc *time.Loc
 		if s.ProbeType == "icmp-burst" && s.Mbps > 0 {
 			state = "LOSS"
 		}
-		detail := fmt.Sprintf("%.0f ms", s.DurationMS)
-		if s.ProbeType == "icmp-burst" && s.Mbps > 0 {
-			detail = fmt.Sprintf("%.0f%%", s.Mbps)
+		detail := "-"
+		if s.ProbeType == "icmp-burst" && s.Bytes > 0 {
+			detail = fmt.Sprintf("%.0f%% loss", s.Mbps)
+		} else if s.HasDuration() {
+			detail = fmt.Sprintf("%.0f ms", s.DurationMS)
 		}
-		if retransmissionSuspected(s.ConnectMS) || retransmissionSuspected(s.DurationMS) {
-			detail += "  tcp_retransmission_suspected"
+		if s.ProbeStage != "" {
+			detail += "  " + s.ProbeStage + " " + s.NetworkResult
+		}
+		if s.ID > 0 {
+			detail += fmt.Sprintf("  #%d", s.ID)
+		}
+		if ev := s.connectEvidence(); ev == retryConfirmed || ev == retrySuspected {
+			detail += "  " + string(ev)
+		}
+		if s.details != nil && s.details.Forced {
+			detail += " forced"
+		}
+		if d := s.details; d != nil && d.Version > 0 {
+			if d.Peer != "" {
+				detail += fmt.Sprintf(" %s IPv%d", d.Peer, d.Family)
+			}
+			if d.Protocol != "" {
+				detail += " " + d.Protocol
+			}
+			if d.SocketStatus != "" {
+				detail += " tcp_info=" + d.SocketStatus
+			}
+			if d.ConnectRetries != nil {
+				detail += fmt.Sprintf(" connect retries %d", *d.ConnectRetries)
+			}
+			if s.TLSMS > 0 {
+				detail += fmt.Sprintf(" TLS %.1f ms", s.TLSMS)
+			}
+			if s.TTFBMS > 0 {
+				detail += fmt.Sprintf(" TTFB %.1f ms", s.TTFBMS)
+			}
+			if s.ConnectMS > 0 {
+				detail += fmt.Sprintf(" connect %.1f ms", s.ConnectMS)
+			}
+			if d.ResolveMS != nil {
+				detail += fmt.Sprintf(" resolution %.1f ms", *d.ResolveMS)
+			}
+			if d.WriteMS != nil {
+				detail += fmt.Sprintf(" write %.1f ms", *d.WriteMS)
+			}
+			if d.ReadMS != nil {
+				detail += fmt.Sprintf(" read %.1f ms", *d.ReadMS)
+			}
+			if d.BodyMS != nil {
+				detail += fmt.Sprintf(" body %.1f ms", *d.BodyMS)
+			}
+			if d.DataRetries != nil && *d.DataRetries > 0 {
+				detail += fmt.Sprintf(" established retransmissions %d", *d.DataRetries)
+			}
 		}
 		entries = append(entries, timelineEntry{at: s.CreatedAt, line: fmt.Sprintf("%-22s %-8s %s", s.Target, state, detail)})
 	}
@@ -573,7 +631,26 @@ func (a *App) incidentDetailFragment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "incident not found", http.StatusNotFound)
 		return
 	}
-	a.render(w, "incident-detail.html", a.toIncidentView(*incident, true))
+	a.renderTimeline(w, r, a.toIncidentView(*incident, false))
+}
+
+func (a *App) windowDetailFragment(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		http.NotFound(w, r)
+		return
+	}
+	a.renderTimeline(w, r, incidentView{WindowID: id})
+}
+
+func (a *App) renderTimeline(w http.ResponseWriter, r *http.Request, view incidentView) {
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	a.incidentTimeline(r.Context(), &view, max(0, min(page, 100000)))
+	if view.WindowID != 0 && len(view.Boundaries) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	a.render(w, "incident-detail.html", view)
 }
 
 func (a *App) layersFragment(w http.ResponseWriter, r *http.Request) {
@@ -590,7 +667,7 @@ func (a *App) layersFragment(w http.ResponseWriter, r *http.Request) {
 	}
 	layers := make([]layer, 0, len(defs)+6)
 	for _, def := range defs {
-		sample, err := latestSampleByTarget(r.Context(), a.db, def.target)
+		sample, err := latestSampleByTarget(r.Context(), a.db, "icmp-burst", def.target)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -598,17 +675,43 @@ func (a *App) layersFragment(w http.ResponseWriter, r *http.Request) {
 		layers = append(layers, layer{Label: def.label, Sample: sample, Stale: sample != nil && time.Since(sample.CreatedAt) > 10*time.Minute})
 	}
 	for _, control := range a.cfg.tcpControls() {
-		sample, err := latestSampleByTarget(r.Context(), a.db, tcpSampleTarget(control.Name))
+		sample, err := latestSampleByTarget(r.Context(), a.db, "tcp", tcpSampleTarget(control.Name))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if sample != nil && sample.details != nil && sample.details.Version > 0 {
+			d := sample.details
+			sample.Message += fmt.Sprintf(" · %s · %s", d.Peer, sample.connectEvidence())
+			if d.SocketStatus != "" {
+				sample.Message += " · TCP_INFO " + d.SocketStatus
+			}
+		}
 		layers = append(layers, layer{Label: "TCP " + control.Name, Sample: sample, Stale: sample != nil && time.Since(sample.CreatedAt) > 45*time.Second})
+	}
+	if a.cfg.Diagnostics.Pair {
+		var raw string
+		var m measuredSample
+		if a.db.QueryRowContext(r.Context(), `SELECT record FROM diagnostic_observations WHERE kind='pair' AND source='http' ORDER BY created_at DESC,id DESC LIMIT 1`).Scan(&raw) == nil && json.Unmarshal([]byte(raw), &m) == nil {
+			m.Message = m.Comparison + " · " + m.NetworkLabel()
+			if m.IsProbeHealth() {
+				m.Message = m.Comparison + " · " + m.ControlLabel()
+			}
+			layers = append(layers, layer{Label: "Persistent HTTP (diagnostic)", Sample: &m.Sample, Stale: time.Since(m.CreatedAt) > time.Minute})
+		}
 	}
 	a.netMu.RLock()
 	info := a.netInfo
 	a.netMu.RUnlock()
-	a.render(w, "layers.html", map[string]any{"Layers": layers, "Net": info})
+	view := map[string]any{"Layers": layers, "Net": info}
+	if source := a.cfg.Diagnostics.WANSource; source != "" {
+		view["WANSource"] = source
+		view["WAN"] = "No WAN observation available"
+		if detail, at, err := latestWANDetail(r.Context(), a.db, source); err == nil {
+			view["WAN"], view["WANTime"], view["WANStale"] = detail.summary(), at, time.Since(at) > a.wanFreshness(source, detail)
+		}
+	}
+	a.render(w, "layers.html", view)
 }
 
 func radioText(v *float64, unit string, prec int) string {
@@ -698,6 +801,15 @@ func (a *App) writeModem(w http.ResponseWriter, r *http.Request, fetchErr string
 	view := map[string]any{"Configured": true, "Samples24": stats.Samples, "Error": fetchErr}
 	if templateName == "modem-summary.html" {
 		view["Recovery"] = a.modemRecoveryView(r.Context())
+	} else if detail, at, err := latestRadioDetail(r.Context(), a.db, a.deviceID()); err == nil {
+		view["Carriers"] = detail.Carriers
+		if detail.Status == "carrier_only" && a.historyOwner().cfg.Diagnostics.WANSource == a.deviceID() {
+			view["RadioDetail"], view["RadioTime"], view["RadioStale"] = detail.summary(), at, time.Since(at) > a.wanFreshness(a.deviceID(), detail)
+			detail, at, err = radioDetailAt(r.Context(), a.db, a.deviceID(), at, true)
+		}
+		if err == nil {
+			view["WAN"], view["WANTime"], view["WANStale"] = detail.summary(), at, time.Since(at) > a.wanFreshness(a.deviceID(), detail)
+		}
 	}
 	if sample != nil {
 		view["Sample"] = sample
@@ -731,6 +843,15 @@ func (a *App) writeModem(w http.ResponseWriter, r *http.Request, fetchErr string
 }
 
 func (a *App) compareFragment(w http.ResponseWriter, r *http.Request) {
+	slot := a.historyOwner().reportSlot
+	select {
+	case slot <- struct{}{}:
+		defer func() { <-slot }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "Another report is running. Please retry shortly.", http.StatusTooManyRequests)
+		return
+	}
 	now := time.Now()
 	rangeName := r.URL.Query().Get("range")
 	var aFrom, aTo, bFrom, bTo time.Time
@@ -745,9 +866,32 @@ func (a *App) compareFragment(w http.ResponseWriter, r *http.Request) {
 		aFrom, aTo = now.Add(-24*time.Hour), now
 		bFrom, bTo = now.Add(-48*time.Hour), now.Add(-24*time.Hour)
 	}
-	left, right := periodStats(r.Context(), a.db, aFrom, aTo), periodStats(r.Context(), a.db, bFrom, bTo)
-	left.Label, right.Label = labelA, labelB
-	a.render(w, "compare.html", map[string]any{"A": left, "B": right, "Range": rangeName})
+	ctx := r.Context()
+	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		http.Error(w, "Comparison unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer tx.Rollback()
+	name := "compare.html"
+	var data map[string]any
+	if r.URL.Query().Get("evidence") == "1" {
+		name = "comparison-evidence.html"
+		data = map[string]any{
+			"LabelA": labelA, "LabelB": labelB,
+			"A": networkReport(ctx, tx, aFrom, aTo),
+			"B": networkReport(ctx, tx, bFrom, bTo),
+		}
+	} else {
+		left, right := periodStats(ctx, tx, aFrom, aTo), periodStats(ctx, tx, bFrom, bTo)
+		left.Label, right.Label = labelA, labelB
+		data = map[string]any{"A": left, "B": right, "Range": rangeName}
+	}
+	if err := tx.Commit(); err != nil {
+		http.Error(w, "Comparison unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	a.render(w, name, data)
 }
 
 func (a *App) createAnnotation(w http.ResponseWriter, r *http.Request) {
@@ -756,7 +900,19 @@ func (a *App) createAnnotation(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request", http.StatusForbidden)
 		return
 	}
-	if err := insertAnnotation(r.Context(), a.db, r.FormValue("note")); err != nil {
+	if kind := r.FormValue("kind"); kind != "" {
+		start, e1 := time.Parse(time.RFC3339, r.FormValue("start"))
+		end, e2 := time.Parse(time.RFC3339, r.FormValue("end"))
+		note := strings.TrimSpace(r.FormValue("note"))
+		if e1 != nil || e2 != nil || !start.Before(end) || (kind != "maintenance" && kind != "power_loss" && kind != "experiment" && kind != "planned_change") || note == "" || len([]rune(note)) > 500 {
+			http.Error(w, "Provide a note and an ordered RFC3339 interval with time zone.", http.StatusBadRequest)
+			return
+		}
+		if _, err := a.db.ExecContext(r.Context(), `INSERT INTO diagnostic_intervals(start_at,end_at,kind,label) VALUES(?,?,?,?)`, dbTime(start), dbTime(end), kind, note); err != nil {
+			http.Error(w, "could not save network interval", http.StatusInternalServerError)
+			return
+		}
+	} else if err := insertAnnotation(r.Context(), a.db, r.FormValue("note")); err != nil {
 		if errors.Is(err, errAnnotationRequired) || errors.Is(err, errAnnotationTooLong) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		} else {
@@ -781,6 +937,8 @@ func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, templateNam
 	info := a.netInfo
 	a.netMu.RUnlock()
 	notes, _ := recentAnnotations(r.Context(), a.db, 8)
+	periods, _ := intervals(r.Context(), a.db, time.Time{}, time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC))
+	periods = periods[max(0, len(periods)-8):]
 	var cards []healthCardView
 	if dns := a.dnsHealthView(s.CSRF); dns.Configured {
 		cards = append(cards, dns)
@@ -793,7 +951,7 @@ func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, templateNam
 			return
 		}
 	}
-	a.render(w, templateName, map[string]any{"Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Mail": mail, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "MQTTHealth": a.mqttHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
+	a.render(w, templateName, map[string]any{"Intervals": periods, "EvidenceHealth": a.evidenceHealth(), "Diagnostics": a.cfg.Diagnostics, "Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Mail": mail, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "MQTTHealth": a.mqttHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
 }
 
 type emailPreferences struct {

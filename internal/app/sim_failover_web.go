@@ -87,7 +87,7 @@ func (a *App) saveFailover(w http.ResponseWriter, r *http.Request) {
 			saveError("Wait for SIM verification before changing the enabled policy.", 409)
 			return
 		}
-		status, err := a.device.recoveryStatus(ctx)
+		status, err := a.readModemStatus(ctx, now)
 		if err != nil || !status.SwitchSafe || (status.SIM != "1" && status.SIM != "2") {
 			saveError("Cannot verify the active SIM.", 409)
 			return

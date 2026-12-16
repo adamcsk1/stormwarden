@@ -31,7 +31,7 @@ func TestChartObservationsAndEvents(t *testing.T) {
 		t.Fatal("unexpected empty window")
 	}
 	sample := func(kind, target string, ok bool, ms int, at time.Time) {
-		run(`INSERT INTO samples(created_at,probe_type,target,success,severity,connect_ms) VALUES(?,?,?,?,'info',?)`, dbTime(at), kind, target, ok, ms)
+		run(`INSERT INTO samples(created_at,probe_type,target,success,severity,connect_ms,probe_details) VALUES(?,?,?,?,'info',?,'{"v":1}')`, dbTime(at), kind, target, ok, ms)
 	}
 	sample("dns", "wan", false, 0, start)
 	sample("dns", "wan", true, 0, start)
@@ -83,8 +83,8 @@ func TestPopulatedWeekCharts(t *testing.T) {
 	start := end.Add(-7 * 24 * time.Hour)
 	// A TCP check every 15 seconds for a full week.
 	_, err := a.db.Exec(`WITH RECURSIVE ticks(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ticks WHERE i<40319)
-INSERT INTO samples(created_at,probe_type,target,success,severity,connect_ms)
-SELECT strftime('%Y-%m-%dT%H:%M:%S',?+15*i,'unixepoch')||'.000000000Z','tcp','wan',1,'info',20 FROM ticks`, start.Unix())
+INSERT INTO samples(created_at,probe_type,target,success,severity,connect_ms,probe_details)
+SELECT strftime('%Y-%m-%dT%H:%M:%S',?+15*i,'unixepoch')||'.000000000Z','tcp','wan',1,'info',20,'{"v":1}' FROM ticks`, start.Unix())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +129,40 @@ func TestChartProbeMalfunctionsAreNotObservations(t *testing.T) {
 	}
 }
 
+func TestTCPConnectStatisticsExcludeLegacyDials(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+	end := time.Now().UTC()
+	start := end.Add(-time.Hour)
+	for i, detail := range []*probeDetails{nil, {}, newDetails("tcp")} {
+		s := tcpSample("one", Info, 200, true)
+		s.CreatedAt, s.details = start.Add(time.Duration(i)*time.Second), detail
+		if i == 2 {
+			s.ConnectMS = 10
+		}
+		if err := insertSample(ctx, a.db, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := loadBaseline(ctx, a.db)
+	if err != nil || b.TCPMedian != 10 || b.TCPP95 != 10 {
+		t.Errorf("whole-dial history distorted connect baseline: %+v, %v", b, err)
+	}
+	if s := periodStats(ctx, a.db, start, end); s.TCPTimings != 1 || s.TCPMedian != 10 || s.TCPP95 != 10 || s.TCPP99 != 10 {
+		t.Errorf("mixed connect statistics: %+v", s)
+	}
+	if s := periodStats(ctx, a.db, start, start.Add(2*time.Second)); s.TCPTimings != 0 {
+		t.Error("legacy-only period claimed a measured connect time")
+	}
+	v, err := a.chartData(ctx, end, "24h", "tcp:one", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Series[1].Count != 3 || v.Series[3].Count != 1 || v.Series[3].High != 10 {
+		t.Fatalf("expected three checks but only one measured connect: checks=%d timings=%d high=%v", v.Series[1].Count, v.Series[3].Count, v.Series[3].High)
+	}
+}
+
 func TestComparisonDistinguishesUnobservedFromHealthy(t *testing.T) {
 	a := newTestApp(t)
 	ctx := context.Background()
@@ -140,8 +174,8 @@ func TestComparisonDistinguishesUnobservedFromHealthy(t *testing.T) {
 		{CreatedAt: start, ProbeType: "http", Success: true, ConnectMS: 20},
 		{CreatedAt: previous, ProbeType: "dns", Success: true},
 		{CreatedAt: previous, ProbeType: "http", ProbeControl: probeInternalError},
-		{CreatedAt: start, ProbeType: "tcp", Success: false, ConnectMS: 999},
-		{CreatedAt: previous, ProbeType: "tcp", Success: true, ConnectMS: 12},
+		{CreatedAt: start, ProbeType: "tcp", Success: false, ConnectMS: 999, details: newDetails("tcp")},
+		{CreatedAt: previous, ProbeType: "tcp", Success: true, ConnectMS: 12, details: newDetails("tcp")},
 	} {
 		if err := insertSample(ctx, a.db, sample); err != nil {
 			t.Fatal(err)
@@ -151,7 +185,7 @@ func TestComparisonDistinguishesUnobservedFromHealthy(t *testing.T) {
 	w := httptest.NewRecorder()
 	a.render(w, "compare.html", map[string]any{"A": current, "B": prior, "Range": "24h"})
 	for _, row := range []string{
-		"DNS fail</td><td>No observations</td><td>0.0%", "HTTP connect fail</td><td>0.0%</td><td>No observations",
+		"DNS fail</td><td>No observations</td><td>0.0%", "HTTP failed or connect &gt;250 ms</td><td>0.0%</td><td>No observations",
 		"TCP median</td><td>No observations</td><td>12.0 ms", "TCP P95</td><td>No observations</td><td>12.0 ms", "TCP P99</td><td>No observations</td><td>12.0 ms",
 	} {
 		if !strings.Contains(w.Body.String(), row) {
@@ -160,7 +194,7 @@ func TestComparisonDistinguishesUnobservedFromHealthy(t *testing.T) {
 	}
 	report := buildExportSummary(time.UTC, start, end, "", 0, 0, 0, 0, 0, 0, 0, coverageInfo{}, nil, current, prior, nil)
 	for _, line := range []string{
-		"DNS fail: No observations vs 0.00%", "HTTP connect fail: 0.00% vs No observations",
+		"DNS fail: No observations vs 0.00%", "HTTP failed or connect >250 ms: 0.00% vs No observations",
 		"TCP median: No observations vs 12 ms", "TCP P95: No observations vs 12 ms",
 	} {
 		if !strings.Contains(report, line) {

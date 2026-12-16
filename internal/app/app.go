@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 )
 
 type App struct {
+	evidence           diagnosticState
 	mqttStop           context.CancelFunc
 	mqttDone           chan struct{}
 	mqttHealthMu       sync.RWMutex
@@ -37,7 +40,9 @@ type App struct {
 	assetMu            sync.Mutex
 	incidentMu         sync.Mutex
 	dataMu             sync.RWMutex
+	reportSlot         chan struct{}
 	historyGeneration  atomic.Uint64
+	historyClearedAt   time.Time
 	healthMu           sync.RWMutex
 	lastPersist        time.Time
 	lastPersistAttempt time.Time
@@ -170,6 +175,7 @@ func runConcurrentProbes(ctx context.Context, timeout time.Duration, probes []pr
 }
 
 func New(cfg Config, logger *slog.Logger) (*App, error) {
+	cfg.Diagnostics.defaults()
 	db, err := openDB(cfg.DataPath)
 	if err != nil {
 		return nil, err
@@ -206,7 +212,7 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		if !target.CacheBust {
 			continue
 		}
-		if sample, sampleErr := latestSampleByTarget(context.Background(), db, assetSampleTarget(target)); sampleErr == nil && sample != nil && sample.CreatedAt.After(lastCacheBustProbe) {
+		if sample, sampleErr := latestSampleByTarget(context.Background(), db, "asset", assetSampleTarget(target)); sampleErr == nil && sample != nil && sample.CreatedAt.After(lastCacheBustProbe) {
 			lastCacheBustProbe = sample.CreatedAt
 		}
 	}
@@ -239,6 +245,7 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	a := &App{
 		cfg: cfg, db: db, logger: logger, startedAt: time.Now(), sessions: sessions, exportJobs: make(chan exportJob, 16), loginLimiter: newLoginLimiter(), lastTransfer: lastTransfer, lastAssetProbe: lastAssetProbe, nextCacheBustProbe: lastCacheBustProbe.Add(cacheBustInterval), lastPersist: lastPersist, incidentStates: make(map[string]*incidentState),
 		burst: newBurstLimiter(cfg.BurstCooldown), traceLimit: newBurstLimiter(cfg.TracerouteCooldown),
+		reportSlot: make(chan struct{}, 1),
 	}
 	a.refreshNetInfo()
 	configured := cfg.Plugins
@@ -289,6 +296,10 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 		a.Close()
 		return nil, err
 	}
+	if err := a.initDiagnostics(); err != nil {
+		a.Close()
+		return nil, err
+	}
 	return a, nil
 }
 
@@ -320,6 +331,7 @@ func initializeAssetSettings(ctx context.Context, db *sql.DB, configuredDefault 
 }
 
 func (a *App) Close() error {
+	a.evidence.stop()
 	if a.mqttStop != nil {
 		a.mqttStop()
 		<-a.mqttDone
@@ -341,20 +353,41 @@ func Annotate(note string) error {
 	return insertAnnotation(context.Background(), db, note)
 }
 
+func (a *App) historyOwner() *App {
+	if a.host != nil {
+		return a.host
+	}
+	return a
+}
+
 func (a *App) clearRecordedData(ctx context.Context) error {
+	// Forced transfers, manual diagnostics and scheduled assets run outside probeMu.
+	// Wait for them first so normal cycles can continue while a manual run finishes.
+	a.forceMu.Lock()
+	defer a.forceMu.Unlock()
+	a.assetMu.Lock()
+	defer a.assetMu.Unlock()
+	a.probeMu.Lock()
+	defer a.probeMu.Unlock()
 	// Finish any in-flight digest before clearing its source history and retry state.
 	a.mailMu.Lock()
 	defer a.mailMu.Unlock()
-	a.dataMu.Lock()
-	defer a.dataMu.Unlock()
+	// Incident opening can persist a radio reading while holding incidentMu.
 	a.incidentMu.Lock()
 	defer a.incidentMu.Unlock()
+	a.dataMu.Lock()
+	defer a.dataMu.Unlock()
 	a.mqttDNSMu.Lock()
 	defer a.mqttDNSMu.Unlock()
 	if err := clearRecordedData(ctx, a.db); err != nil {
 		return err
 	}
 	a.historyGeneration.Add(1)
+	a.historyClearedAt = time.Now()
+	a.evidence.clear()
+	for _, device := range a.devices {
+		device.evidence.wan.clear()
+	}
 	if a.dnsAPI != nil {
 		delete(a.mqttDNS, "state/plugins/"+a.dnsAPI.plugin.ID+"/dns/correlation")
 	}
@@ -442,6 +475,7 @@ func (a *App) runAssetProbeCycleAt(ctx context.Context, cycleAt time.Time) {
 }
 
 func (a *App) runAssets(ctx context.Context, cycleAt time.Time, forceAll, cacheBustOnly bool) error {
+	ctx = a.measurementContext(ctx)
 	a.assetMu.Lock()
 	defer a.assetMu.Unlock()
 	if ctx.Err() != nil {
@@ -486,7 +520,13 @@ func (a *App) runAssets(ctx context.Context, cycleAt time.Time, forceAll, cacheB
 	issues := make([]Sample, 0, len(samples))
 	observed := make(map[string]bool, len(samples))
 	for _, sample := range samples {
-		if err := insertSample(ctx, a.db, sample); err != nil {
+		if forceAll || cacheBustOnly {
+			if sample.details == nil {
+				sample.details = &probeDetails{}
+			}
+			sample.details.Forced = true
+		}
+		if err := storeSample(ctx, a.db, &sample); err != nil {
 			a.logger.Error("asset sample persistence failed", "error", err)
 		}
 		name := assetSampleName(sample.Target)
@@ -518,7 +558,8 @@ func (a *App) scheduler(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case at := <-ticker.C:
+			a.evidence.lag.Store(time.Since(at).Milliseconds())
 			a.runProbeCycle(ctx)
 		}
 	}
@@ -528,10 +569,16 @@ func (a *App) maintenance(ctx context.Context) {
 	a.runMaintenance(ctx)
 	ticker := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()
+	evidence := time.NewTicker(5 * time.Minute)
+	defer evidence.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-evidence.C:
+			if err := expireDiagnostics(ctx, a.db, dbTime(time.Now().Add(-a.cfg.Diagnostics.Retention))); err != nil {
+				a.logger.Error("diagnostic retention failed", "error", err)
+			}
 		case <-ticker.C:
 			a.runMaintenance(ctx)
 		}
@@ -577,6 +624,8 @@ type incidentState struct {
 	peakIssue                Sample
 }
 
+const routineProbeTimeout = 10 * time.Second
+
 func (a *App) runProbeCycle(ctx context.Context) {
 	a.runProbeCycleForce(ctx, false)
 }
@@ -585,6 +634,7 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 	if force {
 		a.probeMu.Lock()
 	} else if !a.probeMu.TryLock() {
+		a.evidence.skipped.Add(1)
 		return
 	}
 	defer a.probeMu.Unlock()
@@ -592,6 +642,7 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 		return
 	}
 
+	ctx = a.measurementContext(ctx)
 	probes := []probeFunc{
 		{ProbeType: "dns", Target: "pihole", Run: func(probeCtx context.Context) Sample { return probeDNSTCP(probeCtx, "pihole", a.cfg.LocalDNSAddr) }},
 		{ProbeType: "dns", Target: "pihole-udp", Run: func(probeCtx context.Context) Sample { return probeDNS(probeCtx, "pihole-udp", a.cfg.LocalDNSAddr) }},
@@ -608,13 +659,42 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 		}})
 	}
 	batchStarted := time.Now()
-	samples := runConcurrentProbes(ctx, 10*time.Second, probes)
+	cycle := observationID()
+	var fresh chan Sample
+	if !force {
+		fresh = a.startComparisons(ctx, batchStarted, cycle)
+	}
+	samples := runConcurrentProbes(ctx, routineProbeTimeout, probes)
 	batchFinished := time.Now()
 	if ctx.Err() != nil {
+		if fresh != nil {
+			close(fresh)
+		}
 		return
 	}
 	a.observeRecoveryNetwork(samples, batchFinished)
 	a.observeSIMNetwork(samples, batchStarted, batchFinished)
+	for i := range samples {
+		s := &samples[i]
+		if s.details == nil {
+			s.details = newDetails("")
+		}
+		s.details.Cycle, s.details.Forced = cycle, force
+	}
+	batchErr := a.recordBatch(ctx, samples, batchFinished, force)
+	if batchErr != nil {
+		a.logger.Error("routine batch persistence failed", "error", batchErr)
+	}
+	if fresh != nil {
+		for _, s := range samples {
+			if s.ProbeType == "http" && batchErr == nil {
+				fresh <- s
+				break
+			}
+		}
+		close(fresh)
+	}
+	routineCount := len(samples)
 	profile, err := setting(ctx, a.db, "profile")
 	if err != nil {
 		profile = "low"
@@ -632,15 +712,27 @@ func (a *App) runProbeCycleForce(ctx context.Context, force bool) {
 	if !force {
 		samples = append(samples, a.maybeBurst(ctx, samples)...)
 	}
-	for _, sample := range samples {
-		if err := insertSample(ctx, a.db, sample); err != nil {
+	linked := slices.ContainsFunc(samples[:routineCount], func(s Sample) bool { return s.windowID != 0 })
+	for i := routineCount; i < len(samples); i++ {
+		sample := &samples[i]
+		if sample.details != nil {
+			sample.details.Cycle = cycle
+		}
+		if err := storeSample(ctx, a.db, sample); err != nil {
 			a.logger.Error("sample persistence failed", "error", err)
+		} else if !linked && !force && sample.ProbeType == "icmp-burst" && sample.Mbps > 0 && sample.Bytes > 0 {
+			if err := a.pointWindow(ctx, a.db, sample.CreatedAt, "icmp_loss", sample.Target, fmt.Sprintf("ICMP loss %.1f%%", sample.Mbps), sample.ID); err != nil {
+				a.evidence.dropped.Add(1)
+			}
+			linked = true
 		}
 	}
 	aggregate, issues, observed := a.diagnoseSamples(samples)
+	aggregate.details = &probeDetails{Version: 1, Cycle: cycle, Forced: force}
+	aggregate.sockets = nil
 	a.correlateDNSIncident(ctx, issues)
 	err = insertSample(ctx, a.db, aggregate)
-	a.recordPersistAttempt(time.Now(), err)
+	a.recordPersistAttempt(time.Now(), errors.Join(batchErr, err))
 	if err != nil {
 		a.logger.Error("aggregate persistence failed", "error", err)
 	}
@@ -657,6 +749,7 @@ func (a *App) recordPersistAttempt(at time.Time, err error) {
 }
 
 func (a *App) runForced(ctx context.Context, mode string) (string, error) {
+	ctx = a.measurementContext(ctx)
 	if !a.forceMu.TryLock() {
 		return "", errors.New("Already running.")
 	}
@@ -706,6 +799,7 @@ func (a *App) runForcedDiag(ctx context.Context) {
 }
 
 func (a *App) forceTransfer(ctx context.Context) {
+	ctx = a.measurementContext(ctx)
 	a.transferMu.Lock()
 	defer a.transferMu.Unlock()
 	if ctx.Err() != nil {
@@ -721,11 +815,12 @@ func (a *App) forceTransfer(ctx context.Context) {
 	limit := profileTransferBytes(profile)
 	transferCtx, cancel := context.WithTimeout(ctx, transferProbeTimeout(limit))
 	sample := probeHTTPStatusResolver(transferCtx, "transfer", transferURL(a.cfg.TransferURL, limit), limit, http.StatusOK, a.cfg.HTTPDNSAddr)
+	sample.details.Forced = true
 	cancel()
 	if ctx.Err() != nil {
 		return
 	}
-	if err := insertSample(ctx, a.db, sample); err != nil {
+	if err := storeSample(ctx, a.db, &sample); err != nil {
 		a.logger.Error("sample persistence failed", "error", err)
 	}
 	var issues []Sample
@@ -742,6 +837,10 @@ func (a *App) forceTransfer(ctx context.Context) {
 
 func (a *App) insertSamples(ctx context.Context, samples []Sample) {
 	for _, sample := range samples {
+		if sample.details == nil {
+			sample.details = &probeDetails{}
+		}
+		sample.details.Forced = true
 		if err := insertSample(ctx, a.db, sample); err != nil {
 			a.logger.Error("sample persistence failed", "error", err)
 		}
@@ -776,33 +875,25 @@ func (a *App) aggregateSample(samples []Sample) Sample {
 
 func (a *App) diagnoseSamples(samples []Sample) (Sample, []Sample, map[string]bool) {
 	aggregate := Sample{CreatedAt: time.Now(), ProbeType: "aggregate", Target: "internet", Severity: Info, Success: true, Message: "healthy"}
-	byTarget := make(map[string]Sample)
-	var httpSample, transfer Sample
-	hasHTTP, hasTransfer := false, false
+	// Alert routing and probe-health handling use the original named controls.
+	// Only the diagnostic classifier filters missing measurements and merges peers.
+	controls := extractControls(samples, false)
+	alertClass, alertSeverity := controls.legacyAlert()
+	diagnosis := classify(Snapshot{Samples: samples, Baseline: a.currentBaseline(context.Background(), samples)})
+	var transfer Sample
+	hasTransfer := false
 	for _, sample := range samples {
-		if sample.ProbeType == "dns" || sample.ProbeType == "doh" {
-			byTarget[sample.Target] = sample
-		}
-		if sample.ProbeType == "http" {
-			httpSample, hasHTTP = sample, true
-		}
 		if sample.ProbeType == "transfer" {
 			transfer, hasTransfer = sample, true
 		}
 	}
-	pihole, hasPiHole := byTarget["pihole"]
-	piholeUDP, hasPiHoleUDP := byTarget["pihole-udp"]
-	publicDNS, hasPublic := byTarget["public-dns"]
-	doh, hasDoH := byTarget["direct-doh"]
-	var tcpSamples []Sample
-	for _, sample := range samples {
-		if sample.ProbeType == "tcp" {
-			tcpSamples = append(tcpSamples, sample)
-		}
-	}
-	hasTCP := len(tcpSamples) > 0
-	tcp, anyTCPSuccess, allTCPFailed := worstTCP(tcpSamples)
-	diagnosis := classify(Snapshot{Samples: samples, Baseline: a.currentBaseline(context.Background())})
+	pihole, hasPiHole := controls.pihole, controls.hasPihole
+	piholeUDP, hasPiHoleUDP := controls.piholeUDP, controls.hasPiholeUDP
+	publicDNS, hasPublic := controls.publicDNS, controls.hasPublic
+	doh, hasDoH := controls.doh, controls.hasDoH
+	httpSample, hasHTTP := controls.http, controls.hasHTTP
+	hasTCP := len(controls.tcp) > 0
+	tcp, anyTCPSuccess, allTCPFailed := worstTCP(controls.tcp)
 	var issues []Sample
 	observed := map[string]bool{
 		"local_dns": hasPiHole && hasPiHoleUDP, "external_dns": hasPiHole && hasPiHoleUDP && hasPublic && hasDoH,
@@ -817,15 +908,15 @@ func (a *App) diagnoseSamples(samples []Sample) (Sample, []Sample, map[string]bo
 		"local_network_or_host": true, "host_or_nic": true, "gateway_or_router": true, "unknown": true,
 		"probe_health": true,
 	}
-	if diagnosis.Classification != "" {
-		observed[diagnosis.Classification] = true
-	}
+	observed[alertClass] = true
 	if hasPiHole && hasPiHoleUDP && confirmedNetworkFailure(pihole) && confirmedNetworkFailure(piholeUDP) {
-		category := "local_dns"
+		issue := incidentSample(pihole, "local_dns")
+		issue.includeWindows(piholeUDP)
 		if hasPublic && hasDoH && confirmedNetworkFailure(publicDNS) && confirmedNetworkFailure(doh) {
-			category = "external_dns"
+			issue.Target = "external_dns"
+			issue.includeWindows(publicDNS, doh)
 		}
-		issues = append(issues, incidentSample(pihole, category))
+		issues = append(issues, issue)
 	} else if hasPiHoleUDP && pathDegraded(piholeUDP) {
 		issue := incidentSample(piholeUDP, "pihole_udp_path")
 		issue.Message = "Local DNS UDP path degraded: " + piholeUDP.Message
@@ -851,30 +942,35 @@ func (a *App) diagnoseSamples(samples []Sample) (Sample, []Sample, map[string]bo
 	issues = appendProbeHealth(issues, publicDNS, "Direct UDP DNS")
 	issues = appendProbeHealth(issues, doh, "Direct DoH")
 	if hasTCP && pathDegraded(tcp) {
-		category := diagnosis.Classification
-		if category == "" || category == "unknown" || category == "local_dns" || category == "dns_resolution_failure" {
+		category := alertClass
+		if category == "unknown" || category == "local_dns" || category == "dns_resolution_failure" {
 			category = "tcp_connect"
 		}
 		issue := incidentSample(tcp, category)
+		for _, control := range controls.tcp {
+			if control.diagnosticSymptom() {
+				issue.includeWindows(control)
+			}
+		}
 		issue.Message = diagnosis.Summary
 		if issue.Message == "" {
 			issue.Message = tcp.Message
 		}
-		issue.Severity = diagnosis.Severity
+		issue.Severity = alertSeverity
 		if severityRank(tcp.Severity) > severityRank(issue.Severity) {
 			issue.Severity = tcp.Severity
 		}
-		issue.diagnosis = &diagnosis
+		issue.alertClass, issue.diagnosis = alertClass, &diagnosis
 		issues = append(issues, issue)
 	}
 	issues = appendProbeHealth(issues, tcp, "TCP")
 	if hasHTTP && pathDegraded(httpSample) && (!hasPiHole || pihole.Success) && (!hasTCP || anyTCPSuccess) {
-		category := categoryFor(httpSample)
-		if diagnosis.Classification == "tls_or_remote_service" || diagnosis.Classification == "http_or_server" {
-			category = diagnosis.Classification
+		category := categoryFor(httpSample.forHTTPAlert())
+		if alertClass == "tls_or_remote_service" || alertClass == "http_or_server" {
+			category = alertClass
 		}
 		issue := incidentSample(httpSample, category)
-		issue.diagnosis = &diagnosis
+		issue.alertClass, issue.diagnosis = alertClass, &diagnosis
 		issues = append(issues, issue)
 	}
 	if hasHTTP {
@@ -892,6 +988,8 @@ func (a *App) diagnoseSamples(samples []Sample) (Sample, []Sample, map[string]bo
 	}
 	if a.criticalCycles >= 2 {
 		critical := incidentSample(tcp, "internet_outage")
+		critical.includeWindows(pihole, piholeUDP, publicDNS, doh)
+		critical.includeWindows(controls.tcp...)
 		critical.Severity, critical.Message = Critical, "Local DNS, direct UDP DNS, DNS-over-HTTPS, and direct TCP failed for consecutive cycles"
 		issues = append(issues, critical)
 	}
@@ -947,6 +1045,17 @@ func (a *App) updateIncident(ctx context.Context, sample Sample) {
 	a.updateIncidents(ctx, []Sample{sample}, map[string]bool{sample.Target: true})
 }
 
+// The last issue still determines the alert, but earlier contributors can
+// belong to different evidence windows, including before formal opening.
+func (s *Sample) includeWindows(contributors ...Sample) {
+	for _, previous := range contributors {
+		if previous.windowID != 0 && previous.windowID != s.windowID {
+			s.relatedWindows = append(s.relatedWindows, previous.windowID)
+		}
+		s.relatedWindows = append(s.relatedWindows, previous.relatedWindows...)
+	}
+}
+
 func (a *App) updateIncidents(ctx context.Context, issues []Sample, observed map[string]bool) {
 	ctx, flush := collectDeviceDiagnostics(ctx, "poll", a.recordDeviceDiagnostic)
 	defer flush()
@@ -966,6 +1075,9 @@ func (a *App) updateIncidents(ctx context.Context, issues []Sample, observed map
 	}
 	current := make(map[string]Sample)
 	for _, issue := range issues {
+		if previous, ok := current[issue.Target]; ok {
+			issue.includeWindows(previous)
+		}
 		current[issue.Target] = issue
 		if a.incidentStates[issue.Target] == nil {
 			a.incidentStates[issue.Target] = &incidentState{}
@@ -996,6 +1108,7 @@ func (a *App) updateIncidents(ctx context.Context, issues []Sample, observed map
 		state.badCycles++
 		if !isActive {
 			if state.badCycles == 1 || severityRank(issue.Severity) > severityRank(state.peakIssue.Severity) {
+				issue.includeWindows(state.peakIssue)
 				if issue.incidentContext == "" {
 					issue.incidentContext = state.peakIssue.incidentContext
 				}
@@ -1140,7 +1253,7 @@ func categoryFor(s Sample) string {
 	if s.ProbeType == "tcp" {
 		return "tcp_connect"
 	}
-	if s.TLSMS > 1500 {
+	if s.TLSMS > slowTLSMS {
 		return "tls_handshake"
 	}
 	if s.TTFBMS > 1000 {

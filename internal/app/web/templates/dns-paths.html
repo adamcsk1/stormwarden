@@ -7,11 +7,11 @@
       <th scope="row">{{.Label}}</th>
       {{if .Sample}}
       <td>{{if .Stale}}<span class="badge warning">stale</span>{{else}}<span class="badge {{.Sample.Severity}}">{{.Sample.Severity}}</span>{{end}}</td>
-      <td>{{f1 .Sample.DurationMS}} ms</td><td>{{template "sample-time.html" .Sample.CreatedAt}}</td>
+      <td>{{if .Sample.HasDuration}}{{f1 .Sample.DurationMS}} ms{{else}}-{{end}}</td><td>{{template "sample-time.html" .Sample.CreatedAt}}</td>
       {{else}}<td>Waiting</td><td colspan="2">No measurement yet</td>{{end}}
     </tr>
     {{if .Sample}}<tr><td colspan="4"><details><summary>Evidence<span class="sr-only"> for {{.Label}}</span></summary>
-      {{if eq .Sample.Target "direct-doh"}}<p>Network: {{.Sample.NetworkLabel}}</p>{{if .Sample.ProbeStage}}<p>Stage: {{.Sample.ProbeStage}}</p>{{end}}<p>Probe cleanup: {{.Sample.ControlLabel}}</p>{{if .Sample.IsProbeHealth}}<p>Classification: Stormwarden probe-health issue</p>{{end}}{{end}}
+      <p>Network: {{.Sample.NetworkLabel}}</p>{{if .Sample.ProbeStage}}<p>Stage: {{.Sample.ProbeStage}}</p>{{end}}<p>Probe cleanup: {{.Sample.ControlLabel}}</p>{{if .Sample.IsProbeHealth}}<p>Classification: Stormwarden probe-health issue</p>{{end}}
       <p>{{.Sample.Message}}</p>
     </details></td></tr>{{end}}
   {{end}}</tbody>

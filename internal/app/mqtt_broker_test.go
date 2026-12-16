@@ -104,6 +104,9 @@ func TestMQTTBroker(t *testing.T) {
 	a.cfg.Plugins = []*devicePlugin{router}
 	a.device = router
 	a.cfg.MQTT = c
+	a.cfg.Diagnostics.MQTT = true
+	a.cfg.Diagnostics.WANSource = router.ID
+	a.cfg.Diagnostics.PublicTCP = true
 	if err := configureMQTTStore(a.db, c.destination()); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +142,11 @@ func TestMQTTBroker(t *testing.T) {
 	await(ch, "availability", "online")
 	availability := subscribe(subscriber, "availability")
 	await(availability, "availability", "online")
+	for _, topic := range []string{"state/diagnostics/tcp", "state/plugins/router/wan", "state/probes/dns/public-tcp"} {
+		if m := await(subscribe(subscriber, topic), topic, "not_checked"); !m.Retained() || m.Qos() != 1 {
+			t.Fatalf("missing retained v1 diagnostic %s", topic)
+		}
+	}
 	cookie := login(t, a)
 	session, _ := a.sessions.get(cookie.Value)
 	checkPublish := func() {
@@ -288,4 +296,33 @@ func TestMQTTBroker(t *testing.T) {
 	stop()
 	<-ended
 	await(ch, "availability", "offline")
+	// Reconcile the same destination after disabling optional telemetry.
+	a.cfg.Diagnostics.MQTT, a.cfg.Diagnostics.PublicTCP = false, false
+	publisher := reader()
+	defer publisher.Disconnect(0)
+	removed := make(map[string]bool)
+	for _, topic := range []string{"state/diagnostics/tcp", "state/plugins/router/wan", "state/probes/dns/public-tcp"} {
+		removed[c.prefix+"/"+topic] = true
+	}
+	if err := a.syncMQTT(t.Context(), publisher, c.destination(), map[string][]byte{}, &mqttWindow{}); err != nil {
+		t.Fatal(err)
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for len(removed) != 0 {
+		select {
+		case m := <-ch:
+			if len(m.Payload()) == 0 && m.Qos() == 1 {
+				delete(removed, m.Topic())
+			}
+		case <-timer.C:
+			t.Fatalf("missing retained tombstones: %v", removed)
+		}
+	}
+	inventory := await(subscribe(fresh, "inventory"), "inventory", "state/network")
+	for _, topic := range []string{"state/diagnostics/tcp", "state/plugins/router/wan", "state/probes/dns/public-tcp"} {
+		if strings.Contains(string(inventory.Payload()), topic) {
+			t.Fatalf("removed topic still advertised: %s", topic)
+		}
+	}
 }

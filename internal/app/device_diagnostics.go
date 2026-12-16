@@ -13,6 +13,8 @@ import (
 
 // Only allowlisted values belong here: never copy credentials, URLs or response text.
 type deviceDiagnostic struct {
+	attemptStart time.Time
+
 	Source      string    `json:"source,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	Operation   string    `json:"operation"`
@@ -42,9 +44,11 @@ func collectDeviceDiagnostics(ctx context.Context, trigger string, record func(d
 		return ctx, func() {}
 	}
 	attempt := &deviceAttempt{trigger: trigger}
+	started := time.Now()
 	return context.WithValue(ctx, deviceAttemptKey{}, attempt), func() {
 		if record != nil {
 			for _, d := range attempt.records {
+				d.attemptStart = started
 				record(d)
 			}
 		}
@@ -82,8 +86,13 @@ func (a *App) recordDeviceDiagnostic(d deviceDiagnostic) {
 	// Request context often expired; persist with a separate bounded context.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	a.dataMu.RLock()
-	defer a.dataMu.RUnlock()
+	root := a.historyOwner()
+	root.dataMu.RLock()
+	defer root.dataMu.RUnlock()
+	// Plugin records are timestamped on receipt, possibly after a history clear.
+	if d.attemptStart.Before(root.historyClearedAt) {
+		return
+	}
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO teltonika_diagnostics(created_at, record) VALUES (?, ?)`, dbTime(d.CreatedAt), string(raw)); err != nil {
 		a.logger.Error("device diagnostic persistence failed")
 	}

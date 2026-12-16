@@ -16,6 +16,10 @@ const (
 
 type Sample struct {
 	details         *probeDetails
+	sockets         []tcpSnapshot
+	windowID        int64
+	relatedWindows  []int64
+	bodyHash        [32]byte
 	ID              int64     `json:"id"`
 	CreatedAt       time.Time `json:"created_at"`
 	ProbeType       string    `json:"probe_type"`
@@ -35,24 +39,57 @@ type Sample struct {
 	ProbeControl    string    `json:"probe_control,omitempty"`
 	ProbeStage      string    `json:"probe_stage,omitempty"`
 	connectFailed   bool
+	alertHTTP       *httpAlertTiming
+	priorHTTP       []Sample
 	dnsQueryName    string
 	dnsQueryAt      time.Time
 	incidentContext string
+	alertClass      string
 	diagnosis       *Diagnosis
 }
 
 type probeDetails struct {
-	RTTMeasured    *bool      `json:"rtt_measured,omitempty"`
-	BodyRead       bool       `json:"body_read,omitempty"`
-	JitterMeasured bool       `json:"jitter_measured,omitempty"`
-	DNSRCode       *int       `json:"dns_rcode,omitempty"`
-	AnswerCount    *int       `json:"answer_count,omitempty"`
-	Hops           []traceHop `json:"hops,omitempty"`
+	Version        int              `json:"v,omitempty"`
+	Attempt        string           `json:"attempt,omitempty"`
+	Cycle          string           `json:"cycle,omitempty"`
+	Forced         bool             `json:"forced,omitempty"`
+	Transport      string           `json:"transport,omitempty"`
+	Peer           string           `json:"peer,omitempty"`
+	Family         int              `json:"family,omitempty"`
+	Attempts       []connectAttempt `json:"connect_attempts,omitempty"`
+	Connection     string           `json:"connection,omitempty"`
+	ConnectRetries *uint32          `json:"connect_retrans,omitempty"`
+	DeviationP95MS float64          `json:"deviation_p95_ms,omitempty"`
+	DataRetries    *uint32          `json:"data_retrans,omitempty"`
+	SocketStatus   string           `json:"tcp_info,omitempty"`
+	ResolveMS      *float64         `json:"resolve_ms,omitempty"`
+	WriteMS        *float64         `json:"write_ms,omitempty"`
+	ReadMS         *float64         `json:"read_ms,omitempty"`
+	BodyMS         *float64         `json:"body_ms,omitempty"`
+	Capped         bool             `json:"capped,omitempty"`
+	Protocol       string           `json:"protocol,omitempty"`
+	Resumed        *bool            `json:"tls_resumed,omitempty"`
+	Reused         *bool            `json:"reused,omitempty"`
+	AgeMS          *float64         `json:"age_ms,omitempty"`
+	IdleMS         *float64         `json:"idle_ms,omitempty"`
+	Redirects      int              `json:"redirects,omitempty"`
+	RedirectHop    string           `json:"redirect_hop,omitempty"`
+	Reconnects     int              `json:"reconnects,omitempty"`
+	Query          string           `json:"query,omitempty"`
+	RTTMeasured    *bool            `json:"rtt_measured,omitempty"`
+	BodyRead       bool             `json:"body_read,omitempty"`
+	JitterMeasured bool             `json:"jitter_measured,omitempty"`
+	DNSRCode       *int             `json:"dns_rcode,omitempty"`
+	AnswerCount    *int             `json:"answer_count,omitempty"`
+	Hops           []traceHop       `json:"hops,omitempty"`
 }
 
 const (
 	networkSuccess               = "success"
 	networkTCPConnectTimeout     = "tcp_connect_timeout"
+	networkTCPReadTimeout        = "tcp_read_timeout"
+	networkTCPReset              = "tcp_reset"
+	networkTCPRefused            = "tcp_refused"
 	networkTLSHandshakeTimeout   = "tls_handshake_timeout"
 	networkResponseHeaderTimeout = "response_header_timeout"
 	networkRequestTimeout        = "request_timeout"
@@ -66,18 +103,26 @@ const (
 	probeCompleted           = "completed"
 	probeCancelledCleanly    = "cancelled_cleanly"
 	probeCancellationTimeout = "cancellation_timeout"
+	probeCollectionDeadline  = "collection_deadline"
+	probeHeaderLimit         = "response_header_limit"
 	probeInternalError       = "internal_error"
 
-	stageDNS     = "dns"
-	stageConnect = "connect"
-	stageTLS     = "tls"
-	stageRequest = "request"
-	stageTTFB    = "ttfb"
-	stageBody    = "body"
+	stageDNS        = "dns"
+	stageConnect    = "connect"
+	stageTLS        = "tls"
+	stageRequest    = "request"
+	stageTTFB       = "ttfb"
+	stageHeaders    = "headers"
+	stageBody       = "body"
+	stageReadLength = "read_length"
+	stageRead       = "read"
+	stageWrite      = "write"
+	stageValidate   = "validate"
 )
 
 func probeHealthIssue(s Sample) bool {
-	return s.ProbeControl == probeCancellationTimeout || s.ProbeControl == probeInternalError
+	return s.ProbeControl == probeCancellationTimeout || s.ProbeControl == probeInternalError ||
+		s.ProbeControl == probeCollectionDeadline || s.ProbeControl == probeHeaderLimit
 }
 
 func measurementOK(s Sample) bool {
@@ -119,6 +164,24 @@ func (s Sample) ControlLabel() string {
 
 func (s Sample) IsProbeHealth() bool { return probeHealthIssue(s) }
 
+func (s Sample) HasDuration() bool {
+	// A stalled probe records the monitor's wait, not a network measurement.
+	if s.ProbeControl == probeCancellationTimeout && s.NetworkResult == networkUnknown {
+		return false
+	}
+	if s.ProbeType == "icmp-burst" {
+		if s.details != nil && s.details.RTTMeasured != nil {
+			return *s.details.RTTMeasured
+		}
+		return s.DNSMS != 0 || s.DurationMS != 0 || s.ConnectMS != 0
+	}
+	return s.DurationMS != 0 || s.Success && s.ProbeType != "trace" && s.ProbeType != "nic" && s.ProbeType != "aggregate"
+}
+
+func (s Sample) HasBodyBytes() bool {
+	return s.Success || s.Bytes != 0 || s.details != nil && s.details.BodyRead
+}
+
 type Incident struct {
 	ID             int64      `json:"id"`
 	StartedAt      time.Time  `json:"started_at"`
@@ -135,6 +198,7 @@ type DashboardSummary struct {
 	Severity       Severity
 	Status         string
 	LastSampleAt   time.Time
+	Cycles24       int
 	Availability24 float64
 	Warnings24     int
 	Errors24       int
@@ -152,6 +216,7 @@ type Diagnosis struct {
 }
 
 type incidentEvidenceDoc struct {
+	AlertClass     string   `json:"alert_class,omitempty"`
 	Classification string   `json:"classification,omitempty"`
 	Confidence     string   `json:"confidence,omitempty"`
 	Evidence       []string `json:"evidence,omitempty"`

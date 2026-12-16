@@ -4,8 +4,8 @@
   <td data-label="Time">{{localTime .CreatedAt}}</td>
   <td data-label="Probe"><strong>{{.ProbeType}}</strong><span class="measurement-target">{{.Target}}</span></td>
   <td data-label="Result"><span class="badge {{.Severity}}">{{.Severity}}</span></td>
-  <td data-label="Duration">{{f1 .DurationMS}} ms</td>
-  <td data-label="TTFB">{{f1 .TTFBMS}} ms</td>
-  <td data-label="Speed">{{if .Mbps}}{{f1 .Mbps}} Mbps{{else}}-{{end}}</td>
+  <td data-label="Duration">{{if .HasDuration}}{{f1 .DurationMS}} ms{{else}}-{{end}}</td>
+  <td data-label="TTFB">{{if .TTFBMS}}{{f1 .TTFBMS}} ms{{else}}-{{end}}</td>
+  <td data-label="Speed">{{if and .Mbps (eq .ProbeType "asset" "transfer")}}{{f1 .Mbps}} Mbps{{else}}-{{end}}</td>
 </tr>{{end}}
 </tbody></table></div>{{else}}<p class="empty">No degraded probes in the last 24 hours.</p>{{end}}{{end}}

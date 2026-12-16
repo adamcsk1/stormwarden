@@ -16,6 +16,7 @@ import (
 )
 
 type pluginRecord struct {
+	receivedAt time.Time // Local receipt time, excluded from the payload and replay hash.
 	Version    int       `json:"version"`
 	Type       string    `json:"type"`
 	ObservedAt time.Time `json:"observed_at"`
@@ -23,6 +24,7 @@ type pluginRecord struct {
 	Event      string    `json:"event,omitempty"`
 	Message    string    `json:"message,omitempty"`
 	radioFields
+	Diagnostics *radioDetail `json:"diagnostics,omitempty"`
 }
 
 type radioFields struct {
@@ -68,16 +70,24 @@ var errRecordConflict = errors.New("record ID already used for different content
 
 func decodePluginRecord(raw []byte, push bool) (pluginRecord, error) {
 	var r pluginRecord
-	if strictJSON(raw, &r) != nil || r.Version != 1 || r.ObservedAt.IsZero() || r.ObservedAt.After(time.Now().Add(time.Minute)) || ((push || r.ID != "") && !validRecoveryModemID(r.ID)) {
+	received := time.Now()
+	if len(raw) > pluginLimit || strictJSON(raw, &r) != nil || r.Version != 1 || r.ObservedAt.IsZero() || r.ObservedAt.After(received.Add(time.Minute)) || ((push || r.ID != "") && !validRecoveryModemID(r.ID)) || r.Diagnostics != nil && !r.Diagnostics.valid() {
 		return r, errPluginRecord
+	}
+	if push {
+		r.receivedAt = received
 	}
 	switch r.Type {
 	case "device_event":
-		if !validRecoveryModemID(r.Event) || len(r.Message) > 1024 || r.radioFields != (radioFields{}) {
+		if !validRecoveryModemID(r.Event) || len(r.Message) > 1024 || r.radioFields != (radioFields{}) || r.Diagnostics != nil {
 			return r, errPluginRecord
 		}
 	case "radio_sample":
 		if !r.sample().hasRadio() || r.Event != "" || r.Message != "" || (r.CACount != nil && *r.CACount < 0) {
+			return r, errPluginRecord
+		}
+	case "wan_sample":
+		if !push || r.Diagnostics == nil || r.Diagnostics.Counters == nil || len(r.Diagnostics.Carriers) > 0 || r.radioFields != (radioFields{}) || r.Message != "" || r.Event != "" {
 			return r, errPluginRecord
 		}
 	default:
@@ -87,20 +97,44 @@ func decodePluginRecord(raw []byte, push bool) (pluginRecord, error) {
 }
 
 func (a *App) storePluginRecord(ctx context.Context, p *devicePlugin, r pluginRecord) error {
-	raw, err := json.Marshal(r)
-	if err != nil {
-		return err
+	if r.receivedAt.IsZero() {
+		r.receivedAt = time.Now()
 	}
-	_, err = a.persistPluginRecord(ctx, p, r, raw)
+	_, err := a.persistPluginRecord(ctx, p, r, true)
 	return err
 }
-func (a *App) persistPluginRecord(ctx context.Context, p *devicePlugin, r pluginRecord, raw []byte) (bool, error) {
+
+func (a *App) persistPluginRecord(ctx context.Context, p *devicePlugin, r pluginRecord, push bool) (bool, error) {
+	// A managed radio poll can break continuity without duplicating the
+	// status feed or issuing a replay receipt for discarded details.
+	var poll *radioDetail
+	if !push && p.hasManagedStatus() {
+		poll, r.Diagnostics = r.Diagnostics, nil
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return false, err
+	}
+	// Keep push replay detection after the shorter-lived detail has expired.
+	var hash []byte
+	if r.Diagnostics != nil {
+		if r.ID != "" {
+			sum := sha256.Sum256(raw)
+			hash = sum[:]
+		}
+		base := r
+		base.Diagnostics = nil
+		raw, err = json.Marshal(base)
+		if err != nil {
+			return false, err
+		}
+	}
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT INTO plugin_records(source,observed_at,record_id,record,preserves_zero) VALUES(?,?,NULLIF(?,''),?,1) ON CONFLICT(source,record_id) DO NOTHING`, p.ID, dbTime(r.ObservedAt), r.ID, string(raw))
+	result, err := tx.ExecContext(ctx, `INSERT INTO plugin_records(source,observed_at,record_id,record,preserves_zero,detail_hash) VALUES(?,?,NULLIF(?,''),?,1,?) ON CONFLICT(source,record_id) DO NOTHING`, p.ID, dbTime(r.ObservedAt), r.ID, string(raw), hash)
 	if err != nil {
 		return false, err
 	}
@@ -111,8 +145,14 @@ func (a *App) persistPluginRecord(ctx context.Context, p *devicePlugin, r plugin
 	if count == 0 {
 		var previous string
 		var preservesZero bool
-		if err := tx.QueryRowContext(ctx, `SELECT record,preserves_zero FROM plugin_records WHERE source=? AND record_id=?`, p.ID, r.ID).Scan(&previous, &preservesZero); err != nil {
+		var previousHash []byte
+		if err := tx.QueryRowContext(ctx, `SELECT record,preserves_zero,detail_hash FROM plugin_records WHERE source=? AND record_id=?`, p.ID, r.ID).Scan(&previous, &preservesZero, &previousHash); err != nil {
 			return false, err
+		}
+		// A poll with discarded details can repeat its base reading. An
+		// upload must match the receipt for the full diagnostic payload.
+		if !bytes.Equal(previousHash, hash) && (push || len(previousHash) != 0) {
+			return false, errRecordConflict
 		}
 		if previous != string(raw) {
 			// Older versions omitted an explicitly reported zero in the stored JSON.
@@ -127,19 +167,54 @@ func (a *App) persistPluginRecord(ctx context.Context, p *devicePlugin, r plugin
 		}
 		return false, tx.Commit()
 	}
-	if r.Type != "radio_sample" {
-		return true, tx.Commit()
+	// Validate new uploads after replay detection so expiry cannot break retries.
+	if push && r.Diagnostics != nil && (r.ObservedAt.Sub(r.receivedAt) > radioClockSkew ||
+		r.Diagnostics.Counters != nil && p.ID != a.cfg.Diagnostics.WANSource) {
+		return false, errPluginRecord
 	}
-	s := r.sample()
-	s.Source, s.Message = p.ID, s.evidenceLine()
-	if err = insertModemSample(ctx, tx, s); err != nil {
-		return false, err
+	if r.Diagnostics != nil {
+		if err := a.saveRadioDetail(ctx, tx, p.ID, r.ObservedAt, r.Diagnostics, r.ID, false); err != nil {
+			return false, err
+		}
 	}
-	changed, err := gradeRadioEvidence(ctx, tx, p, s)
-	if err != nil {
-		return false, err
+	if r.Diagnostics != nil && (push || r.ID != "") {
+		// A backfill can be evicted immediately, and unselected counters
+		// are stripped even if the rest of the observation is retained.
+		var retained bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM diagnostic_observations
+			WHERE kind='wan' AND source=? AND created_at=? AND json_extract(record,'$.record_id')=?
+			AND (NOT ? OR json_type(record,'$.counters')='object'))`, p.ID, dbTime(r.ObservedAt), r.ID, r.Diagnostics.Counters != nil).Scan(&retained); err != nil {
+			return false, err
+		}
+		if !retained {
+			if push {
+				return false, errPluginRecord
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE plugin_records SET detail_hash=NULL WHERE source=? AND record_id=?`, p.ID, r.ID); err != nil {
+				return false, err
+			}
+		}
 	}
-	if err = tx.Commit(); err != nil {
+	var changed bool
+	if r.Type == "radio_sample" {
+		s := r.sample()
+		s.Source, s.Message = p.ID, s.evidenceLine()
+		if err = insertModemSample(ctx, tx, s); err != nil {
+			return false, err
+		}
+		changed, err = gradeRadioEvidence(ctx, tx, p, s)
+		if err != nil {
+			return false, err
+		}
+	}
+	root := a.historyOwner()
+	var h *wanHistory
+	if poll.hasWANData() && root.validRadioTime(r.ObservedAt) {
+		h = &a.evidence.wan
+	} else if r.Diagnostics.hasWANData() && p.hasManagedStatus() && !r.Diagnostics.clockOverlap {
+		h = root.wanHistory(p.ID)
+	}
+	if err := h.commitReading(tx, r.ObservedAt, poll); err != nil {
 		return false, err
 	}
 	if changed {
@@ -220,6 +295,7 @@ func (a *App) pushPluginRecord(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", 401)
 		return
 	}
+	generation := a.historyGeneration.Load()
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, pluginLimit))
 	if err != nil {
 		http.Error(w, "invalid request body", 400)
@@ -230,7 +306,24 @@ func (a *App) pushPluginRecord(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid record", 400)
 		return
 	}
-	if err = a.storePluginRecord(r.Context(), source, record); err != nil {
+	if record.Diagnostics.hasWANData() && source.hasManagedStatus() {
+		if h := a.wanHistory(source.ID); h != nil {
+			record.Diagnostics.clockOverlap = h.waitForUpload(r.Context(), record.receivedAt, record.ObservedAt)
+		}
+	}
+	a.dataMu.RLock()
+	if generation != a.historyGeneration.Load() {
+		a.dataMu.RUnlock()
+		http.Error(w, "history cleared during upload", http.StatusConflict)
+		return
+	}
+	err = a.storePluginRecord(r.Context(), source, record)
+	a.dataMu.RUnlock()
+	if err != nil {
+		if errors.Is(err, errPluginRecord) {
+			http.Error(w, "invalid WAN source or diagnostic observation outside retention limits", http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, errRecordConflict) {
 			http.Error(w, "conflicting record ID", 409)
 			return
@@ -245,9 +338,14 @@ func (a *App) pollPlugin(ctx context.Context, p *devicePlugin, op string) {
 	t := time.NewTicker(devicePollInterval)
 	defer t.Stop()
 	for {
+		generation := a.historyGeneration.Load()
 		raw, err := p.run(ctx, op, nil)
 		if err == nil {
-			err = a.ingestPoll(ctx, p, op, raw)
+			a.dataMu.RLock()
+			if generation == a.historyGeneration.Load() {
+				err = a.ingestPoll(ctx, p, op, raw)
+			}
+			a.dataMu.RUnlock()
 		}
 		if err != nil && ctx.Err() == nil {
 			a.logger.Error("device plugin poll failed", "source", p.ID)
@@ -271,7 +369,7 @@ func (a *App) ingestPoll(ctx context.Context, p *devicePlugin, op string, raw []
 		if err != nil || (op == "read_events" && r.Type != "device_event") || (op == "read_radio" && r.Type != "radio_sample") {
 			return errPluginRecord
 		}
-		if err := a.storePluginRecord(ctx, p, r); err != nil {
+		if _, err := a.persistPluginRecord(ctx, p, r, false); err != nil {
 			return err
 		}
 	}
@@ -288,7 +386,7 @@ func (a *App) pluginHistory(ctx context.Context, from, to time.Time, limit int) 
 	return a.recordHistory(ctx, from, to, limit, false, "")
 }
 func (a *App) recordHistory(ctx context.Context, from, to time.Time, limit int, eventsOnly bool, source string) ([]pluginHistoryItem, error) {
-	query := `SELECT source,record FROM plugin_records WHERE observed_at BETWEEN ? AND ?`
+	query := `SELECT source,record FROM plugin_records WHERE observed_at>=? AND observed_at<?`
 	args := []any{dbTime(from), dbTime(to)}
 	if source != "" {
 		query += ` AND source=?`
@@ -326,6 +424,9 @@ func (a *App) deviceHistoryFragment(w http.ResponseWriter, r *http.Request) {
 	a.render(w, "plugin-history.html", items)
 }
 func (r pluginRecord) Summary() string {
+	if r.Type == "wan_sample" {
+		return "Passive WAN counters"
+	}
 	if r.Type == "device_event" {
 		return strings.TrimSpace(r.Event + " " + r.Message)
 	}

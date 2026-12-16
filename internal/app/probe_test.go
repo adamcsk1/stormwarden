@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -282,11 +283,13 @@ func TestDoHCancelCompletesPromptly(t *testing.T) {
 
 func TestDoHBrokenRoundTripperIsLifecycleNotNetwork(t *testing.T) {
 	block := make(chan struct{})
-	t.Cleanup(func() { close(block) })
+	finished := make(chan struct{})
 	withDoHClient(t, &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		defer close(finished)
 		<-block
 		return nil, errors.New("ignored cancel")
 	})})
+	t.Cleanup(func() { close(block); <-finished })
 	result := runConcurrentProbes(context.Background(), 40*time.Millisecond, []probeFunc{{
 		ProbeType: "doh", Target: "direct-doh",
 		Run: func(ctx context.Context) Sample { return probeDoH(ctx, "direct-doh", "https://example.test/dns-query") },
@@ -299,6 +302,22 @@ func TestDoHBrokenRoundTripperIsLifecycleNotNetwork(t *testing.T) {
 	}
 	if result[0].NetworkResult != networkUnknown {
 		t.Fatalf("network result: %+v", result[0])
+	}
+	s := result[0]
+	if _, ok := mqttSample(s, 0)["duration_ms"]; ok {
+		t.Error("MQTT published the monitor wait as DoH latency")
+	}
+	if m := projectSample(s); !m.DurationMissing || m.DurationMS != s.DurationMS {
+		t.Error("export must mark the numeric wait time as unmeasured")
+	}
+	a := newTestApp(t)
+	if err := insertSample(t.Context(), a.db, s); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	a.dnsPathsFragment(w, httptest.NewRequest("GET", "/ui/dns-paths", nil))
+	if !strings.Contains(w.Body.String(), "<td>-</td>") || !strings.Contains(w.Body.String(), "cancellation timeout") {
+		t.Error("dashboard must show the cleanup failure without latency", w.Body.String())
 	}
 }
 
@@ -339,8 +358,11 @@ func TestDoHNetworkTimeoutAndCleanupFailurePreservesBoth(t *testing.T) {
 		{ProbeType: "dns", Target: "pihole", Severity: Info, Success: true},
 		{ProbeType: "dns", Target: "pihole-udp", Severity: Info, Success: true},
 		{ProbeType: "dns", Target: "public-dns", Severity: Info, Success: true},
-		{ProbeType: "doh", Target: "direct-doh", Severity: Error, Success: false, Message: "timeout", NetworkResult: networkRequestTimeout, ProbeControl: probeCancellationTimeout, ProbeStage: stageConnect},
+		{ProbeType: "doh", Target: "direct-doh", Severity: Error, Success: false, DurationMS: 4000, Message: "timeout", NetworkResult: networkRequestTimeout, ProbeControl: probeCancellationTimeout, ProbeStage: stageConnect},
 		{ProbeType: "tcp", Target: "tcp:cloudflare", Severity: Info, Success: true},
+	}
+	if projectSample(samples[3]).DurationMissing || mqttSample(samples[3], 0)["duration_ms"] != 4000.0 {
+		t.Fatal("cleanup failure hid a measured request timeout")
 	}
 	_, issues, _ := a.diagnoseSamples(samples)
 	var path, health bool

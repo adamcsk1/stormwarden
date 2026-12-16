@@ -1,0 +1,5 @@
+{
+  "state/diagnostics/tcp": {"version":1,"state":"observed","observed_at":"2026-01-01T00:00:00Z","attempts":3,"evidence_eligible":2,"confirmed_attempts":0,"suspected_only_attempts":1},
+  "state/plugins/north/wan": {"version":1,"state":"observed","observed_at":"2026-01-01T00:00:00Z","rx_mbps":0,"tx_mbps":1.5,"interval_s":30,"measurement_point":"modem","freshness_s":600},
+  "state/probes/dns/public-tcp": {"version":1,"state":"observed","observed_at":"2026-01-01T00:00:00Z","duration_ms":42,"dns_ms":42,"success":true,"severity":"info","network_result":"success","probe_control":"completed","probe_stage":"validate","details":{"dns_rcode":3,"answer_count":0}}
+}

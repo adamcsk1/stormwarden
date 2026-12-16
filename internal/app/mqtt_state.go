@@ -190,6 +190,21 @@ func (a *App) collectMQTT(ctx context.Context, window *mqttWindow) (map[string]a
 		age                 time.Duration
 	}
 	const quick = 45 * time.Second
+	if a.cfg.Diagnostics.PublicTCP {
+		const topic = "state/probes/dns/public-tcp"
+		s, err := a.publicTCP(ctx)
+		switch {
+		case err != nil:
+			states[topic] = a.unavailable(topic)
+		case s == nil:
+			states[topic] = a.missingDiagnostic(ctx, "public-tcp", "public-tcp")
+		default:
+			states[topic] = mqttSample(*s, quick)
+		}
+	}
+	if a.cfg.Diagnostics.MQTT {
+		states["state/diagnostics/tcp"] = a.mqttTCP(ctx)
+	}
 	paths := []path{{"dns/local-tcp", "dns", "pihole", quick}, {"dns/local-udp", "dns", "pihole-udp", quick}, {"dns/public-udp", "dns", "public-dns", quick}, {"dns/direct-doh", "doh", "direct-doh", quick}, {"http", "http", "", quick}, {"transfer", "transfer", "", 0}}
 	for _, c := range a.cfg.tcpControls() {
 		paths = append(paths, path{"tcp/" + topicID(c.Name), "tcp", tcpSampleTarget(c.Name), quick})
@@ -356,6 +371,17 @@ func (a *App) collectMQTT(ctx context.Context, window *mqttWindow) (map[string]a
 	}
 	for _, p := range a.cfg.Plugins {
 		base := "state/plugins/" + p.ID + "/"
+		if a.cfg.Diagnostics.MQTT && a.cfg.Diagnostics.WANSource == p.ID {
+			v, at, err := latestWANDetail(ctx, a.db, p.ID)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+				states[base+"wan"] = a.missingDiagnostic(ctx, "wan", p.ID)
+			case err != nil:
+				states[base+"wan"] = a.unavailable(base + "wan")
+			default:
+				states[base+"wan"] = mqttWAN(v.Rates, at, a.wanFreshness(p.ID, v))
+			}
+		}
 		if p.Scripts["read_events"] != "" || p.PushTokenEnv != "" {
 			var at, event string
 			err := a.db.QueryRowContext(ctx, `SELECT observed_at,json_extract(record,'$.event') FROM plugin_records WHERE source=? AND json_extract(record,'$.type')='device_event' ORDER BY observed_at DESC,rowid DESC LIMIT 1`, p.ID).Scan(&at, &event)
@@ -448,7 +474,8 @@ func mqttCategory(category string) string {
 func mqttSample(s Sample, age time.Duration) telemetryFields {
 	f := observation(s.CreatedAt, age)
 	if s.details != nil && (s.details.DNSRCode != nil || s.details.AnswerCount != nil || len(s.details.Hops) > 0) {
-		f["details"] = s.details
+		d := s.details
+		f["details"] = &probeDetails{DNSRCode: d.DNSRCode, AnswerCount: d.AnswerCount, Hops: d.Hops}
 	}
 	f["success"], f["severity"] = s.Success, s.Severity
 	if s.ProbeControl != "" {
@@ -465,11 +492,7 @@ func mqttSample(s Sample, age time.Duration) telemetryFields {
 		if s.StatusCode > 0 || s.Mbps > 0 {
 			f["packets_sent"], f["packets_received"], f["loss_pct"] = s.Bytes, s.StatusCode, s.Mbps
 			if s.StatusCode > 0 {
-				hasRTT := s.DNSMS != 0 || s.DurationMS != 0 || s.ConnectMS != 0
-				if s.details != nil && s.details.RTTMeasured != nil {
-					hasRTT = *s.details.RTTMeasured
-				}
-				if hasRTT {
+				if s.HasDuration() {
 					f["min_ms"], f["mean_ms"], f["max_ms"] = s.DNSMS, s.DurationMS, s.ConnectMS
 				}
 				if s.TLSMS != 0 || s.details != nil && s.details.JitterMeasured {
@@ -478,7 +501,7 @@ func mqttSample(s Sample, age time.Duration) telemetryFields {
 			}
 		}
 	case "trace":
-		if s.details != nil || s.StatusCode > 0 {
+		if s.StatusCode > 0 {
 			f["hop_count"] = s.StatusCode
 		}
 	case "nic":
@@ -487,7 +510,7 @@ func mqttSample(s Sample, age time.Duration) telemetryFields {
 		}
 		f["rx_errors"], f["tx_errors"], f["rx_dropped"], f["tx_dropped"] = s.Bytes, s.StatusCode, s.DNSMS, s.ConnectMS
 	default:
-		if s.Success || s.DurationMS != 0 {
+		if s.HasDuration() {
 			f["duration_ms"] = s.DurationMS
 		}
 		// DoH stores end-to-end resolver latency in DNSMS for dashboard history.
@@ -504,10 +527,94 @@ func mqttSample(s Sample, age time.Duration) telemetryFields {
 		}
 		switch s.ProbeType {
 		case "transfer", "asset", "http":
-			if s.Success || s.Bytes != 0 || s.details != nil && s.details.BodyRead {
+			if s.HasBodyBytes() {
 				f["bytes"] = s.Bytes
 			}
 		}
+	}
+	return f
+}
+
+func (a *App) missingDiagnostic(ctx context.Context, kind, source string) telemetryFields {
+	var expired bool
+	if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM diagnostic_expired WHERE kind=? AND source=?)`, kind, source).Scan(&expired); err != nil {
+		return a.unavailable(kind)
+	}
+	f := observation(time.Time{}, 0)
+	if expired {
+		f["state"] = "expired"
+	}
+	return f
+}
+
+func mqttWAN(r *wanRates, at time.Time, age time.Duration) telemetryFields {
+	f := observation(at, age)
+	if r == nil {
+		if f["state"] == "observed" {
+			f["state"] = "unavailable"
+		}
+		return f
+	}
+	f["rx_mbps"], f["tx_mbps"], f["interval_s"], f["measurement_point"] = r.RX, r.TX, r.Seconds, r.Point
+	f["freshness_s"] = int(age / time.Second)
+	return f
+}
+
+func (a *App) mqttTCP(ctx context.Context) telemetryFields {
+	const topic = "state/diagnostics/tcp"
+	samples, err := listSamples(ctx, a.db, `SELECT `+sampleColumns+` FROM samples WHERE probe_type='tcp' AND forced=0 ORDER BY created_at DESC,id DESC LIMIT 6`)
+	if err != nil {
+		return a.unavailable(topic)
+	}
+	if len(samples) == 0 {
+		var expired bool
+		if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM expired_probe_streams WHERE probe_type='tcp')`).Scan(&expired); err != nil {
+			return a.unavailable(topic)
+		}
+		if expired {
+			return telemetryFields{"version": 1, "state": "expired"}
+		}
+	}
+	return mqttTCPBatch(samples)
+}
+
+func mqttTCPBatch(samples []Sample) telemetryFields {
+	if len(samples) == 0 || samples[0].details == nil || samples[0].details.Cycle == "" {
+		return observation(time.Time{}, 0)
+	}
+	at := samples[0].CreatedAt
+	attempts, coverage, confirmed, suspected := 0, 0, 0, 0
+	for _, s := range samples {
+		d := s.details
+		if d == nil || d.Cycle != samples[0].details.Cycle {
+			break
+		}
+		if !validObservation(s) {
+			continue
+		}
+		// Newest first. A late cancellation timeout must not refresh measured attempts.
+		if attempts == 0 {
+			at = s.CreatedAt
+		}
+		attempts++
+		switch s.connectEvidence() {
+		case retryConfirmed:
+			coverage++
+			confirmed++
+		case retryNone:
+			coverage++
+		case retrySuspected:
+			suspected++
+		}
+	}
+	f := observation(at, 45*time.Second)
+	if attempts == 0 {
+		f["state"] = "unavailable"
+		return f
+	}
+	f["attempts"], f["evidence_eligible"], f["suspected_only_attempts"] = attempts, coverage, suspected
+	if coverage > 0 {
+		f["confirmed_attempts"] = confirmed
 	}
 	return f
 }
