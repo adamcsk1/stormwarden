@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,7 +55,7 @@ func migrate(db *sql.DB) error {
 	if err := migrateCarrierMonitoring(db); err != nil {
 		return err
 	}
-	_, err := db.Exec(refreshSchema + `;
+	_, err := db.Exec(refreshSchema + `;` + diagnosticSchema + `;
 CREATE TABLE IF NOT EXISTS session_key (id INTEGER PRIMARY KEY CHECK(id=1), seed BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS samples (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -77,6 +78,7 @@ CREATE TABLE IF NOT EXISTS samples (
   probe_stage TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_samples_created ON samples(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_samples_icmp_latest ON samples(target,id) WHERE probe_type='icmp-burst';
 CREATE TABLE IF NOT EXISTS sim_failover (
   source TEXT PRIMARY KEY, binding TEXT NOT NULL, modem TEXT NOT NULL, main TEXT NOT NULL,
   enabled INTEGER NOT NULL, paused INTEGER NOT NULL, quality INTEGER NOT NULL, switch_back INTEGER NOT NULL,
@@ -255,6 +257,15 @@ CREATE TABLE IF NOT EXISTS daily_rollups_v2 (
 	if err := ensureColumn(db, "samples", "probe_details", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := ensureColumn(db, "samples", "forced", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "diagnostic_windows", "episode_id", "INTEGER"); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS diagnostic_episode ON diagnostic_windows(episode_id) WHERE episode_id IS NOT NULL`); err != nil {
+		return err
+	}
 	if err := ensureColumn(db, "modem_recovery_attempts", "mail_suppressed", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
@@ -262,6 +273,9 @@ CREATE TABLE IF NOT EXISTS daily_rollups_v2 (
 		return err
 	}
 	if err := ensureColumn(db, "plugin_records", "preserves_zero", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "plugin_records", "detail_hash", "BLOB"); err != nil {
 		return err
 	}
 	if err := ensureColumn(db, "sim_switches", "outcome_code", "TEXT NOT NULL DEFAULT ''"); err != nil {
@@ -445,6 +459,10 @@ func applyPrivacyMigration(db *sql.DB, exportDir string) error {
 }
 
 func insertSample(ctx context.Context, db *sql.DB, s Sample) error {
+	return storeSample(ctx, db, &s)
+}
+
+func storeSample(ctx context.Context, db sampleWriter, s *Sample) error {
 	var details string
 	if s.details != nil {
 		raw, err := json.Marshal(s.details)
@@ -453,10 +471,13 @@ func insertSample(ctx context.Context, db *sql.DB, s Sample) error {
 		}
 		details = string(raw)
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO samples
-(created_at, probe_type, target, severity, success, duration_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, bytes, mbps, status_code, message, network_result, probe_control, probe_stage, probe_details)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, dbTime(s.CreatedAt), s.ProbeType,
-		s.Target, s.Severity, s.Success, s.DurationMS, s.DNSMS, s.ConnectMS, s.TLSMS, s.TTFBMS, s.Bytes, s.Mbps, s.StatusCode, s.Message, s.NetworkResult, s.ProbeControl, s.ProbeStage, details)
+	result, err := db.ExecContext(ctx, `INSERT INTO samples
+(created_at, probe_type, target, severity, success, duration_ms, dns_ms, connect_ms, tls_ms, ttfb_ms, bytes, mbps, status_code, message, network_result, probe_control, probe_stage, probe_details,forced)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, dbTime(s.CreatedAt), s.ProbeType,
+		s.Target, s.Severity, s.Success, s.DurationMS, s.DNSMS, s.ConnectMS, s.TLSMS, s.TTFBMS, s.Bytes, s.Mbps, s.StatusCode, s.Message, s.NetworkResult, s.ProbeControl, s.ProbeStage, details, s.details != nil && s.details.Forced)
+	if err == nil {
+		s.ID, err = result.LastInsertId()
+	}
 	return err
 }
 
@@ -510,8 +531,16 @@ func latestSampleTime(ctx context.Context, db *sql.DB, probeType string) (time.T
 	return parseDBTime(value)
 }
 
-func latestSampleByTarget(ctx context.Context, db *sql.DB, target string) (*Sample, error) {
-	sample, err := scanSample(db.QueryRowContext(ctx, `SELECT `+sampleColumns+` FROM samples WHERE target=? ORDER BY id DESC LIMIT 1`, target))
+func latestSampleByTarget(ctx context.Context, db *sql.DB, probeType, target string) (*Sample, error) {
+	var row *sql.Row
+	if probeType == "icmp-burst" {
+		// Anomaly-only targets can be absent from the entire retained history.
+		row = db.QueryRowContext(ctx, `SELECT `+sampleColumns+` FROM samples INDEXED BY idx_samples_icmp_latest WHERE probe_type='icmp-burst' AND target=? ORDER BY id DESC LIMIT 1`, target)
+	} else {
+		// For routine probes, avoid sorting the optional MQTT time index by ID.
+		row = db.QueryRowContext(ctx, `SELECT `+sampleColumns+` FROM samples NOT INDEXED WHERE probe_type=? AND target=? ORDER BY id DESC LIMIT 1`, probeType, target)
+	}
+	sample, err := scanSample(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -649,9 +678,7 @@ func openIncidentWithPeak(ctx context.Context, db *sql.Tx, current, peak Sample)
 	if current.Severity != peak.Severity || current.Message != peak.Message || current.DurationMS != peak.DurationMS {
 		doc.Events = append(doc.Events, incidentEvidence(current))
 	}
-	if current.diagnosis != nil {
-		doc = mergeDiagnosis(doc, current.diagnosis)
-	}
+	doc = mergeDiagnosis(doc, current)
 	evidence, _ := json.Marshal(doc)
 	confidence, contradictions := "", ""
 	if current.diagnosis != nil {
@@ -664,6 +691,9 @@ func openIncidentWithPeak(ctx context.Context, db *sql.Tx, current, peak Sample)
 	}
 	id, err := result.LastInsertId()
 	if err != nil {
+		return err
+	}
+	if err := linkWindows(ctx, db, id, current, peak); err != nil {
 		return err
 	}
 	if peak.Severity != current.Severity || !peak.CreatedAt.Equal(current.CreatedAt) {
@@ -683,6 +713,9 @@ func updateIncident(ctx context.Context, db *sql.Tx, id int64, s Sample, peakSev
 	// Acquire the SQLite writer lock before reading evidence so a concurrent commit
 	// cannot leave this transaction trying to upgrade a stale WAL snapshot.
 	if err := recordIncidentSeverity(ctx, db, id, s); err != nil {
+		return err
+	}
+	if err := linkWindows(ctx, db, id, s); err != nil {
 		return err
 	}
 	var existing string
@@ -718,13 +751,15 @@ func mergeIncidentEvidence(existing, current string, promotePeak bool) string {
 
 func evidenceFromSample(s Sample) incidentEvidenceDoc {
 	doc := incidentEvidenceDoc{Events: []string{incidentEvidence(s)}}
-	return mergeDiagnosis(doc, s.diagnosis)
+	return mergeDiagnosis(doc, s)
 }
 
-func mergeDiagnosis(doc incidentEvidenceDoc, d *Diagnosis) incidentEvidenceDoc {
+func mergeDiagnosis(doc incidentEvidenceDoc, s Sample) incidentEvidenceDoc {
+	d := s.diagnosis
 	if d == nil {
 		return doc
 	}
+	doc.AlertClass = s.alertClass
 	doc.Classification, doc.Confidence, doc.Evidence, doc.Contradictions = d.Classification, d.Confidence, d.Evidence, d.Contradictions
 	return doc
 }
@@ -737,7 +772,7 @@ func mergeIncidentEvidenceJSON(existing string, s Sample, promotePeak bool) stri
 	} else {
 		doc.Events = append(doc.Events, line)
 	}
-	doc = mergeDiagnosis(doc, s.diagnosis)
+	doc = mergeDiagnosis(doc, s)
 	encoded, err := json.Marshal(truncateEvidenceDoc(doc))
 	if err != nil {
 		return mergeIncidentEvidence(existing, line, promotePeak)
@@ -773,7 +808,35 @@ func incidentEvidence(s Sample) string {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	evidence := fmt.Sprintf("%s event_severity=%s target=%s duration=%.0fms dns=%.0fms connect=%.0fms tls=%.0fms ttfb=%.0fms throughput=%.2fMbps message=%s", at.UTC().Format(time.RFC3339), s.Severity, s.Target, s.DurationMS, s.DNSMS, s.ConnectMS, s.TLSMS, s.TTFBMS, s.Mbps, s.Message)
+	evidence := fmt.Sprintf("%s event_severity=%s target=%s", at.UTC().Format(time.RFC3339), s.Severity, s.Target)
+	if s.ID > 0 {
+		evidence += fmt.Sprintf(" sample_id=%d", s.ID)
+	}
+	if s.ProbeStage != "" {
+		evidence += " stage=" + s.ProbeStage
+	}
+	if s.NetworkResult != "" {
+		evidence += " network_result=" + s.NetworkResult
+	}
+	if s.HasDuration() {
+		evidence += fmt.Sprintf(" duration=%.3fms", s.DurationMS)
+	}
+	// DNS and DoH store the whole exchange in DNSMS, not a second lookup.
+	if s.details != nil && s.details.ResolveMS != nil {
+		evidence += fmt.Sprintf(" dns=%.3fms", *s.details.ResolveMS)
+	}
+	for _, phase := range []struct {
+		name string
+		ms   float64
+	}{{"connect", s.ConnectMS}, {"tls", s.TLSMS}, {"ttfb", s.TTFBMS}} {
+		if phase.ms > 0 {
+			evidence += fmt.Sprintf(" %s=%.3fms", phase.name, phase.ms)
+		}
+	}
+	if s.Mbps > 0 {
+		evidence += fmt.Sprintf(" throughput=%.2fMbps", s.Mbps)
+	}
+	evidence += " message=" + s.Message
 	if s.incidentContext != "" {
 		evidence += "\n" + s.incidentContext
 	}
@@ -825,7 +888,7 @@ func insertAnnotation(ctx context.Context, db *sql.DB, note string) error {
 	return err
 }
 
-func listAnnotations(ctx context.Context, db *sql.DB, from, to time.Time, limit int) ([]Annotation, error) {
+func listAnnotations(ctx context.Context, db queryDB, from, to time.Time, limit int) ([]Annotation, error) {
 	rows, err := db.QueryContext(ctx, `SELECT id, created_at, note FROM annotations WHERE created_at>=? AND created_at<? ORDER BY created_at DESC LIMIT ?`, dbTime(from), dbTime(to), limit)
 	if err != nil {
 		return nil, err
@@ -899,7 +962,8 @@ func modemSamplesBetween(ctx context.Context, db *sql.DB, from, to time.Time, li
 		query += ` AND source=?`
 		args = append(args, source)
 	}
-	rows, err := db.QueryContext(ctx, query+` ORDER BY created_at,id LIMIT ?`, append(args, limit)...)
+	// Select newest first so earlier context cannot displace readings on the page.
+	rows, err := db.QueryContext(ctx, query+` ORDER BY created_at DESC,id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -912,6 +976,7 @@ func modemSamplesBetween(ctx context.Context, db *sql.DB, from, to time.Time, li
 		}
 		result = append(result, sample)
 	}
+	slices.Reverse(result)
 	return result, rows.Err()
 }
 
@@ -957,6 +1022,7 @@ func clearRecordedData(ctx context.Context, db *sql.DB) error {
 	}
 	defer tx.Rollback()
 	for _, table := range []string{
+		"diagnostic_membership", "diagnostic_windows", "diagnostic_observations", "diagnostic_intervals", "diagnostic_expired",
 		"incident_severity_peaks", "mail_digests",
 		"samples", "incidents", "modem_samples", "teltonika_diagnostics", "plugin_records", "radio_evidence", "expired_probe_streams", "expired_plugin_streams",
 		"quarter_hour_rollups", "hourly_rollups", "daily_rollups",
@@ -992,7 +1058,7 @@ func cleanup(ctx context.Context, db *sql.DB, rawRetention time.Duration) error 
 	} {
 		query := fmt.Sprintf(`INSERT INTO %s(bucket, probe_type, target, samples, successes, warnings, errors, criticals, avg_duration_ms, avg_dns_ms, avg_connect_ms, avg_tls_ms, avg_ttfb_ms, avg_mbps)
 SELECT %s, probe_type, target, COUNT(*), SUM(success), SUM(severity='warning'), SUM(severity='error'), SUM(severity='critical'), AVG(duration_ms), AVG(dns_ms), AVG(connect_ms), AVG(tls_ms), AVG(ttfb_ms), AVG(mbps)
-FROM samples WHERE created_at < ? AND probe_control NOT IN ('cancellation_timeout','internal_error') GROUP BY 1, 2, 3
+FROM samples WHERE created_at < ? AND forced=0 AND probe_control NOT IN ('cancellation_timeout','internal_error') GROUP BY 1, 2, 3
 ON CONFLICT(bucket, probe_type, target) DO UPDATE SET
 samples=samples+excluded.samples, successes=successes+excluded.successes, warnings=warnings+excluded.warnings,
 errors=errors+excluded.errors, criticals=criticals+excluded.criticals,
@@ -1010,6 +1076,19 @@ avg_mbps=((avg_mbps*samples)+(excluded.avg_mbps*excluded.samples))/(samples+excl
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM samples WHERE created_at < ?`, cutoff); err != nil {
+		return err
+	}
+	if err := expireDiagnostics(ctx, tx, cutoff); err != nil {
+		return err
+	}
+	// Preserve compact incident context. Unlinked observations follow raw history.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM diagnostic_windows WHERE ended_at < ?1
+		AND NOT EXISTS(SELECT 1 FROM diagnostic_membership WHERE window_id=diagnostic_windows.id)
+		AND NOT EXISTS(SELECT 1 FROM diagnostic_windows member WHERE member.episode_id=diagnostic_windows.id
+			AND (member.ended_at IS NULL OR member.ended_at>=?1 OR EXISTS(SELECT 1 FROM diagnostic_membership WHERE window_id=member.id)))`, cutoff); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE diagnostic_windows SET expired=1 WHERE pre_at<? AND expired=0`, cutoff); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO expired_plugin_streams(source,kind)

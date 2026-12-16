@@ -7,9 +7,10 @@ Dockerized Go service for diagnosing intermittent DNS and internet problems on a
 Stormwarden finds the lowest layer that is demonstrably healthy, then estimates where failure begins.
 
 ```
-Stormwarden (host network)
+Stormwarden (Docker bridge in stock Compose)
      |
-     +---- Local resolver ICMP + uncached TCP/UDP DNS
+     +---- Local resolver ICMP + randomized TCP/UDP DNS
+     +---- Public UDP DNS + fresh DoH (+ optional TCP DNS)
      |
      +---- LAN Gateway ICMP
      |
@@ -26,11 +27,11 @@ Stormwarden (host network)
 
 TCP-to-IP, hostname DNS, and TCP-after-DNS are recorded separately so a DNS failure cannot contaminate an IP TCP test.
 
-Normal polling stays lightweight (15s DNS/TCP/HTTP). ICMP bursts and traceroute run only after an anomaly, with cooldowns.
+Normal polling runs every 15 seconds. [Network evidence](docs/network-diagnostics.md) records the first affected cycle, including short symptoms that never open an alert. Linux socket observations and carrier details from existing status reads add no scheduled network requests. Extra TCP DNS, persistent HTTP comparisons and extended bursts are opt-in.
 
 ## Measurements
 
-- Uncached local DNS TCP and UDP checks on standard port `53`
+- Randomized local DNS TCP and UDP checks on standard port `53`
 - Direct public UDP and DNS-over-HTTPS control checks
 - Multiple independent TCP-to-IP controls (default Cloudflare, Google, Quad9)
 - HTTP DNS, connect, TLS, time-to-first-byte, total duration, and status
@@ -136,6 +137,13 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 | `DIAG_BURST_COUNT` | `10` | Pings per burst target |
 | `DIAG_BURST_INTERVAL_MS` | `150` | Spacing between burst pings |
 | `DIAG_BURST_COOLDOWN` | `2m` | Minimum time between bursts |
+| `DIAG_BURST_TIMEOUT` | `8s` | Time budget for the existing ICMP/trace collection |
+| `TCP_INFO_MODE` | `auto` | Read supported Linux probe sockets; use `off` to disable |
+| `PUBLIC_DNS_TCP_ENABLED` | `false` | Schedule a TCP check against `PUBLIC_DNS_ADDR` every routine cycle |
+| `HTTP_PAIR_ENABLED` | `false` | Compare the normal fresh request with a persistent request every 30 seconds |
+| `WAN_COUNTER_SOURCE` | empty | Plugin ID for passive WAN rates, e.g. `teltonika` |
+| `MQTT_DIAGNOSTICS_ENABLED` | `false` | Advertise the TCP batch and configured WAN summaries over [MQTT v1](docs/mqtt.md) |
+| `DIAG_EXTENDED_ENABLED` | `false` | Run bounded follow-up probes. See [limits, intervals and retention](docs/network-diagnostics.md#configuration) |
 | `TRACEROUTE_ENABLED` | `true` | Incident-only traceroute |
 | `TRACEROUTE_MAX_HOPS` | `15` | Traceroute cap |
 | `TRACEROUTE_COOLDOWN` | `10m` | Minimum time between traces |
@@ -328,6 +336,7 @@ For Teltonika, each supported capability has a matching `/opt/stormwarden/plugin
 Under **Settings → Recovery and maintenance → SIM failover**, choose two different physical slots on the router that carries the Stormwarden host's route. Failover is off by default. Only the primary managed plugin with `read_modem_state`, `read_sim_state`, and `activate_sim` qualifies. `activate_sim` must change only the active slot, not the boot default. For automatic writes, `read_modem_state` must also return a stable, opaque `hardware_id` (1–64 letters, digits, dots, underscores or hyphens) that distinguishes physical modems. The bundled Teltonika adapter hashes the modem IMEI locally when available. Without a verified identity, manual controls still work but automation cannot be enabled. Reauthorize in Settings after replacing the router or changing its plugin identity or endpoint.
 
 - **Outage:** The default threshold is three continuous minutes. The HTTP probe and TCP controls to at least two distinct public IPs must confirm failure. Local DNS, Pi-hole API errors, stale readings, and one bad site cannot trigger failover.
+  - **Current limitation:** The outage check expects an HTTP sample named `http`, but completed HTTP probes use a redacted URL as their target. Even if all TCP controls fail, the outage can remain `unknown`. This also affects outage-based connection recovery. Diagnostic results never substitute for that missing confirmation.
 - **Poor quality (optional):** Uses the same duration. While internet is reachable, TCP connections to at least two distinct public IPs must repeatedly fail or take at least one second. Controls with duplicate names are excluded from quality decisions. This measures failed or slow connections, not modem signal strength.
 - **Return to main:** Enabled by default when opting into failover. Each trial briefly interrupts service. After the cooldown (30 minutes by default), Stormwarden activates main and verifies fresh connectivity. It allows three minutes for reconnection and checks for at least 30 seconds of recovery. If verification fails while main is confirmed active, it attempts to restore secondary and waits another cooldown. If the router is temporarily busy or unreadable at the verification deadline, Stormwarden keeps checking for up to three more minutes. It issues a rollback only after confirming the modem, active slot, and readiness; otherwise History records that the trial expired without a rollback. Turn off automatic return to stay on secondary.
 - **Manual control:** A manual switch or default change pauses an enabled policy for that router until you resume it in Settings. Disabling automation leaves the current SIM alone and allows an in-flight command to finish observation. Pending commands and cooldowns survive container restarts; commands are not replayed. Avoid competing automatic SIM-switch rules on the router.
@@ -345,6 +354,8 @@ Under **Settings → Recovery and maintenance → SIM failover**, choose two dif
 Radio fields: `rssi_dbm`, `rsrp_dbm`, `rsrq_db`, `sinr_db`, `rscp_dbm`, `ecio_db`, `band`, `ca_bands` (`+`-separated), `ca_count`, `operator`, `network_type`, `cell_id`, `tac`, `lte_pci`, `nr_pci`, `earfcn`, `nr_arfcn`, `mcc`, `mnc`. Signal measurements are numbers; cell identifiers and channel numbers are strings. Do not include raw API responses, credentials, or SIM PINs.
 
 Send one record via HTTPS `POST <BASE_HREF>/api/v1/plugin-records` with `Authorization: Bearer <instance token>`. Tokens must be distinct and at least 32 bytes. Keep the sender's token in `STORMWARDEN_PUSH_TOKEN`, separate from router credentials. Source comes from authentication. A `204` acknowledges durable storage; retry the identical ID and payload after a network error. A conflicting payload returns `409`. Deduplication follows raw data retention. Push accepts observations only. See [`examples/plugins/push_event.py`](examples/plugins/push_event.py) for a runnable sender.
+
+For passive rates, select the sender with `WAN_COUNTER_SOURCE` and push [WAN counter readings](docs/network-diagnostics.md#carrier-and-wan-observations). A `radio_sample` can also include carrier details. If the monitor cannot retain a new upload's diagnostics, it returns `400` without consuming the record ID.
 
 ## Teltonika mobile radio
 
@@ -368,7 +379,7 @@ The Mobile radio card on Overview and Diagnostics shows the router-reported acti
 
 On Overview, follow **Radio details** to **Diagnostics → Mobile radio** to switch SIMs. **Switch to SIM 1/2** activates that physical slot and then makes it the default SIM, which also affects selection after a router reboot. **Set SIM 1/2 as default** can update the already-active slot without switching it. Changing SIM briefly interrupts mobile connectivity. Existing router automatic SIM-switch rules can subsequently select another SIM.
 
-Stormwarden requires exactly one identifiable modem with two unambiguous physical SIM configurations. It rechecks active state before sending a switch, coordinates with automatic modem recovery, and never automatically repeats a write after an error or timeout. If activation succeeds but saving the default fails, the UI reports that separately; check permissions and use **Set SIM as default** after verification ends. Restarting Stormwarden discards the in-progress UI operation and resumes status reads; it never replays the switch.
+Stormwarden requires exactly one identifiable modem with two unambiguous physical SIM configurations. It rechecks active state before sending a switch, coordinates with automatic modem recovery, and never automatically repeats a write after an error or timeout. If activation succeeds but saving the default fails, the UI reports that separately; check permissions and use **Set SIM as default** after verification ends. After a restart Stormwarden resumes observing pending operations without replaying the switch.
 
 Manual switching allows leaving a missing, failed, or PIN/PUK-locked SIM when the active slot and modem are identifiable. Busy, initializing, disabled, and unknown modem states remain blocked. Automatic connection recovery retains its stricter eligibility rules. If saving the default fails, the specific failure remains visible after verification times out.
 
@@ -412,7 +423,7 @@ After a successful Teltonika connection check, **Probe settings → Teltonika de
 
 The read-only account above cannot perform recovery. If opting in, grant API write access **only** to `/modems/*/actions/restart_connection`, plus the existing login and status-read access; do not grant broad administrator access. Verify that this action permission is supported by the installed RutOS user-group controls. A rejected action is reported and still consumes the cooldown.
 
-**A connection restart briefly interrupts usable internet and may not restore 5G.** Automatic recovery currently supports exactly one modem. The separate, unmerged SIM-failover feature is not enabled or integrated by this change; do not combine independent modem-action controllers without shared coordination.
+**A connection restart briefly interrupts usable internet and may not restore 5G.** Recovery and [automatic SIM failover](#optional-automatic-sim-failover) are separate opt-ins on the primary managed router. A pending switch blocks connection recovery, and an unobserved recovery attempt blocks automatic switching. See the HTTP confirmation limitation above.
 
 ## Probe hierarchy and classification
 
@@ -423,19 +434,19 @@ The read-only account above cannot perform recovery. If opting in, grant API wri
 | `local_network_or_host` | Packet loss to both gateway and local resolver | high |
 | `host_or_nic` | NIC RX/TX errors or drops rose during the incident | high with counter deltas |
 | `gateway_or_router` | Gateway ICMP loss; local resolver ping healthy | medium (ICMP can be blocked) |
-| `wan_or_isp_packet_loss` | Gateway 0% loss; upstream ICMP loss and/or several TCP controls in retransmission-like windows | high when ICMP and TCP agree |
+| `wan_or_isp_packet_loss` | Gateway replied, local resolver healthy, upstream ICMP loss observed | higher when multiple TCP controls agree |
 | `destination_or_route_specific` | One TCP IP bad; others healthy | high |
 | `tcp_connect_establishment` | Retransmission-like TCP timing; not enough to name WAN vs destination | medium |
 | `tls_or_remote_service` | Connect healthy; TLS slow/fail | high |
 | `http_or_server` | Connect+TLS healthy; TTFB/status bad | medium |
-| `internet_outage` | DNS+TCP+HTTP failed for consecutive cycles | high |
+| `internet_outage` | Local TCP and UDP DNS, public UDP DNS, DoH and all TCP controls failed for consecutive cycles | high |
 | `unknown` | Contradictory or thin evidence | low |
 
-TCP connect times near 1s / 2s / 3s / 4s timeout are tagged as consistent with SYN/SYN-ACK retransmission. That is not a claim that packet loss occurred.
+Only measured TCP connect time can suggest a retry. Linux `TCP_INFO` can confirm local retransmissions but cannot identify which packet or direction was lost. Diagnosis counts distinct destination IPs. Alert categories, email eligibility and modem sampling still use named controls and whole-dial timings. An alert can therefore retain the `wan_or_isp_packet_loss` key even when the evidence points to slow resolution or a single destination. Confidence applies to the diagnosis, not the alert category.
 
 ## Docker networking
 
-Default compose publishes the UI and adds `NET_RAW` for ICMP. The container default route is the Docker bridge; set `GATEWAY_ADDR` to the LAN router.
+Stock Compose publishes the UI and adds `NET_RAW` for ICMP. Probes follow system routing. Set `GATEWAY_ADDR` to the LAN router for diagnostic pings; it does not select an exit. Host and gateway policies can route traffic differently from what the container sees. Stormwarden does not bind probes to WireGuard or verify a direct internet path.
 
 - `NET_RAW`: unprivileged ICMP ping/traceroute.
 - Without it, ICMP samples record `icmp_unavailable`; TCP/DNS/HTTP classification still runs.
@@ -455,10 +466,13 @@ When `ISP_HOP_ADDR` is empty and `ISP_HOP_AUTO=true`, Stormwarden traceroutes th
 
 ## Diagnostic reports
 
-Dashboard generates ZIP reports (day, week, month, custom, all). Each report contains:
+The dashboard generates ZIP reports for a day, week, month, custom range, or all history. All-history totals include older rollups, but coverage and gaps start with retained raw monitoring data. Each report contains:
 
-- `summary.md`: coverage, classification counts, day-over-day TCP anomalies, A/B vs the previous equal window, annotations
-- `measurements.jsonl`: raw probes
+- `summary.md`: coverage, classification counts, day-over-day TCP anomalies, annotations, and a comparison with the previous equal period for bounded ranges
+- `manifest.json`: evidence schema version, UTC range, units, retention and references
+- `measurements.jsonl`: raw probes, optional phase timings and TCP evidence
+- `diagnostic-windows.jsonl`, `diagnostic-observations.jsonl`: symptom boundaries and selected socket, burst, comparison, carrier and WAN observations
+- `experiments.json`, `device-actions.jsonl`: typed intervals and device action outcomes
 - `incidents.jsonl`: classified problem log with evidence and contradictions
 - `modem-samples.jsonl`: Teltonika radio readings collected during the report period
 - `teltonika-diagnostics.jsonl`: credential-free request timings and fetch outcomes for the report period (a failed request and its failed fetch are separate records)
@@ -466,7 +480,7 @@ Dashboard generates ZIP reports (day, week, month, custom, all). Each report con
 - `settings-redacted.json`: diagnostic configuration without secrets. Use `local_dns_target`, `managed_device_enabled`, and `device_poll_timeout_ms`. The older keys `pihole_dns_target`, `teltonika_enabled`, and `teltonika_timeout_ms` remain aliases; they do not identify the provider.
 - `system-info.json`: runtime and discovered network context
 
-Raw measurements retain 30 days; rollups and incidents remain. Cleanup runs daily.
+Raw measurements retain 30 days; rollups and incidents remain. Cleanup runs daily. Auxiliary observations have a separate seven-day, 64 MiB default budget. See [how to reconstruct an incident](docs/network-diagnostics.md#reading-a-zip).
 
 Pi-hole should continue listening on its standard LAN port `53`. A local dnsproxy listener such as `127.0.0.1:5053` is an internal Pi-hole upstream and must not be configured as Stormwarden's Pi-hole address.
 

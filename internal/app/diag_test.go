@@ -16,6 +16,10 @@ func TestFailedTraceMeasurements(t *testing.T) {
 		if got.Severity != Error || !strings.HasPrefix(got.Message, "trace_unavailable:") || mqttSample(got, 0)["hop_count"] != nil {
 			t.Fatalf("command failure published a measurement: %+v", got)
 		}
+		got.details = &probeDetails{Forced: true}
+		if mqttSample(got, 0)["hop_count"] != nil {
+			t.Fatal("forced trace failure published a hop count")
+		}
 	}
 	got := traceSample(s, "1  192.0.2.1  1.0 ms\ntraceroute: interrupted", failure)
 	if got.Success || got.Severity != Warning || mqttSample(got, 0)["hop_count"] != 1 || got.details.Hops[0].Addr != "192.0.2.1" {
@@ -38,6 +42,35 @@ func TestDiscoverISPHopUsesMeasuredHops(t *testing.T) {
 		a.discoverISPHop(context.Background())
 		if a.ispHop != tc.want {
 			t.Fatalf("trace %q: got ISP hop %q, want %q", tc.output, a.ispHop, tc.want)
+		}
+	}
+}
+
+func TestLatestICMPByTarget(t *testing.T) {
+	a := newTestApp(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	earlier := now.Add(-time.Minute)
+	for _, s := range []Sample{
+		{CreatedAt: now, ProbeType: "icmp-burst", Target: "icmp:gateway"},
+		{CreatedAt: earlier, ProbeType: "icmp-burst", Target: "icmp:gateway"},
+		{CreatedAt: now, ProbeType: "icmp-burst", Target: "icmp:internet"},
+		{CreatedAt: now, ProbeType: "nic", Target: "icmp:gateway"},
+	} {
+		if err := insertSample(ctx, a.db, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, destination := range []string{"", "test"} {
+		if err := configureMQTTStore(a.db, destination); err != nil {
+			t.Fatal(err)
+		}
+		got, err := latestSampleByTarget(ctx, a.db, "icmp-burst", "icmp:gateway")
+		if err != nil || got == nil || !got.CreatedAt.Equal(earlier) {
+			t.Fatalf("expected last inserted gateway ping, got %+v, %v", got, err)
+		}
+		if got, err := latestSampleByTarget(ctx, a.db, "icmp-burst", "icmp:isp_hop"); err != nil || got != nil {
+			t.Fatalf("unexpected ISP hop ping: %+v, %v", got, err)
 		}
 	}
 }

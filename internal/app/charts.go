@@ -148,7 +148,9 @@ func (a *App) probeSeries(ctx context.Context, v *chartView, start, end time.Tim
 	}
 	v.Series = []chartSeries{v.series("DNS failures", "%", true), v.series("TCP failures", "%", true), v.series("HTTP failed or connect >250 ms", "%", true), v.series("TCP median", "ms", false), v.series("TCP P95 (20+ observations)", "ms", false)}
 	latency := make([][]float64, len(v.Times))
-	rows, err = a.db.QueryContext(ctx, `SELECT created_at,probe_type,target,success,connect_ms FROM samples WHERE `+observedProbeWindow+` AND probe_type IN ('dns','tcp','http')`, from, until)
+	rows, err = a.db.QueryContext(ctx, `SELECT created_at,probe_type,target,success,
+		CASE WHEN probe_type!='tcp' OR `+measuredConnect+` THEN connect_ms ELSE 0 END
+		FROM samples WHERE `+observedProbeWindow+` AND probe_type IN ('dns','tcp','http')`, from, until)
 	if err != nil {
 		return err
 	}

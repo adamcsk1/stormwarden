@@ -260,7 +260,7 @@ FROM incidents WHERE category<>'annotation' AND started_at<? AND (ended_at IS NU
 	// Quarter-hour rollups preserve coverage after raw samples age out during a long month.
 	var covered int
 	err = tx.QueryRowContext(ctx, `SELECT count(*) FROM (
-SELECT unixepoch(substr(created_at,1,19))/900 FROM samples WHERE probe_type='aggregate' AND created_at>=? AND created_at<?
+SELECT unixepoch(substr(created_at,1,19))/900 FROM samples WHERE probe_type='aggregate' AND forced=0 AND created_at>=? AND created_at<?
 UNION SELECT unixepoch(substr(bucket,1,19))/900 FROM quarter_hour_rollups_v2 WHERE probe_type='aggregate' AND samples>0 AND bucket>=? AND bucket<?)`, from, until, from, until).Scan(&covered)
 	if err != nil {
 		return d, err

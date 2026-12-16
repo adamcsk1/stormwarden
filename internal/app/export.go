@@ -106,11 +106,14 @@ func (a *App) createExport(w http.ResponseWriter, r *http.Request) {
 	case "custom":
 		from, fromErr := time.ParseInLocation("2006-01-02", r.FormValue("from"), a.cfg.Timezone)
 		to, toErr := time.ParseInLocation("2006-01-02", r.FormValue("to"), a.cfg.Timezone)
-		if fromErr != nil || toErr != nil || to.Before(from) {
+		if fromErr != nil || toErr != nil || to.Before(from) || !from.Before(now) {
 			http.Error(w, "invalid date range", http.StatusBadRequest)
 			return
 		}
-		job.From, job.To = from, to.AddDate(0, 0, 1)
+		job.From = from
+		if end := to.AddDate(0, 0, 1); end.Before(now) {
+			job.To = end
+		}
 	default:
 		http.Error(w, "invalid range", http.StatusBadRequest)
 		return
@@ -176,6 +179,14 @@ func (a *App) processExport(ctx context.Context, job exportJob) error {
 }
 
 func (a *App) writeExport(ctx context.Context, zw *zip.Writer, from, to time.Time) error {
+	// Leave a SQLite connection for collection. Wait before taking any history locks.
+	slot := a.historyOwner().reportSlot
+	select {
+	case slot <- struct{}{}:
+		defer func() { <-slot }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	a.dataMu.RLock()
 	defer a.dataMu.RUnlock()
 	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -185,7 +196,7 @@ func (a *App) writeExport(ctx context.Context, zw *zip.Writer, from, to time.Tim
 	defer tx.Rollback()
 	fromText, toText := dbTime(from), dbTime(to)
 	var total, successful, warnings, errorCount, criticals int
-	err = tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success),0), COALESCE(SUM(severity='warning'),0), COALESCE(SUM(severity='error'),0), COALESCE(SUM(severity='critical'),0) FROM samples WHERE probe_type='aggregate' AND created_at>=? AND created_at<?`, fromText, toText).Scan(&total, &successful, &warnings, &errorCount, &criticals)
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success),0), COALESCE(SUM(severity='warning'),0), COALESCE(SUM(severity='error'),0), COALESCE(SUM(severity='critical'),0) FROM samples WHERE probe_type='aggregate' AND forced=0 AND created_at>=? AND created_at<?`, fromText, toText).Scan(&total, &successful, &warnings, &errorCount, &criticals)
 	if err != nil {
 		return err
 	}
@@ -216,11 +227,45 @@ func (a *App) writeExport(ctx context.Context, zw *zip.Writer, from, to time.Tim
 	if total > 0 {
 		availability = float64(successful) * 100 / float64(total)
 	}
-	cover := computeCoverage(ctx, a.db, from, to, a.startedAt)
-	daily := dailyAnomalyCounts(ctx, a.db, from, to, a.cfg.Timezone)
-	prevFrom := from.Add(-to.Sub(from))
-	left, right := periodStats(ctx, a.db, from, to), periodStats(ctx, a.db, prevFrom, from)
-	notes, _ := listAnnotations(ctx, a.db, from, to, 50)
+	// The epoch is an unbounded selection, not the start of monitoring.
+	all := from.Equal(time.Unix(0, 0))
+	rawFrom := from
+	if all {
+		var first string
+		err := tx.QueryRowContext(ctx, `SELECT created_at FROM samples INDEXED BY idx_samples_created
+			WHERE forced=0 AND probe_type IN ('aggregate','tcp','dns','doh','http') AND created_at>=? AND created_at<?
+			ORDER BY created_at LIMIT 1`, fromText, toText).Scan(&first)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			rawFrom = to
+		case err != nil:
+			return err
+		default:
+			if rawFrom, err = parseDBTime(first); err != nil {
+				return err
+			}
+		}
+	}
+	cover := computeCoverage(ctx, tx, rawFrom, to, a.startedAt)
+	daily := dailyAnomalyCounts(ctx, tx, from, to, a.cfg.Timezone)
+	left := periodStats(ctx, tx, from, to)
+	left.Evidence = networkReport(ctx, tx, rawFrom, to)
+	var right compareStats
+	if !all {
+		prevFrom := from.Add(-to.Sub(from))
+		right = periodStats(ctx, tx, prevFrom, from)
+		right.Evidence = networkReport(ctx, tx, prevFrom, from)
+	}
+	notes, err := listAnnotations(ctx, tx, from, to, 50)
+	if err != nil {
+		return err
+	}
+	if err := a.zipNetworkEvidence(ctx, tx, zw, from, to); err != nil {
+		return err
+	}
+	if err := a.zipIncidents(ctx, tx, zw, fromText, toText, &left); err != nil {
+		return err
+	}
 	summary := buildExportSummary(a.cfg.Timezone, from, to, profile, len(assetTargets), total, availability, warnings, errorCount, criticals, incidentCount, cover, daily, left, right, notes)
 	var diagnosticCount, diagnosticFailures int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(json_extract(record, '$.result') <> 'ok'), 0) FROM teltonika_diagnostics WHERE created_at>=? AND created_at<?`, fromText, toText).Scan(&diagnosticCount, &diagnosticFailures); err != nil {
@@ -234,9 +279,6 @@ func (a *App) writeExport(ctx context.Context, zw *zip.Writer, from, to time.Tim
 		return err
 	}
 	if err := a.zipSamples(ctx, tx, zw, fromText, toText); err != nil {
-		return err
-	}
-	if err := a.zipIncidents(ctx, tx, zw, fromText, toText); err != nil {
 		return err
 	}
 	if err := a.zipModemSamples(ctx, tx, zw, fromText, toText); err != nil {
@@ -294,46 +336,49 @@ func (a *App) zipSamples(ctx context.Context, tx *sql.Tx, zw *zip.Writer, from, 
 	if err != nil {
 		return err
 	}
-	buffer, encoder := bufio.NewWriter(w), json.NewEncoder(w)
-	encoder = json.NewEncoder(buffer)
+	buffer := bufio.NewWriter(w)
+	encoder := json.NewEncoder(buffer)
 	lastID := int64(0)
 	for {
 		rows, err := tx.QueryContext(ctx, `SELECT `+sampleColumns+` FROM samples WHERE id>? AND created_at>=? AND created_at<? ORDER BY id LIMIT 5000`, lastID, from, to)
 		if err != nil {
 			return err
 		}
-		batch := make([]Sample, 0, 5000)
+		count := 0
 		for rows.Next() {
 			sample, scanErr := scanSample(rows)
 			if scanErr != nil {
 				rows.Close()
 				return scanErr
 			}
-			batch = append(batch, sample)
+			if err := encoder.Encode(projectSample(sample)); err != nil {
+				rows.Close()
+				return err
+			}
+			count++
+			lastID = sample.ID
+		}
+		if err := rows.Err(); err != nil {
+			return err
 		}
 		if err := rows.Close(); err != nil {
 			return err
 		}
-		for _, sample := range batch {
-			if err := encoder.Encode(sample); err != nil {
-				return err
-			}
-			lastID = sample.ID
-		}
-		if len(batch) < 5000 {
+		if count < 5000 {
 			break
 		}
 	}
 	return buffer.Flush()
 }
 
-func (a *App) zipIncidents(ctx context.Context, tx *sql.Tx, zw *zip.Writer, from, to string) error {
+func (a *App) zipIncidents(ctx context.Context, tx *sql.Tx, zw *zip.Writer, from, to string, stats *compareStats) error {
 	w, err := zw.Create("incidents.jsonl")
 	if err != nil {
 		return err
 	}
-	buffer, encoder := bufio.NewWriter(w), json.NewEncoder(w)
-	encoder = json.NewEncoder(buffer)
+	buffer := bufio.NewWriter(w)
+	encoder := json.NewEncoder(buffer)
+	stats.CategoryCounts, stats.DiagnosisCounts = map[string]int{}, map[string]int{}
 	lastID := int64(0)
 	for {
 		rows, err := tx.QueryContext(ctx, `SELECT `+incidentColumns+` FROM incidents WHERE id>? AND started_at<? AND (ended_at IS NULL OR ended_at>?) ORDER BY id LIMIT 1000`, lastID, to, from)
@@ -353,7 +398,19 @@ func (a *App) zipIncidents(ctx context.Context, tx *sql.Tx, zw *zip.Writer, from
 			return err
 		}
 		for _, incident := range batch {
-			if err := encoder.Encode(incident); err != nil {
+			class := parseEvidenceDoc(incident.Evidence).Classification
+			stats.CategoryCounts[incident.Category]++
+			if class != "" {
+				label := class
+				if incident.Confidence != "" {
+					label += " (" + incident.Confidence + " confidence)"
+				}
+				stats.DiagnosisCounts[label]++
+			}
+			if err := encoder.Encode(struct {
+				Incident
+				Classification string `json:"classification,omitempty"`
+			}{incident, class}); err != nil {
 				return err
 			}
 			lastID = incident.ID
@@ -423,14 +480,16 @@ type dnsPathSummary struct {
 }
 
 func loadDNSPathSummaries(ctx context.Context, tx *sql.Tx, from, to string) ([]dnsPathSummary, error) {
+	const dnsPaths = `((probe_type='dns' AND target IN ('pihole','pihole-udp','public-dns')) OR (probe_type='doh' AND target='direct-doh'))`
 	type accumulator struct {
 		samples, successes, monitor int
 		totalDuration               float64
 	}
 	values := make(map[string]accumulator)
 	queries := []string{
-		`SELECT target, COUNT(*), SUM(success), SUM(duration_ms) FROM samples WHERE target IN ('pihole','pihole-udp','public-dns','direct-doh') AND created_at>=? AND created_at<? AND probe_control NOT IN ('cancellation_timeout','internal_error') GROUP BY target`,
-		`SELECT target, SUM(samples), SUM(successes), SUM(avg_duration_ms*samples) FROM quarter_hour_rollups_v2 WHERE target IN ('pihole','pihole-udp','public-dns','direct-doh') AND bucket>=? AND bucket<? GROUP BY target`,
+		`SELECT 'public-tcp', COUNT(*), SUM(json_extract(record,'$.success')), SUM(json_extract(record,'$.duration_ms')) FROM diagnostic_observations WHERE kind='public-tcp' AND created_at>=? AND created_at<? AND COALESCE(json_extract(record,'$.probe_control'),'') NOT IN ('cancellation_timeout','internal_error') GROUP BY kind`,
+		`SELECT target, COUNT(*), SUM(success), SUM(duration_ms) FROM samples WHERE ` + dnsPaths + ` AND forced=0 AND created_at>=? AND created_at<? AND probe_control NOT IN ('cancellation_timeout','internal_error') GROUP BY target`,
+		`SELECT target, SUM(samples), SUM(successes), SUM(avg_duration_ms*samples) FROM quarter_hour_rollups_v2 WHERE ` + dnsPaths + ` AND bucket>=? AND bucket<? GROUP BY target`,
 	}
 	for _, query := range queries {
 		rows, err := tx.QueryContext(ctx, query, from, to)
@@ -453,7 +512,8 @@ func loadDNSPathSummaries(ctx context.Context, tx *sql.Tx, from, to string) ([]d
 			return nil, err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT target, COUNT(*) FROM samples WHERE target IN ('pihole','pihole-udp','public-dns','direct-doh') AND created_at>=? AND created_at<? AND probe_control IN ('cancellation_timeout','internal_error') GROUP BY target`, from, to)
+	rows, err := tx.QueryContext(ctx, `SELECT target, COUNT(*) FROM samples WHERE `+dnsPaths+` AND forced=0 AND created_at>=?1 AND created_at<?2 AND probe_control IN ('cancellation_timeout','internal_error') GROUP BY target
+	UNION ALL SELECT 'public-tcp', COUNT(*) FROM diagnostic_observations WHERE kind='public-tcp' AND created_at>=?1 AND created_at<?2 AND json_extract(record,'$.probe_control') IN ('cancellation_timeout','internal_error') GROUP BY kind`, from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -514,13 +574,19 @@ func (a *App) zipRollups(ctx context.Context, tx *sql.Tx, zw *zip.Writer, table,
 func buildExportSummary(loc *time.Location, from, to time.Time, profile string, assetCount, total int, availability float64, warnings, errorCount, criticals, incidentCount int, cover coverageInfo, daily []dayCount, current, previous compareStats, notes []Annotation) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Stormwarden Diagnostic Report\n\n")
-	fmt.Fprintf(&b, "Requested period: %s to %s\n", from.In(loc).Format(time.RFC3339), to.In(loc).Format(time.RFC3339))
+	all := from.Equal(time.Unix(0, 0))
+	if all {
+		fmt.Fprintf(&b, "Requested period: all retained history through %s\n", to.In(loc).Format(time.RFC3339))
+		b.WriteString("Health totals include older rollups. Coverage, gaps and network evidence use retained raw monitoring history only.\n")
+	} else {
+		fmt.Fprintf(&b, "Requested period: %s to %s\n", from.In(loc).Format(time.RFC3339), to.In(loc).Format(time.RFC3339))
+	}
 	fmt.Fprintf(&b, "Available data: %s to %s\n", formatMaybe(cover.FirstSample, loc), formatMaybe(cover.LastSample, loc))
 	fmt.Fprintf(&b, "Generated: %s\n", time.Now().In(loc).Format(time.RFC3339))
 	fmt.Fprintf(&b, "Application uptime: %s\n", cover.Uptime)
-	fmt.Fprintf(&b, "Data coverage: %.1f%% (%d/%d expected 15s cycles)\n", cover.Percent, cover.Actual, cover.Expected)
+	fmt.Fprintf(&b, "Data coverage: %s (%d/%d expected 15s cycles)\n", formatObserved(cover.Percent, cover.Expected, 1, "%"), cover.Actual, cover.Expected)
 	fmt.Fprintf(&b, "Traffic profile: %s\nAsset probes: %d\n\n## Summary\n\n", profile, assetCount)
-	fmt.Fprintf(&b, "- Health cycles: %d\n- Availability: %.2f%%\n- Warning cycles: %d\n- Error cycles: %d\n- Critical cycles: %d\n- Incidents: %d\n", total, availability, warnings, errorCount, criticals, incidentCount)
+	fmt.Fprintf(&b, "- Health cycles: %d\n- Availability: %s\n- Warning cycles: %d\n- Error cycles: %d\n- Critical cycles: %d\n- Incidents: %d\n", total, formatObserved(availability, total, 2, "%"), warnings, errorCount, criticals, incidentCount)
 	if len(cover.Gaps) > 0 {
 		b.WriteString("\n## Monitoring gaps\n\n")
 		for _, gap := range cover.Gaps {
@@ -541,16 +607,36 @@ func buildExportSummary(loc *time.Location, from, to time.Time, profile string, 
 			}
 		}
 	}
-	b.WriteString("\n## A/B vs previous equal window\n\n")
-	fmt.Fprintf(&b, "- Incidents: %d vs %d\n", current.Anomalies, previous.Anomalies)
-	fmt.Fprintf(&b, "- TCP median: %s vs %s\n", formatObserved(current.TCPMedian, current.TCPTimings, 0, " ms"), formatObserved(previous.TCPMedian, previous.TCPTimings, 0, " ms"))
-	fmt.Fprintf(&b, "- TCP P95: %s vs %s\n", formatObserved(current.TCPP95, current.TCPTimings, 0, " ms"), formatObserved(previous.TCPP95, previous.TCPTimings, 0, " ms"))
-	fmt.Fprintf(&b, "- DNS fail: %s vs %s\n", formatObserved(current.DNSFailPct, current.DNSChecks, 2, "%"), formatObserved(previous.DNSFailPct, previous.DNSChecks, 2, "%"))
-	fmt.Fprintf(&b, "- HTTP connect fail: %s vs %s\n", formatObserved(current.HTTPConnectFailPct, current.HTTPChecks, 2, "%"), formatObserved(previous.HTTPConnectFailPct, previous.HTTPChecks, 2, "%"))
-	if len(current.ClassCounts) > 0 {
-		b.WriteString("\n## Incident classifications\n\n")
-		for cat, n := range current.ClassCounts {
-			fmt.Fprintf(&b, "- %s: %d\n", cat, n)
+	if all {
+		b.WriteString("\n## Retained raw measurements\n\n")
+	} else {
+		b.WriteString("\n## A/B vs previous equal window\n\n")
+		fmt.Fprintf(&b, "- Incidents: %d vs %d\n", current.Anomalies, previous.Anomalies)
+	}
+	metric := func(label, value, prior string) {
+		if !all {
+			value += " vs " + prior
+		}
+		fmt.Fprintf(&b, "- %s: %s\n", label, value)
+	}
+	metric("TCP median", formatObserved(current.TCPMedian, current.TCPTimings, 0, " ms"), formatObserved(previous.TCPMedian, previous.TCPTimings, 0, " ms"))
+	metric("TCP P95", formatObserved(current.TCPP95, current.TCPTimings, 0, " ms"), formatObserved(previous.TCPP95, previous.TCPTimings, 0, " ms"))
+	metric("DNS fail", formatObserved(current.DNSFailPct, current.DNSChecks, 2, "%"), formatObserved(previous.DNSFailPct, previous.DNSChecks, 2, "%"))
+	metric("HTTP failed or connect >250 ms", formatObserved(current.HTTPConnectFailPct, current.HTTPChecks, 2, "%"), formatObserved(previous.HTTPConnectFailPct, previous.HTTPChecks, 2, "%"))
+	fmt.Fprintf(&b, "\nTCP percentiles exclude older whole-dial timings. Phase failures below use observed stages only.\n\n### Network evidence (current)\n\n%s\n", current.Evidence)
+	if !all {
+		fmt.Fprintf(&b, "\n### Network evidence (previous)\n\n%s\n", previous.Evidence)
+	}
+	if len(current.CategoryCounts) > 0 {
+		b.WriteString("\n## Alert categories\n\n")
+		for category, n := range current.CategoryCounts {
+			fmt.Fprintf(&b, "- %s: %d\n", category, n)
+		}
+	}
+	if len(current.DiagnosisCounts) > 0 {
+		b.WriteString("\n## Diagnoses (where recorded)\n\n")
+		for diagnosis, n := range current.DiagnosisCounts {
+			fmt.Fprintf(&b, "- %s: %d\n", diagnosis, n)
 		}
 	}
 	if len(notes) > 0 {

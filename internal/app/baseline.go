@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 )
@@ -35,30 +36,44 @@ func (b *Baseline) note(e extracted) string {
 	return fmt.Sprintf("TCP connect = %.0f ms, normal median = %.0f ms.", worst, b.TCPMedian)
 }
 
-func (a *App) currentBaseline(ctx context.Context) *Baseline {
+func seedsTCPBaseline(s Sample) bool {
+	return s.ID != 0 && s.ProbeType == "tcp" && s.Success && s.Severity == Info && s.ConnectMS > 0 &&
+		s.details != nil && s.details.Version == 1 && !s.details.Forced
+}
+
+func (a *App) currentBaseline(ctx context.Context, batch []Sample) *Baseline {
 	a.baseMu.Lock()
 	defer a.baseMu.Unlock()
 	cached := a.baseline
 	if cached != nil && time.Since(cached.ComputedAt) < 15*time.Minute {
-		return cached
+		// During an outage, reuse the DNS baseline until a stored connect can seed TCP.
+		if cached.TCPP95 > 0 || !slices.ContainsFunc(batch, seedsTCPBaseline) {
+			return cached
+		}
 	}
 	b, err := loadBaseline(ctx, a.db)
 	if err != nil {
 		return cached
 	}
-	a.baseline = b
+	// A nil batch requests history before persistence. Let diagnosis cache the first batch.
+	if batch != nil || b.TCPP95 > 0 {
+		a.baseline = b
+	}
 	return b
 }
+
+// Older TCP probes stored the whole dial, including DNS, in connect_ms.
+const measuredConnect = `json_extract(NULLIF(probe_details,''),'$.v')=1`
 
 func loadBaseline(ctx context.Context, db *sql.DB) (*Baseline, error) {
 	since := dbTime(time.Now().Add(-24 * time.Hour))
 	b := &Baseline{ComputedAt: time.Now()}
-	tcp, err := columnValues(ctx, db, `SELECT connect_ms FROM samples WHERE probe_type='tcp' AND success=1 AND severity='info' AND created_at>=? AND connect_ms>0`, since)
+	tcp, err := columnValues(ctx, db, `SELECT connect_ms FROM samples WHERE forced=0 AND probe_type='tcp' AND success=1 AND severity='info' AND created_at>=? AND connect_ms>0 AND `+measuredConnect, since)
 	if err != nil {
 		return nil, err
 	}
 	b.TCPMedian, b.TCPP95 = median(tcp), percentile(tcp, 95)
-	dns, err := columnValues(ctx, db, `SELECT duration_ms FROM samples WHERE probe_type IN ('dns','doh') AND success=1 AND severity='info' AND created_at>=? AND duration_ms>0`, since)
+	dns, err := columnValues(ctx, db, `SELECT duration_ms FROM samples WHERE forced=0 AND probe_type IN ('dns','doh') AND success=1 AND severity='info' AND created_at>=? AND duration_ms>0`, since)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +81,7 @@ func loadBaseline(ctx context.Context, db *sql.DB) (*Baseline, error) {
 	return b, nil
 }
 
-func columnValues(ctx context.Context, db *sql.DB, query string, args ...any) ([]float64, error) {
+func columnValues(ctx context.Context, db queryDB, query string, args ...any) ([]float64, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -128,42 +143,40 @@ type coverageInfo struct {
 	Uptime                     string
 }
 
-func computeCoverage(ctx context.Context, db *sql.DB, from, to, started time.Time) coverageInfo {
+func computeCoverage(ctx context.Context, db queryDB, from, to, started time.Time) coverageInfo {
 	info := coverageInfo{RequestedFrom: from, RequestedTo: to, Uptime: time.Since(started).Round(time.Second).String()}
 	var first, last string
-	_ = db.QueryRowContext(ctx, `SELECT MIN(created_at), MAX(created_at), COUNT(*) FROM samples WHERE probe_type='aggregate' AND created_at>=? AND created_at<?`, dbTime(from), dbTime(to)).Scan(&first, &last, &info.Actual)
+	_ = db.QueryRowContext(ctx, `SELECT MIN(created_at), MAX(created_at), COUNT(*) FROM samples WHERE probe_type='aggregate' AND forced=0 AND created_at>=? AND created_at<?`, dbTime(from), dbTime(to)).Scan(&first, &last, &info.Actual)
 	info.FirstSample, _ = parseDBTime(first)
 	info.LastSample, _ = parseDBTime(last)
-	availableFrom, availableTo := from, to
-	if !info.FirstSample.IsZero() && info.FirstSample.After(availableFrom) {
-		availableFrom = info.FirstSample
+	const cadence = 15 * time.Second
+	if span := to.Sub(from); span > 0 {
+		info.Expected = 1 + int((span-1)/cadence)
 	}
-	if !info.LastSample.IsZero() && info.LastSample.Before(availableTo) {
-		availableTo = info.LastSample
-	}
-	span := availableTo.Sub(availableFrom)
-	if span < 0 {
-		span = 0
-	}
-	info.Expected = int(span / (15 * time.Second))
 	if info.Expected > 0 {
 		info.Percent = float64(info.Actual) * 100 / float64(info.Expected)
 		if info.Percent > 100 {
 			info.Percent = 100
 		}
 	}
-	info.Gaps = monitoringGaps(ctx, db, availableFrom, availableTo)
+	info.Gaps = monitoringGaps(ctx, db, from, to, true)
 	return info
 }
 
-func monitoringGaps(ctx context.Context, db *sql.DB, from, to time.Time) []string {
-	rows, err := db.QueryContext(ctx, `SELECT created_at FROM samples WHERE probe_type='aggregate' AND created_at>=? AND created_at<? ORDER BY created_at`, dbTime(from), dbTime(to))
+func monitoringGaps(ctx context.Context, db queryDB, from, to time.Time, includeTrailing bool) []string {
+	rows, err := db.QueryContext(ctx, `SELECT created_at FROM samples WHERE probe_type='aggregate' AND forced=0 AND created_at>=? AND created_at<? ORDER BY created_at`, dbTime(from), dbTime(to))
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
-	var prev time.Time
+	prev := from
 	var gaps []string
+	check := func(at time.Time) {
+		if at.Sub(prev) > 2*time.Minute {
+			gaps = append(gaps, fmt.Sprintf("%s to %s (%.0f min)", prev.UTC().Format(time.RFC3339), at.UTC().Format(time.RFC3339), at.Sub(prev).Minutes()))
+		}
+		prev = at
+	}
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
@@ -173,13 +186,10 @@ func monitoringGaps(ctx context.Context, db *sql.DB, from, to time.Time) []strin
 		if err != nil {
 			continue
 		}
-		if !prev.IsZero() && at.Sub(prev) > 2*time.Minute {
-			gaps = append(gaps, fmt.Sprintf("%s to %s (%.0f min)", prev.UTC().Format(time.RFC3339), at.UTC().Format(time.RFC3339), at.Sub(prev).Minutes()))
-			if len(gaps) >= 12 {
-				break
-			}
-		}
-		prev = at
+		check(at)
+	}
+	if includeTrailing && rows.Err() == nil {
+		check(to)
 	}
 	return gaps
 }
@@ -189,7 +199,7 @@ type dayCount struct {
 	Count int
 }
 
-func dailyAnomalyCounts(ctx context.Context, db *sql.DB, from, to time.Time, loc *time.Location) []dayCount {
+func dailyAnomalyCounts(ctx context.Context, db queryDB, from, to time.Time, loc *time.Location) []dayCount {
 	rows, err := db.QueryContext(ctx, `SELECT started_at FROM incidents WHERE started_at>=? AND started_at<? AND category IN ('tcp_connect','tcp_connect_establishment','wan_or_isp_packet_loss','destination_or_route_specific','internet_outage')`, dbTime(from), dbTime(to))
 	if err != nil {
 		return nil
@@ -239,16 +249,17 @@ func rateShift(current, previous []float64) string {
 }
 
 type compareStats struct {
+	Evidence                          string
 	Label                             string
 	Anomalies                         int
 	TCPMedian, TCPP95, TCPP99         float64
 	DNSFailPct                        float64
 	HTTPConnectFailPct                float64
 	TCPTimings, DNSChecks, HTTPChecks int
-	ClassCounts                       map[string]int
+	CategoryCounts, DiagnosisCounts   map[string]int
 }
 
-const observedProbeWindow = `created_at>=? AND created_at<? AND probe_control NOT IN ('cancellation_timeout','internal_error')`
+const observedProbeWindow = `created_at>=? AND created_at<? AND forced=0 AND probe_control NOT IN ('cancellation_timeout','internal_error')`
 
 func formatObserved(value float64, checks, precision int, unit string) string {
 	if checks == 0 {
@@ -257,11 +268,14 @@ func formatObserved(value float64, checks, precision int, unit string) string {
 	return fmt.Sprintf("%.*f%s", precision, value, unit)
 }
 
-func periodStats(ctx context.Context, db *sql.DB, from, to time.Time) compareStats {
-	s := compareStats{ClassCounts: map[string]int{}}
-	tcp, _ := columnValues(ctx, db, `SELECT connect_ms FROM samples WHERE probe_type='tcp' AND success=1 AND connect_ms>0 AND `+observedProbeWindow, dbTime(from), dbTime(to))
+func periodStats(ctx context.Context, db queryDB, from, to time.Time) compareStats {
+	var s compareStats
+	tcp, _ := columnValues(ctx, db, `SELECT connect_ms FROM samples WHERE probe_type='tcp' AND success=1 AND connect_ms>0 AND `+observedProbeWindow+` AND `+measuredConnect, dbTime(from), dbTime(to))
 	s.TCPTimings = len(tcp)
-	s.TCPMedian, s.TCPP95, s.TCPP99 = median(tcp), percentile(tcp, 95), percentile(tcp, 99)
+	if len(tcp) > 0 {
+		sort.Float64s(tcp)
+		s.TCPMedian, s.TCPP95, s.TCPP99 = tcp[(len(tcp)-1)/2], tcp[(len(tcp)*95-1)/100], tcp[(len(tcp)*99-1)/100]
+	}
 	var dnsFail, httpFail int
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success=0),0) FROM samples WHERE probe_type='dns' AND `+observedProbeWindow, dbTime(from), dbTime(to)).Scan(&s.DNSChecks, &dnsFail)
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(success=0 OR connect_ms>250),0) FROM samples WHERE probe_type='http' AND `+observedProbeWindow, dbTime(from), dbTime(to)).Scan(&s.HTTPChecks, &httpFail)
@@ -272,16 +286,5 @@ func periodStats(ctx context.Context, db *sql.DB, from, to time.Time) compareSta
 		s.HTTPConnectFailPct = float64(httpFail) * 100 / float64(s.HTTPChecks)
 	}
 	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM incidents WHERE started_at>=? AND started_at<?`, dbTime(from), dbTime(to)).Scan(&s.Anomalies)
-	rows, err := db.QueryContext(ctx, `SELECT category, COUNT(*) FROM incidents WHERE started_at>=? AND started_at<? GROUP BY category`, dbTime(from), dbTime(to))
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var cat string
-			var n int
-			if err := rows.Scan(&cat, &n); err == nil {
-				s.ClassCounts[cat] = n
-			}
-		}
-	}
 	return s
 }

@@ -75,7 +75,12 @@ func mailKey(inc Incident) string {
 	if mailCategories[inc.Category] || radioIncidentSource(inc.Category) != "" {
 		return inc.Category
 	}
-	class := parseEvidenceDoc(inc.Evidence).Classification
+	doc := parseEvidenceDoc(inc.Evidence)
+	class := doc.AlertClass
+	if class == "" {
+		// Incidents written before the split used classification for both.
+		class = doc.Classification
+	}
 	if mailCategories[class] || radioIncidentSource(class) != "" {
 		return class
 	}

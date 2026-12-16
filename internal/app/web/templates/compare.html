@@ -4,5 +4,9 @@
 <tr><td>TCP P95</td><td>{{observed .A.TCPP95 .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPP95 .B.TCPTimings 1 " ms"}}</td></tr>
 <tr><td>TCP P99</td><td>{{observed .A.TCPP99 .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPP99 .B.TCPTimings 1 " ms"}}</td></tr>
 <tr><td>DNS fail</td><td>{{observed .A.DNSFailPct .A.DNSChecks 1 "%"}}</td><td>{{observed .B.DNSFailPct .B.DNSChecks 1 "%"}}</td></tr>
-<tr><td>HTTP connect fail</td><td>{{observed .A.HTTPConnectFailPct .A.HTTPChecks 1 "%"}}</td><td>{{observed .B.HTTPConnectFailPct .B.HTTPChecks 1 "%"}}</td></tr>
-</tbody></table></div>{{end}}
+<tr><td>HTTP failed or connect &gt;250 ms</td><td>{{observed .A.HTTPConnectFailPct .A.HTTPChecks 1 "%"}}</td><td>{{observed .B.HTTPConnectFailPct .B.HTTPChecks 1 "%"}}</td></tr>
+</tbody></table>
+<p>TCP percentiles use successful connections with separate connect timings. Older whole-dial measurements are excluded.</p>
+<button class="quiet" data-source="{{base}}/ui/compare?range={{.Range}}&amp;evidence=1" data-region="next">Compare episodes, phases and load</button><div></div></div>{{end}}
+{{define "comparison-evidence.html"}}<strong>{{.LabelA}}</strong><pre class="timeline">{{.A}}</pre>
+<strong>{{.LabelB}}</strong><pre class="timeline">{{.B}}</pre>{{end}}

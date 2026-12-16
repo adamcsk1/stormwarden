@@ -3,6 +3,53 @@ import {test} from 'node:test';
 import {once} from 'node:events';
 import {installDOM} from './test-dom.mjs';
 
+test('refresh clicks during a live poll request one fresh reading after it finishes', async t => {
+  installDOM(t, `<button id="refresh-view">Refresh view</button>
+    <div data-live data-source="/ui/modem/sim" data-events="refresh-view" data-region="#sim-time">
+      <div id="sim-time"></div>
+    </div>`);
+  Object.defineProperty(document, 'hidden', {value: false});
+  const {loadPanel} = await import('../internal/app/web/static/panels.js');
+  const first = Promise.withResolvers();
+  const replies = [first.promise, new Response('Confirmed')];
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(options.method, 'GET');
+    return replies.shift();
+  });
+  const poll = loadPanel(document.querySelector('[data-live]'));
+  document.querySelector('#refresh-view').click();
+  document.querySelector('#refresh-view').click();
+  assert.equal(fetch.mock.callCount(), 1);
+  first.resolve(new Response('Verifying'));
+  await poll;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(document.querySelector('#sim-time').textContent, 'Confirmed');
+});
+
+test('pagination updates only the selected evidence timeline and keeps focus there', async t => {
+  installDOM(t, `<div class="timeline-slot">First</div><div class="timeline-slot">
+    <button data-source="/ui/windows/2?page=1" data-region="timeline" data-focus-key="timeline-page">Later</button></div>`);
+  const {loadPanel} = await import('../internal/app/web/static/panels.js');
+  t.mock.method(globalThis, 'fetch', async () => new Response('<pre tabindex="-1" data-focus-key="timeline-page">Recovery</pre>'));
+  const button = document.querySelector('button');
+  button.focus();
+  await loadPanel(button);
+  assert.equal(document.querySelector('.timeline-slot').textContent, 'First');
+  assert.equal(document.activeElement.textContent, 'Recovery');
+});
+
+test('busy comparison keeps previous results and offers a retry', async t => {
+  installDOM(t, '<section data-source="/ui/compare">Last comparison</section>');
+  const {loadPanel} = await import('../internal/app/web/static/panels.js');
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, {status: 429}));
+  const panel = document.querySelector('section');
+  await loadPanel(panel);
+  assert.equal(panel.textContent, 'Last comparison');
+  assert.match(panel.nextElementSibling.textContent, /Server busy/);
+  assert.equal(panel.nextElementSibling.querySelector('button').textContent, 'Retry');
+});
+
 test('a late panel response cannot replace a newer selection', async t => {
   installDOM(t, '<section></section>');
   const {loadPanel} = await import('../internal/app/web/static/panels.js');

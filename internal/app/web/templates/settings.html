@@ -69,6 +69,10 @@
       <small class="muted">Name|URL runs every 30s. Name|cache-bust|URL adds a random query every 5m. Downloads stop after 512 KiB.</small>
       <button class="primary" type="submit">Save settings</button>
     </form>
+    <details><summary>Network evidence</summary>
+      <p>{{.EvidenceHealth}}</p>
+      {{with .Diagnostics}}<p>Socket evidence: {{if .TCPOff}}disabled{{else}}automatic{{end}} · public TCP DNS: {{if .PublicTCP}}scheduled{{else}}not scheduled{{end}} · persistent comparison: {{if .Pair}}30 s{{else}}disabled{{end}} · extended bursts: {{if .Extended}}enabled{{else}}disabled{{end}}</p>{{end}}
+    </details>
   </section>
 {{end}}
 
@@ -79,9 +83,16 @@
     <form method="post" action="{{base}}/ui/annotations" data-region="#network-changes" data-replace>
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <label>Network change note<input name="note" maxlength="500" placeholder="Disabled Omada IDS/IPS"></label>
+      <details><summary>Optional interval</summary>
+        <label>Type<select name="kind"><option value="">Point note</option><option value="planned_change">Planned change</option><option value="experiment">Experiment</option><option value="maintenance">Maintenance</option><option value="power_loss">Power loss</option></select></label>
+        <label>Start with time zone<input name="start" placeholder="2026-01-02T10:00:00+01:00"></label>
+        <label>End with time zone<input name="end" placeholder="2026-01-02T11:00:00+01:00"></label>
+        <p>Only maintenance and power loss are excluded from routine evidence rates.</p>
+      </details>
       <button type="submit">Annotate</button>
     </form>
     {{if .Annotations}}<ul class="evidence">{{range .Annotations}}<li>{{localTime .CreatedAt}} · {{.Note}}</li>{{end}}</ul>{{end}}
+    {{if .Intervals}}<ul class="evidence">{{range .Intervals}}<li>{{localTime .Start}} – {{localTime .End}} · {{.Kind}} · {{.Label}}</li>{{end}}</ul>{{end}}
   </section>
 {{end}}
 

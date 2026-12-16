@@ -329,7 +329,7 @@ func (a *App) automaticSIM(ctx context.Context, now time.Time, status recoveryMo
 	if err != nil {
 		return err
 	}
-	current, err := a.device.recoveryStatus(ctx)
+	current, err := a.readModemStatus(ctx, time.Now())
 	if err != nil || current.ID != status.ID || current.HardwareID != status.HardwareID || current.SIM != status.SIM {
 		if parent != 0 {
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deviceTimeout)

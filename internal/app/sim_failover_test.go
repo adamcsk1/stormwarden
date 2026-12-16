@@ -88,8 +88,13 @@ func TestSIMFailoverTrialRollbackAndReturn(t *testing.T) {
 	}
 	// Reconcile the same persistent intent after loss of all in-memory monitoring state.
 	a.failoverEvidence = simNetworkEvidence{}
+	a.cfg.Diagnostics.WANSource = a.deviceID()
+	a.cfg.Diagnostics.MQTT = true
 	if err := a.reconcileSIMConfiguration(); err != nil {
 		t.Fatal(err)
+	}
+	if p, err := a.simPolicy(ctx); err != nil || !p.Enabled {
+		t.Fatal("enabling diagnostics lost failover authorization", err)
 	}
 	tick(at.Add(time.Second))
 	at = at.Add(simSwitchTimeout)

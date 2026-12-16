@@ -47,13 +47,13 @@ type dnsResult struct {
 // Called with the session gate held. A killed process cannot confirm logout.
 func (c *dnsAPIClient) invoke(ctx context.Context, op string, args any) (dnsResult, error) {
 	var result dnsResult
-	started := false
-	raw, err := c.plugin.invoke(ctx, op, args, &started)
+	var finishedAt time.Time
+	raw, err := c.plugin.invoke(ctx, op, args, &finishedAt)
 	if err == nil && (strictJSON(raw, &result) != nil || result.CleanupUncertain == nil) {
 		err = errors.New("invalid DNS plugin result")
 		result = dnsResult{}
 	}
-	if started && (err != nil || *result.CleanupUncertain) {
+	if !finishedAt.IsZero() && (err != nil || *result.CleanupUncertain) {
 		c.blockedUntil = time.Now().Add(30 * time.Minute)
 	}
 	if err != nil {

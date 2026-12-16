@@ -169,10 +169,12 @@ func TestURLRedaction(t *testing.T) {
 
 func TestHTTPErrorRedaction(t *testing.T) {
 	raw := "https://user:password@example.test/path?token=secret"
-	err := &url.Error{Op: "Get", URL: raw, Err: errors.New("dial failed")}
-	message := redactHTTPError(err, raw)
-	if strings.Contains(message, "secret") || strings.Contains(message, "password") {
-		t.Fatalf("HTTP error leaked URL: %s", message)
+	client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("malformed redirect: https://example.test/?token=other-secret")
+	})}
+	s := measureHTTP(t.Context(), client, "http", raw, 512, 204)
+	if s.Target != "https://example.test/path" || s.NetworkResult != networkTransportError || s.Message != "transport error" {
+		t.Fatal("HTTP failure did not preserve the redacted target and safe failure label")
 	}
 }
 
@@ -446,15 +448,18 @@ func TestIncidentEvidenceRetainsPeakWhenTruncated(t *testing.T) {
 }
 
 func TestConnectionTracePrefersSuccessfulAttempt(t *testing.T) {
-	trace := newConnectionTrace()
-	trace.start("tcp6", "[2001:db8::1]:443")
-	trace.start("tcp4", "192.0.2.1:443")
-	trace.done("tcp4", "192.0.2.1:443", nil)
-	successDuration := trace.duration()
+	trace := newPhaseTrace(time.Now())
+	trace.dialPeer = "192.0.2.1:443"
+	trace.connections.start("tcp6", "[2001:db8::1]:443")
+	trace.connections.start("tcp4", trace.dialPeer)
+	trace.connections.done("tcp4", trace.dialPeer, nil)
+	successDuration := trace.connections.attempts[0].MS
 	time.Sleep(time.Millisecond)
-	trace.done("tcp6", "[2001:db8::1]:443", errors.New("canceled loser"))
-	if trace.duration() != successDuration {
-		t.Fatalf("failed parallel attempt replaced successful duration: before=%v after=%v", successDuration, trace.duration())
+	trace.connections.done("tcp6", "[2001:db8::1]:443", errors.New("canceled loser"))
+	s := Sample{details: newDetails("tcp")}
+	trace.apply(&s)
+	if s.ConnectMS != successDuration || s.details.Peer != trace.dialPeer || len(s.details.Attempts) != 2 {
+		t.Fatalf("failed parallel attempt replaced successful duration: before=%v after=%v", successDuration, s.ConnectMS)
 	}
 }
 
@@ -849,6 +854,9 @@ func TestExportContainsBoundedAIData(t *testing.T) {
 			if strings.Contains(string(data), "outside") {
 				t.Fatal("export ignored upper/lower date bounds")
 			}
+			if !bytes.Contains(data, []byte(`"duration_ms":0`)) || !bytes.Contains(data, []byte(`"duration_missing":true`)) {
+				t.Fatal("aggregate duration placeholder lost or presented as a measurement")
+			}
 		}
 		if file.Name == "incidents.jsonl" {
 			stream, _ := file.Open()
@@ -932,9 +940,22 @@ func TestModemCellColumnsMigrateExistingSamples(t *testing.T) {
 func TestDNSPathSummaryIncludesRetainedRollups(t *testing.T) {
 	a := newTestApp(t)
 	bucket := dbTime(time.Now().Add(-40 * 24 * time.Hour).Truncate(15 * time.Minute))
-	_, err := a.db.Exec(`INSERT INTO quarter_hour_rollups_v2(bucket, probe_type, target, samples, successes, warnings, errors, criticals, avg_duration_ms, avg_dns_ms, avg_connect_ms, avg_tls_ms, avg_ttfb_ms, avg_mbps) VALUES (?, 'dns', 'pihole', 10, 8, 1, 1, 0, 20, 20, 0, 0, 0, 0)`, bucket)
+	_, err := a.db.Exec(`INSERT INTO quarter_hour_rollups_v2(bucket, probe_type, target, samples, successes, warnings, errors, criticals, avg_duration_ms, avg_dns_ms, avg_connect_ms, avg_tls_ms, avg_ttfb_ms, avg_mbps)
+		VALUES (?1, 'dns', 'pihole', 10, 8, 1, 1, 0, 20, 20, 0, 0, 0, 0),
+		       (?1, 'nic', 'pihole', 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)`, bucket)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, s := range []Sample{
+		{ProbeType: "dns", Success: true, DurationMS: 31},
+		{ProbeType: "dns", ProbeControl: probeInternalError},
+		{ProbeType: "nic", Severity: Warning},
+		{ProbeType: "nic", ProbeControl: probeInternalError},
+	} {
+		s.Target, s.CreatedAt = "pihole", time.Now().Add(-time.Minute)
+		if err := insertSample(t.Context(), a.db, s); err != nil {
+			t.Fatal(err)
+		}
 	}
 	tx, err := a.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -945,7 +966,7 @@ func TestDNSPathSummaryIncludesRetainedRollups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(summaries) != 1 || summaries[0].Samples != 10 || summaries[0].Successes != 8 || summaries[0].AvgDurationMS != 20 {
+	if len(summaries) != 1 || summaries[0].Samples != 11 || summaries[0].Successes != 9 || summaries[0].AvgDurationMS != 21 || summaries[0].MonitorFailures != 1 {
 		t.Fatalf("rollup summary: %+v", summaries)
 	}
 }
@@ -1068,14 +1089,18 @@ func TestIncidentPaginationShowsPageAndDirectionalControls(t *testing.T) {
 
 func TestDNSPathFragmentShowsAllControls(t *testing.T) {
 	a := newTestApp(t)
-	for _, target := range []string{"pihole", "pihole-udp", "public-dns", "direct-doh"} {
-		if err := insertSample(context.Background(), a.db, Sample{CreatedAt: time.Now(), ProbeType: "dns", Target: target, Severity: Info, Success: true, DurationMS: 12, Message: "healthy"}); err != nil {
+	for _, s := range append(healthyDNS(), Sample{ProbeType: "nic", Target: "pihole", Severity: Warning, Message: "NIC warning"}) {
+		s.CreatedAt = time.Now()
+		if err := insertSample(t.Context(), a.db, s); err != nil {
 			t.Fatal(err)
 		}
 	}
 	result := httptest.NewRecorder()
 	a.dnsPathsFragment(result, httptest.NewRequest(http.MethodGet, "/ui/dns-paths", nil))
 	body := result.Body.String()
+	if strings.Contains(body, "NIC warning") || strings.Count(body, `class="badge info"`) != 4 {
+		t.Errorf("a non-DNS sample replaced a DNS reading: %s", body)
+	}
 	for _, label := range []string{"Local DNS TCP", "Local DNS UDP", "Direct UDP", "Direct DoH"} {
 		if !strings.Contains(body, label) {
 			t.Fatalf("DNS path fragment missing %s: %s", label, body)
@@ -1234,7 +1259,7 @@ func TestAssetProbeCyclePersistsConfiguredTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.runAssetProbeCycle(context.Background())
-	sample, err := latestSampleByTarget(context.Background(), a.db, "asset:Image|"+server.URL+"/asset.jpg")
+	sample, err := latestSampleByTarget(context.Background(), a.db, "asset", "asset:Image|"+server.URL+"/asset.jpg")
 	if err != nil || sample == nil || !sample.Success || strings.Contains(sample.Target, "secret") {
 		t.Fatalf("persisted asset sample = %+v, err = %v", sample, err)
 	}

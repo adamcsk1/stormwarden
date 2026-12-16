@@ -14,6 +14,8 @@ export function installDOM(t, html) {
   class Observer { observe() {} disconnect() {} }
   expose('IntersectionObserver', Observer);
   expose('ResizeObserver', Observer);
+  // jsdom lacks CSS.escape. Test focus keys use simple identifiers.
+  expose('CSS', {escape: String});
   window.HTMLElement.prototype.scrollIntoView = () => {};
   window.scrollTo = () => {};
   t.mock.method(globalThis, 'setInterval', () => 0);

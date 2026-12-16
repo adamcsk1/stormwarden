@@ -12,7 +12,7 @@
   {{if and (not $.Radio) (eq $index 0)}}<h3>Probe failures</h3><p>Share of observed checks across targets. A mark on the baseline means no failures; a gap means no checks.</p>{{end}}
   {{if and (not $.Radio) (eq $index 3)}}<h3>TCP connection latency</h3>
     {{if $.Targets}}<nav class="pagination" aria-label="TCP target">{{range $.Targets}}<button data-focus-key="target:{{.}}" data-source="{{base}}/ui/history-charts?range={{$.Range}}&amp;target={{urlquery .}}" data-region="#history-charts" aria-pressed="{{eq $.Target .}}">{{.}}</button>{{end}}</nav>{{end}}
-    <p>Successful connections only. P95 is shown for intervals with at least 20 timings.</p>
+    <p>Only successful, separately timed connections count. Older whole-dial timings are excluded. P95 requires at least 20 timings per interval.</p>
   {{end}}
   <figure class="trend"><figcaption><strong>{{.Name}}</strong> · {{.Unit}}</figcaption>
   {{if .Count}}

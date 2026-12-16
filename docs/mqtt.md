@@ -30,6 +30,9 @@ Subscribe to `<prefix>/inventory`. Its retained JSON lists the current `state_to
 | `state/network`, `state/incidents` | Latest network severity, 24-hour availability percentage and severity counts; all active incidents with IDs, start times, categories, severity and available diagnosis. |
 | `state/baseline`, `state/network/routes`, `state/network/nic` | Cached 24-hour TCP/DNS latency baseline, observed routing information and the last interface counters read during diagnostics. |
 | `state/probes/dns/{local-tcp,local-udp,public-udp,direct-doh}` | Observed path success, severity, duration, available timing phases and validated DNS response details. Direct DoH measures a fresh connection. A validated NXDOMAIN is a successful observation. |
+| `state/probes/dns/public-tcp` | The same DNS contract, only when `PUBLIC_DNS_TCP_ENABLED=true`. Burst-only results are local. |
+| `state/diagnostics/tcp` | Gauges for the latest routine TCP control batch, only with `MQTT_DIAGNOSTICS_ENABLED=true`. |
+| `state/plugins/<id>/wan` | Passive rates for `WAN_COUNTER_SOURCE=<id>` with `MQTT_DIAGNOSTICS_ENABLED=true`. |
 | `state/probes/{http,transfer}`, `state/probes/{tcp,assets}/<id>` | HTTP status, DNS/connect/TLS/first-byte/total timing, bytes and throughput where measured. Asset observations include `cache_bust`. |
 | `state/probes/icmp/<path>`, `state/probes/trace`, `state/probes/nic` | Packet counts, loss percentage and RTT statistics; trace hop count and available hops; increases in interface error/drop counters during a diagnostic burst. |
 | `state/plugins/<id>/dns/{health,correlation}` | Provider check result, PID, uptime, HTTP failure stage/status and cleanup uncertainty when available; separately, incident correlation reports query outcome, resolver status, reply type/time, upstream IP and diagnostic types when available. It does not expose a queried hostname, client history or a resolver-wide query count. |
@@ -41,6 +44,8 @@ Subscribe to `<prefix>/inventory`. Its retained JSON lists the current `state_to
 DNS paths report the response code and answer count when a complete reply matches the query, even if the resolver returns `SERVFAIL` or `REFUSED`. These replies have `success: false`. Malformed or mismatched replies have no DNS details.
 
 For direct DoH, `duration_ms` measures the whole DNS-over-HTTPS request. This topic omits `dns_ms`: the stored resolver latency is not a separate endpoint hostname lookup. TCP control names must be unique after trimming; distinct names may use the same address.
+
+When `probe_control` is `cancellation_timeout` and `network_result` is `unknown`, the probe did not return a measurement. The publisher omits `duration_ms` because the monitor's wait time is not network latency.
 
 When 30-day retention removes the last raw observation for a probe stream, its state becomes `expired` without measurement fields or an observation timestamp. A new measurement replaces `expired`; explicitly clearing history resets the stream to `not_checked`. Upgraded databases recognize expired observations where existing rollups identify the stream.
 
@@ -63,6 +68,36 @@ For example, `<prefix>/state/probes/dns/local-udp` can contain:
 Version 1 uses JSON numbers and booleans. Time fields ending in `_at` or `_since` use RFC 3339 UTC; explicitly named `_unix_s` fields use Unix seconds. `_ms` means milliseconds, `_mbps` or `mbps` means megabits per second, `_pct` means percent, `_dbm` means dBm and `_db` means dB. NIC counters count packets, errors or drops, rather than rates.
 
 An unadvertised topic is unsupported or unconfigured. An advertised observation starts at `not_checked`; a completed observation can be unsuccessful. Periodic measurements with a freshness threshold change to `stale` and retain their original timestamp. On-demand results describe the last check, not continuous health. Provider health and correlation start unchecked on process restart; skipping a check during cooldown does not overwrite the last result. Missing fields mean no usable measurement; numeric zero is a value. Older database records can lack protocol details and optional phase timings.
+
+## Optional diagnostics
+
+The wire version remains **1**. The Home Assistant companion discovers scheduled public TCP DNS using its existing DNS entities. Companion 0.2.0 adds TCP gauges on the installation and WAN sensors on the selected plugin device. Existing entries and entity IDs carry over. Older companions ignore unfamiliar groups. A publisher without these options still works with the new companion.
+
+Example `state/diagnostics/tcp`:
+
+```json
+{"version":1,"state":"observed","observed_at":"2026-01-01T00:00:00Z","attempts":3,"evidence_eligible":2,"confirmed_attempts":0,"suspected_only_attempts":1}
+```
+
+Each valid routine TCP control counts once. Two controls had usable kernel counters; neither showed a retry. The third had compatible connect timing without direct evidence. With zero coverage `confirmed_attempts` is omitted, not zero. These are measurements, not accumulating totals or evidence of loss at any particular hop.
+
+The batch and scheduled TCP DNS go stale after 45 seconds. For a TCP batch, `observed_at` is the time of the newest valid TCP observation in the latest routine cycle. A late cancellation timeout cannot extend freshness. If the cycle has no valid TCP observations, the state is `unavailable`.
+
+Example `state/plugins/north/wan`:
+
+```json
+{"version":1,"state":"observed","observed_at":"2026-01-01T00:00:00Z","rx_mbps":0,"tx_mbps":1.5,"interval_s":30,"measurement_point":"modem","freshness_s":600}
+```
+
+`measurement_point` is `modem`, `uplink` or `gateway`. The averaging interval `interval_s` ends at `observed_at`. Rates are in decimal Mbit/s. A first observation, counter reset or invalid interval has no rates. `freshness_s` is the maximum age of the result: `60` for a source with managed status reads and `600` for other sources. Stormwarden saves this lifetime with the reading. Restarting with a different reader for the same plugin ID does not change it. Older database rows without a saved lifetime use the current source configuration.
+
+The companion accepts intervals from one second through `freshness_s`, inclusive. Zero rates and zero public TCP DNS latency are valid; negative values are unknown. Public TCP DNS and WAN readings use the shorter [auxiliary retention](network-diagnostics.md#configuration).
+
+Companion 0.2.0 expires all three diagnostic topics locally from `observed_at`, even while the publisher is online. Replaying a retained message does not reset its age. Missing, invalid or future observation times make an observed reading unavailable. If a WAN upload is up to one second ahead of the monitor, Stormwarden keeps the previous reading until the new timestamp arrives. The companion defaults to 600 seconds for WAN payloads without `freshness_s` and rejects other lifetime values.
+
+Individual attempts, socket snapshots, peer addresses, carrier components, experiments and persistent comparisons stay out of these summaries. Existing probes can report `network_result`, `probe_stage` and `probe_control`; retry labels are not network failures. `state/incidents.active` and incident events still refer to formal alerts, never evidence windows. Use `category` for alert routing. The optional `confidence` describes `classification`, which can differ from `category`.
+
+The companion accepts at most 512 advertised state and event topics combined, before filtering, and 256 KiB per message. The publisher checks the full inventory before removing retained topics. To roll back, first disable the optional topics while connected and let inventory reconciliation clear them at the same broker and prefix.
 
 ## Delivery
 

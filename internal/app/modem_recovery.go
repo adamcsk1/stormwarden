@@ -343,7 +343,7 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 	statusErr := errors.New("device not configured")
 	if a.device != nil {
 		statusCtx, cancel := context.WithTimeout(ctx, deviceTimeout)
-		status, statusErr = a.device.recoveryStatus(statusCtx)
+		status, statusErr = a.readModemStatus(statusCtx, now)
 		cancel()
 	}
 	a.observeRecoveryModem(status, statusErr, now)
@@ -391,7 +391,7 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 	}
 	// Traffic can wake an idle NSA carrier. Recheck the same modem and SIM afterwards.
 	statusCtx, cancel := context.WithTimeout(ctx, deviceTimeout)
-	confirmed, err := a.device.recoveryStatus(statusCtx)
+	confirmed, err := a.readModemStatus(statusCtx, time.Now())
 	cancel()
 	a.observeRecoveryModem(confirmed, err, now)
 	if err != nil || !confirmed.Safe || confirmed.ID != status.ID || confirmed.SIM != status.SIM || (reason == "5g_fallback" && !confirmed.Fallback) {
@@ -432,6 +432,7 @@ func (a *App) runModemRecovery(ctx context.Context, now time.Time) {
 }
 
 func (a *App) runRecoveryProbes(ctx context.Context) []Sample {
+	ctx = a.measurementContext(ctx)
 	probes := []probeFunc{{ProbeType: "http", Target: "http", Run: func(ctx context.Context) Sample {
 		return probeHTTPStatusResolver(ctx, "http", a.cfg.HTTPURL, 512, a.cfg.HTTPExpectedStatus, a.cfg.HTTPDNSAddr)
 	}}}
@@ -616,7 +617,7 @@ func (a *App) saveModemRecovery(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), deviceTimeout)
-		_, err := a.device.recoveryStatus(ctx)
+		_, err := a.readModemStatus(ctx, time.Now())
 		cancel()
 		if err != nil {
 			a.recoverySaveError(w, r, s, "Could not verify the "+a.DisplayName()+" connection. Changes were not saved; check the connection and retry.", http.StatusBadRequest)
@@ -651,6 +652,8 @@ func (a *App) recoverySaveError(w http.ResponseWriter, r *http.Request, draft re
 }
 
 type recoveryModemStatus struct {
+	observedAt                       time.Time
+	detail                           *radioDetail
 	ID, SIM, HardwareID              string
 	Safe, Connected, FiveG, Fallback bool
 	SwitchSafe                       bool
