@@ -40,7 +40,9 @@ function feedback(panel, text, failed = false, retry) {
 }
 
 function paused(panel) {
-  if (panel.querySelector('details[open]')) return 'Updates paused while details are open. Close details to resume.';
+  for (const details of panel.querySelectorAll('details[open]')) {
+    if (!details.closest('details:not([open])')) return 'Updates paused while details are open. Close details to resume.';
+  }
   if (panel.contains(document.activeElement)) return 'Updates paused while you use this card.';
   return '';
 }

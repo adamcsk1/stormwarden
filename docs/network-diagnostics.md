@@ -4,9 +4,35 @@ Start in **History → Problem log → Recent evidence windows**. A window can e
 
 Each incident page shows up to 20 linked windows, including the earliest onset, latest observed recovery and latest recorded end. The sample range covers all linked windows. If the page reports omitted windows, export all history and look up the incident ID in `diagnostic-windows.jsonl`.
 
-The timeline shows recovery context only as time elapses. A device event at a page boundary appears on the later page. A monitoring gap longer than two minutes appears once, on the page where the gap ends. Page boundaries and forced checks do not split the gap. Each page shows up to 20 radio readings in chronological order, prioritizing the newest readings and using any remaining space for context from the preceding ten minutes.
+The timeline shows recovery context only as time elapses. A device event at a page boundary appears on the later page. A monitoring gap longer than two minutes appears once, on the page where the gap ends. Page boundaries and forced checks do not split the gap. The text timeline shows up to 20 radio readings per page in chronological order, prioritizing the newest readings and using any remaining space for context from the preceding ten minutes.
 
 For example, a local TCP DNS check might connect in 3 ms, then fail with `read_length` and `tcp_read_timeout` after four seconds. The client was waiting for the DNS length prefix. If public UDP and DoH both succeeded, investigate the local resolver path first. A four-second total is **not** evidence that the TCP handshake retried. Missing gateway measurements do not establish that the gateway was healthy.
+
+## Network history charts
+
+Open **History → Network history**. Hover over a plot, tap to pin a time, or move the slider with the arrow keys. All plots in that view show the same interval. Use **Pin time** to toggle pointer tracking and **Interval data** for the underlying values. Choose an incident or evidence marker on the strip or in **Browse markers** to open its chart and text timeline.
+
+| Range | Resolution |
+| --- | --- |
+| 1 hour | Individual probe and radio readings with 15-second inspection intervals |
+| 6 hours | 1 minute |
+| 24 hours | 5 minutes |
+| 7 days | 1 hour |
+
+The plots use existing SQLite records. Opening or inspecting them does not contact the router, run probes or require MQTT. Each network history request reads one snapshot and shares the reporting slot with exports and A/B comparisons. A gap means there was no eligible measurement. An observed zero is a value.
+
+- **TCP:** Compare destination means and peaks with the selected target’s median and P95. P95 requires 20 readings in an interval. The chart shows up to six destinations with successful, separately timed connections, including the selected target when it has measurements. Targets without timings remain selectable and show a gap.
+- **TCP retries:** Each affected attempt counts once, including failed attempts. Socket counters confirm retries; timing alone can only suggest them. Coverage shows how many routine TCP checks had usable counters. Older whole-dial checks and failed hostname lookups count toward the total but supply no retry evidence. With no coverage the confirmed count is unknown. If an interval has neither connect timings nor counters, both retry bars show a gap.
+- **WAN:** Receive and send rates use the configured source, grouped by measurement point. The mean is weighted by the measured seconds in each interval. A peak is the highest recorded interval rate, not instantaneous throughput or available bandwidth. Compare upload peaks with TCP delays and radio readings to investigate congestion; overlap alone does not establish a cause.
+- **DNS and HTTP:** Compare successful local TCP, local UDP, public UDP and direct DoH lookups. Scheduled public TCP appears when available. DoH includes connection setup. HTTP shows measured lookup, TCP, TLS and time to first byte for successful fresh requests. The phases’ peaks may come from different requests.
+- **Radio:** RSRP and SINR show individual readings in the one-hour view. Longer ranges show the mean and a thin line from the minimum to the maximum so brief signal drops remain visible.
+- **Disruptions:** Each evidence window has its own marker, even when it belongs to an episode that started before the selected range. Only the first window counts as an episode start. Device changes and ICMP loss are point observations. The strip shows up to 100 recent evidence markers; the start counts include the entire range. Use A/B comparison for rates adjusted for monitored time and maintenance.
+
+The chart above each text timeline marks symptom onset, observed recovery, incident boundaries, plugin events and recorded device transitions. If TCP controls changed during the page, the chart gives priority to the triggers and other affected destinations when choosing up to six to display.
+
+Radio charts include all RSRP and SINR readings within the page, even when the text reaches its 20-reading limit. Radio incidents and device-change windows use the affected device. Other timeline charts use the primary router. WAN traffic always comes from `WAN_COUNTER_SOURCE`, which can be a separate gateway.
+
+The text timeline lists up to 120 auxiliary observations per page. The charts include eligible WAN rates, public TCP DNS readings and device transitions across the full page, even after that limit. Select **Earlier samples** or **Later samples** to follow a long incident. Earlier radio context remains in the text, and forced checks and burst probes stay separate from the routine plots. WAN details can expire before probe history under the [auxiliary storage limits](#deployment-settings).
 
 ## What runs by default
 
@@ -196,7 +222,7 @@ If a report ends or a maintenance or power loss interval starts at second 60, th
 
 ## Reading a ZIP
 
-Exports and A/B comparisons share one reporting slot so routine writes can continue. Each comparison request reads both periods from one database snapshot. Exports wait for the slot. If a comparison finds it busy, the dashboard offers **Retry** (HTTP `429` with `Retry-After`).
+Exports, network history charts and A/B comparisons share one reporting slot so routine writes can continue. Each comparison request reads both periods from one database snapshot. Exports and network charts wait for the slot. While a chart loads in the same tab, the dashboard queues the latest comparison selection ahead of automatic refreshes. If another tab or an export holds the slot, the dashboard offers **Retry** (HTTP `429` with `Retry-After`).
 
 Custom dates use the configured time zone and include the **Through** date. If the range includes today, the report ends when you queue it. The start must be before that time.
 

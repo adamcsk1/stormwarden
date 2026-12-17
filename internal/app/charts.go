@@ -6,281 +6,357 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type chartValue struct {
-	Value float64
-	Count int
-	Label string
+	Value, Min, Peak float64
+	Count            int
+	Label            string
+	weight           float64
+	points           []chartPoint
+}
+
+type chartPoint struct {
+	x, value float64
+}
+
+func (p *chartValue) add(value, weight float64) {
+	if p.Count == 0 || value < p.Min {
+		p.Min = value
+	}
+	if p.Count == 0 || value > p.Peak {
+		p.Peak = value
+	}
+	p.Count++
+	p.weight += weight
+	p.Value += (value - p.Value) * weight / p.weight
+}
+
+func chartNumber(value float64) string {
+	// Quiet WAN traffic and very short lookups must not read as zero.
+	if value != 0 && math.Abs(value) < 0.01 {
+		return strconv.FormatFloat(value, 'g', 3, 64)
+	}
+	return strconv.FormatFloat(value, 'f', 2, 64)
+}
+
+func (p *chartValue) Text(unit string) string {
+	if p.Count == 0 {
+		return "—"
+	}
+	if len(p.points) > 0 {
+		return p.Label
+	}
+	switch unit {
+	case "attempts":
+		return fmt.Sprintf("%.0f %s", p.Value, p.Label)
+	case "starts":
+		return fmt.Sprintf("%.0f", p.Value)
+	case "dB", "dBm":
+		if p.Min < p.Peak {
+			return fmt.Sprintf("%s · min %s · peak %s (n=%d)", chartNumber(p.Value), chartNumber(p.Min), chartNumber(p.Peak), p.Count)
+		}
+	}
+	if p.Label != "" {
+		return fmt.Sprintf("%.2f (%s)", p.Value, p.Label)
+	}
+	if p.weight > 0 && p.Peak > p.Value {
+		return fmt.Sprintf("%s · peak %s (n=%d)", chartNumber(p.Value), chartNumber(p.Peak), p.Count)
+	}
+	return fmt.Sprintf("%s (n=%d)", chartNumber(p.Value), p.Count)
 }
 
 type chartSeries struct {
-	Name, Unit, Path, Summary string
-	Values                    []chartValue
-	Low, High                 float64
-	Count                     int
-	Bars                      bool
+	Name, Unit, Path, Peaks string
+	Values                  []chartValue
+	Low, High               float64
+	Count, Column           int
+}
+
+type chartPlot struct {
+	Title, Note, Unit           string
+	Lines                       []*chartSeries
+	Low, High                   float64
+	Bars, HasData, SelectTarget bool
 }
 
 type chartEvent struct {
-	Label, Start, End string
-	X, Width          float64
+	Label, Start, End, Link string
+	X, Width                float64
+	at                      time.Time
 }
 
 type chartView struct {
-	Range, Endpoint, Target, Start, End string
-	Radio                               bool
-	Targets, Times                      []string
-	Series                              []chartSeries
-	Events                              []chartEvent
+	Range, Endpoint, Target, Start, End, Resolution string
+	Radio, Focus, Raw                               bool
+	Targets, Times                                  []string
+	Series, Columns                                 []*chartSeries
+	Plots                                           []*chartPlot
+	Events                                          []chartEvent
+	OmittedWindows                                  int
+	from, to                                        time.Time
+	step                                            time.Duration
+	zone                                            *time.Location
 }
 
 func (a *App) chartFragment(w http.ResponseWriter, r *http.Request) {
 	radio := strings.HasSuffix(r.URL.Path, "/radio-chart")
 	view, err := a.chartData(r.Context(), time.Now(), r.URL.Query().Get("range"), r.URL.Query().Get("target"), radio)
 	if err != nil {
-		a.logger.Error("chart query failed", "error", err)
-		http.Error(w, "Chart data unavailable", http.StatusInternalServerError)
+		if r.Context().Err() == nil {
+			a.logger.Error("chart query failed", "error", err)
+			http.Error(w, "Chart data unavailable", http.StatusInternalServerError)
+		}
 		return
 	}
 	a.render(w, "charts.html", view)
 }
 
+func newChart(from, to time.Time, step time.Duration, zone *time.Location) *chartView {
+	v := &chartView{from: from, to: to, step: step, zone: zone, Raw: step <= 15*time.Second}
+	v.Start, v.End = v.label(from), v.label(to)
+	v.Times = []string{v.Start}
+	for at := from.Add(step); at.Before(to); at = at.Add(step) {
+		v.Times = append(v.Times, v.label(at))
+	}
+	return v
+}
+
+func (v *chartView) label(t time.Time) string {
+	if t.Nanosecond() != 0 {
+		return t.In(v.zone).Format("Jan 02 15:04:05.000 MST")
+	}
+	return t.In(v.zone).Format("Jan 02 15:04:05 MST")
+}
+
+func (v chartView) Last() int { return len(v.Times) - 1 }
+
+// Measure the time axis in inspection intervals, including a fractional tail.
+func (v chartView) IntervalSpan() float64 {
+	return max(1, float64(v.to.Sub(v.from))/float64(v.step))
+}
+
+func (v chartView) Cursor() float64 { return 500 + 500*float64(v.Last())/v.IntervalSpan() }
+
+func (v *chartView) position(t time.Time) float64 {
+	if v.from.Equal(v.to) {
+		return 500
+	}
+	return min(1000, max(0, 1000*float64(t.Sub(v.from))/float64(v.to.Sub(v.from))))
+}
+
+func (v *chartView) bucket(t time.Time) int {
+	// Timeline probes are paged by (time, id), so a selected row can tie
+	// with the next page's first row. Time-only markers stay half-open.
+	if v.Focus && t.Equal(v.to) {
+		return v.Last()
+	}
+	if t.Before(v.from) || !t.Before(v.to) {
+		return -1
+	}
+	return int(t.Sub(v.from) / v.step)
+}
+
 func (a *App) chartData(ctx context.Context, end time.Time, period, target string, radio bool) (chartView, error) {
-	step, buckets := 15*time.Minute, 96
-	if period == "week" {
-		step, buckets = time.Hour, 168
-	} else {
+	step, buckets, resolution := 5*time.Minute, 288, "5-minute intervals"
+	switch period {
+	case "1h":
+		step, buckets, resolution = 15*time.Second, 240, "Individual readings · 15-second inspection intervals"
+	case "6h":
+		step, buckets, resolution = time.Minute, 360, "1-minute intervals"
+	case "week":
+		step, buckets, resolution = time.Hour, 168, "Hourly intervals"
+	default:
 		period = "24h"
 	}
-	start := end.Add(-step * time.Duration(buckets))
-	label := func(t time.Time) string { return t.In(a.cfg.Timezone).Format("Jan 02 15:04 MST") }
-	v := chartView{Range: period, Radio: radio, Endpoint: "history-charts", Start: label(start), End: label(end)}
-	for i := range buckets {
-		v.Times = append(v.Times, label(start.Add(time.Duration(i)*step)))
-	}
-	var err error
+	v := newChart(end.Add(-step*time.Duration(buckets)), end, step, a.cfg.Timezone)
+	v.Range, v.Resolution, v.Radio, v.Endpoint = period, resolution, radio, "history-charts"
 	if radio {
 		v.Endpoint = "radio-chart"
-		err = a.radioSeries(ctx, &v, start, end, step)
-	} else {
-		err = a.probeSeries(ctx, &v, start, end, step, target)
-		if err == nil {
-			err = a.chartEvents(ctx, &v, start, end)
-		}
 	}
-	for i := range v.Series {
-		v.Series[i].draw()
+	if err := a.readChart(ctx, v, target); err != nil {
+		return chartView{}, err
 	}
-	return v, err
+	v.draw()
+	return *v, nil
 }
 
-func (v *chartView) series(name, unit string, bars bool) chartSeries {
-	return chartSeries{Name: name, Unit: unit, Bars: bars, Values: make([]chartValue, len(v.Times))}
-}
-
-// Each series has its own labeled scale. A missing bucket starts a new segment.
-func (s *chartSeries) draw() {
-	s.Low, s.High = math.Inf(1), math.Inf(-1)
-	for _, p := range s.Values {
-		if p.Count > 0 {
-			s.Count += p.Count
-			s.Low, s.High = math.Min(s.Low, p.Value), math.Max(s.High, p.Value)
+func (a *App) readChart(ctx context.Context, v *chartView, target string) error {
+	// Serialize large reads with reports, leaving the other SQLite connection for collection.
+	if !v.Radio {
+		slot := a.historyOwner().reportSlot
+		select {
+		case slot <- struct{}{}:
+			defer func() { <-slot }()
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-	if s.Count == 0 {
+	tx, err := a.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if !v.Radio {
+		if err := v.networkHistory(ctx, tx, target, a.cfg.Diagnostics.WANSource); err != nil {
+			return err
+		}
+		if err := v.chartEvents(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if err := v.radioSeries(ctx, tx, a.deviceID()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (v *chartView) plot(title, unit, note string, names ...string) *chartPlot {
+	p := &chartPlot{Title: title, Note: note, Unit: unit}
+	v.Plots = append(v.Plots, p)
+	for _, name := range names {
+		v.line(p, name)
+	}
+	return p
+}
+
+func (v *chartView) line(plot *chartPlot, name string) *chartSeries {
+	s := &chartSeries{Name: name, Unit: plot.Unit, Values: make([]chartValue, len(v.Times))}
+	plot.Lines = append(plot.Lines, s)
+	v.Series = append(v.Series, s)
+	return s
+}
+
+func (v *chartView) measure(s *chartSeries, at time.Time, value float64) {
+	i := v.bucket(at)
+	if i < 0 {
 		return
 	}
-	s.Summary = fmt.Sprintf("Observed interval values: %.1f to %.1f %s.", s.Low, s.High, s.Unit)
-	if s.Bars {
-		s.Low, s.High = 0, 100
+	p := &s.Values[i]
+	p.add(value, 1)
+	if v.Raw {
+		p.points = append(p.points, chartPoint{v.position(at), value})
+		if len(p.points) > 1 {
+			p.Label += "; "
+		}
+		p.Label += chartNumber(value) + " @ " + at.In(v.zone).Format("15:04:05.000")
 	}
-	if s.Unit == "ms" {
-		s.Low = 0
+}
+
+func (v *chartView) draw() {
+	for _, plot := range v.Plots {
+		plot.Low, plot.High = math.Inf(1), math.Inf(-1)
+		for _, s := range plot.Lines {
+			s.Low, s.High = math.Inf(1), math.Inf(-1)
+			for _, p := range s.Values {
+				if p.Count == 0 {
+					continue
+				}
+				s.Count += p.Count
+				s.Low, s.High = min(s.Low, p.Value), max(s.High, p.Value)
+				if p.weight > 0 {
+					s.Low = min(s.Low, p.Min)
+					s.High = max(s.High, p.Peak)
+				}
+			}
+			plot.Low, plot.High = min(plot.Low, s.Low), max(plot.High, s.High)
+			if s.Count > 0 {
+				v.Columns = append(v.Columns, s)
+				s.Column = len(v.Columns)
+			}
+		}
+		if math.IsInf(plot.Low, 1) {
+			continue
+		}
+		plot.HasData = true
+		switch plot.Unit {
+		case "%":
+			plot.Low, plot.High = 0, 100
+		case "dB", "dBm":
+			if plot.Low == plot.High {
+				plot.Low--
+				plot.High++
+			}
+		default:
+			plot.Low, plot.High = 0, max(1, plot.High)
+		}
+		for n, s := range plot.Lines {
+			plot.trace(s, n, 1000/v.IntervalSpan())
+		}
 	}
-	if s.High == s.Low {
-		s.Low--
-		s.High++
-	}
-	var path strings.Builder
+}
+
+// A missing interval breaks the line. In the close-up view each measurement
+// keeps its own timestamp, even if two checks fall in one inspection interval.
+func (plot *chartPlot) trace(s *chartSeries, n int, intervalWidth float64) {
+	var path, peaks strings.Builder
+	y := func(x float64) float64 { return 96 - 92*(x-plot.Low)/(plot.High-plot.Low) }
 	move := true
+	point := func(x, value float64) {
+		if move {
+			fmt.Fprintf(&path, "M%.2f %.2fl0 .01 ", x, y(value))
+		} else {
+			fmt.Fprintf(&path, "L%.2f %.2f ", x, y(value))
+		}
+		move = false
+	}
 	for i, p := range s.Values {
 		if p.Count == 0 {
 			move = true
 			continue
 		}
-		x := (float64(i) + 0.5) * 1000 / float64(len(s.Values))
-		y := 98 - 96*(p.Value-s.Low)/(s.High-s.Low)
+		left := float64(i) * intervalWidth
+		width := min(intervalWidth, 1000-left)
+		x := left + width/2
 		switch {
-		case s.Bars:
-			fmt.Fprintf(&path, "M%.2f 99V%.2f ", x, y)
-		case move:
-			fmt.Fprintf(&path, "M%.2f %.2fl0 .01 ", x, y)
+		case plot.Bars:
+			x = left + (float64(n)+0.5)*width/float64(len(plot.Lines))
+			fmt.Fprintf(&path, "M%.2f 97V%.2f ", x, y(p.Value))
+		case len(p.points) > 0:
+			for _, pt := range p.points {
+				point(pt.x, pt.value)
+			}
 		default:
-			fmt.Fprintf(&path, "L%.2f %.2f ", x, y)
-		}
-		move = false
-	}
-	s.Path = path.String()
-}
-
-func (a *App) probeSeries(ctx context.Context, v *chartView, start, end time.Time, step time.Duration, target string) error {
-	from, until := dbTime(start), dbTime(end)
-	rows, err := a.db.QueryContext(ctx, `SELECT DISTINCT target FROM samples WHERE probe_type='tcp' AND `+observedProbeWindow+` ORDER BY target`, from, until)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return err
-		}
-		v.Targets = append(v.Targets, name)
-		if len(v.Targets) == 1 || name == target {
-			v.Target = name
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	v.Series = []chartSeries{v.series("DNS failures", "%", true), v.series("TCP failures", "%", true), v.series("HTTP failed or connect >250 ms", "%", true), v.series("TCP median", "ms", false), v.series("TCP P95 (20+ observations)", "ms", false)}
-	latency := make([][]float64, len(v.Times))
-	rows, err = a.db.QueryContext(ctx, `SELECT created_at,probe_type,target,success,
-		CASE WHEN probe_type!='tcp' OR `+measuredConnect+` THEN connect_ms ELSE 0 END
-		FROM samples WHERE `+observedProbeWindow+` AND probe_type IN ('dns','tcp','http')`, from, until)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var stamp, kind, name string
-		var success bool
-		var ms float64
-		if err := rows.Scan(&stamp, &kind, &name, &success, &ms); err != nil {
-			return err
-		}
-		at, err := parseDBTime(stamp)
-		if err != nil {
-			return err
-		}
-		i := int(at.Sub(start) / step)
-		if i < 0 || i >= len(v.Times) {
-			continue
-		}
-		k := 0
-		switch kind {
-		case "tcp":
-			k = 1
-			if success && ms > 0 && name == v.Target {
-				latency[i] = append(latency[i], ms)
+			point(x, p.Value)
+			low := p.Value
+			if plot.Unit == "dB" || plot.Unit == "dBm" {
+				low = p.Min
 			}
-		case "http":
-			k = 2
-		}
-		p := &v.Series[k].Values[i]
-		p.Count++
-		if !success || (kind == "http" && ms > 250) {
-			p.Value++
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for i, values := range latency {
-		for k := 0; k < 3; k++ {
-			p := &v.Series[k].Values[i]
-			if p.Count > 0 {
-				p.Label = fmt.Sprintf("%.0f of %d", p.Value, p.Count)
-				p.Value = 100 * p.Value / float64(p.Count)
+			if p.weight > 0 && p.Peak > low {
+				fmt.Fprintf(&peaks, "M%.2f %.2fV%.2f ", x, y(low), y(p.Peak))
 			}
 		}
-		if len(values) > 0 {
-			v.Series[3].Values[i] = chartValue{Value: median(values), Count: len(values)}
-		}
-		if len(values) >= 20 {
-			v.Series[4].Values[i] = chartValue{Value: percentile(values, 95), Count: len(values)}
-		}
 	}
-	return nil
+	s.Path, s.Peaks = path.String(), peaks.String()
 }
 
-func (a *App) radioSeries(ctx context.Context, v *chartView, start, end time.Time, step time.Duration) error {
-	v.Series = []chartSeries{v.series("Mean signal strength (RSRP)", "dBm", false), v.series("Mean signal quality (SINR)", "dB", false)}
-	rows, err := a.db.QueryContext(ctx, `SELECT created_at,rsrp,sinr FROM modem_samples WHERE source=? AND created_at>=? AND created_at<?`, a.deviceID(), dbTime(start), dbTime(end))
+func (v *chartView) radioSeries(ctx context.Context, db queryDB, source string) error {
+	strength := v.plot("Radio strength · "+source, "dBm", "", "RSRP").Lines[0]
+	quality := v.plot("Radio quality · "+source, "dB", "", "SINR").Lines[0]
+	rows, err := db.QueryContext(ctx, `SELECT created_at,rsrp,sinr FROM modem_samples WHERE source=? AND created_at>=? AND created_at<? ORDER BY created_at`, source, dbTime(v.from), dbTime(v.to))
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var stamp string
-		var values [2]sql.NullFloat64
-		if err := rows.Scan(&stamp, &values[0], &values[1]); err != nil {
+		var rsrp, sinr sql.NullFloat64
+		if err := rows.Scan(&stamp, &rsrp, &sinr); err != nil {
 			return err
 		}
 		at, err := parseDBTime(stamp)
 		if err != nil {
 			return err
 		}
-		i := int(at.Sub(start) / step)
-		if i < 0 || i >= len(v.Times) {
-			continue
+		if rsrp.Valid {
+			v.measure(strength, at, rsrp.Float64)
 		}
-		for k, n := range values {
-			if n.Valid {
-				p := &v.Series[k].Values[i]
-				p.Count++
-				p.Value += (n.Float64 - p.Value) / float64(p.Count)
-			}
+		if sinr.Valid {
+			v.measure(quality, at, sinr.Float64)
 		}
-	}
-	return rows.Err()
-}
-
-func (a *App) chartEvents(ctx context.Context, v *chartView, start, end time.Time) error {
-	// SIM timestamps are whole seconds. Round both bounds up to retain [start, end).
-	ceilSecond := func(t time.Time) int64 {
-		if t.Nanosecond() != 0 {
-			return t.Unix() + 1
-		}
-		return t.Unix()
-	}
-	rows, err := a.db.QueryContext(ctx, `SELECT unixepoch(started_at),unixepoch(ended_at),'Incident: '||summary,1 FROM incidents
-WHERE category<>'annotation' AND started_at<? AND (ended_at IS NULL OR ended_at>?)
-UNION ALL SELECT unixepoch(created_at),NULL,'Recovery · '||source||': '||CASE WHEN outcome='' THEN 'pending' ELSE outcome END,0
-FROM modem_recovery_attempts WHERE created_at>=? AND created_at<?
-UNION ALL SELECT started,NULL,'SIM · '||source||' · '||previous||' to '||target||': '||CASE WHEN outcome='' THEN 'pending' ELSE outcome END,0
-FROM sim_switches WHERE started>=? AND started<? ORDER BY 1`, dbTime(end), dbTime(start), dbTime(start), dbTime(end), ceilSecond(start), ceilSecond(end))
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	position := func(t time.Time) float64 {
-		return min(1000, max(0, 1000*t.Sub(start).Seconds()/end.Sub(start).Seconds()))
-	}
-	format := func(t time.Time) string { return t.In(a.cfg.Timezone).Format("Jan 02 15:04:05 MST") }
-	for rows.Next() {
-		var stamp int64
-		var finish sql.NullInt64
-		var incident bool
-		var e chartEvent
-		if err := rows.Scan(&stamp, &finish, &e.Label, &incident); err != nil {
-			return err
-		}
-		at := time.Unix(stamp, 0)
-		e.Start, e.X = format(at), position(at)
-		if incident {
-			stop := end
-			e.End = "still open"
-			if finish.Valid {
-				stop = time.Unix(finish.Int64, 0)
-				e.End = format(stop)
-			}
-			e.Width = position(stop) - e.X
-		}
-		v.Events = append(v.Events, e)
 	}
 	return rows.Err()
 }

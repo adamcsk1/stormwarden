@@ -1,12 +1,40 @@
 .app-layout { background: var(--bg); }
-.trend { margin: 1rem 0; }
-.trend svg, .trend-events svg { display: block; width: 100%; height: 5rem; }
-.trend path, .trend-events path { fill: none; vector-effect: non-scaling-stroke; }
-.trend-axis { stroke: var(--muted); opacity: .65; }
-.trend-line, .trend-bars { stroke: var(--accent); stroke-width: 2; stroke-linecap: round; }
-.trend-time { display: flex; justify-content: space-between; gap: .5rem; color: var(--muted); font-size: .8rem; }
-.trend-events { padding: 0; list-style: none; }
-.trend-events svg { height: .75rem; fill: var(--accent); margin-bottom: .75rem; }
+.trends { min-width: 0; font-variant-numeric: tabular-nums; }
+.trends p, .trend-time, .trend-legend, .trend figcaption span, .trend-events ol { color: var(--muted); font-size: .8rem; line-height: 1.5; }
+.trend-inspect { position: sticky; top: 49px; z-index: 2; display: flex; align-items: center; gap: 12px; padding: 6px 0; background: var(--bg); border-block: 1px solid var(--line); }
+.trend-inspect label { display: block; flex: 1; min-width: 0; }
+.trend-inspect [data-chart-time] { color: var(--text); }
+.trend-inspect input { display: block; margin: 0; padding: 0; accent-color: var(--accent); }
+.trend-inspect button[aria-pressed=true] { border-color: var(--accent); }
+.trend { margin: 1.25rem 0; }
+.trend figcaption, .trend-time { display: flex; justify-content: space-between; gap: .5rem; }
+.trend-time span:last-child, .trend figcaption span { text-align: right; }
+.trend-legend { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 4px 12px; margin: 5px 0; }
+.trends .ink-0 { color: var(--accent); }
+.trends .ink-1 { color: var(--warn); }
+.trends .ink-2 { color: var(--info); }
+.trends .ink-3 { color: #d7a9ff; }
+.trends .ink-4 { color: var(--error); }
+.trends .ink-5 { color: #f7b7da; }
+.trend-legend b { display: block; color: var(--text); font-weight: 500; }
+.trends svg { display: block; width: 100%; height: 6rem; cursor: crosshair; }
+.trends :is(path, line) { fill: none; vector-effect: non-scaling-stroke; }
+.trend-axis { stroke: var(--line); }
+.trend-line, .trend-peak { stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+.trend-peak { stroke-width: 1; }
+.trend-cursor { stroke: var(--text); stroke-dasharray: 4 3; pointer-events: none; }
+.trend-marker { stroke: var(--warn); opacity: .5; }
+.trend-events svg { height: 2rem; fill: var(--warn); }
+.trend-events g line { stroke: var(--warn); stroke-width: 3; }
+.trend-events [data-marker] { cursor: pointer; }
+.trend-events [data-marker]:hover line { stroke: var(--text); stroke-width: 6; }
+.trend-events ol { list-style: none; padding: 0; margin: 8px 0; max-height: 10rem; overflow: auto; }
+.trend-events button { width: 100%; padding: 4px; text-align: left; border: 0; border-bottom: 1px solid var(--line); color: var(--accent); font-size: inherit; }
+.trend-events button[aria-current] { background: var(--panel); color: var(--text); }
+.app-layout .trend-events button:focus-visible { outline-offset: -2px; }
+.app-layout .trends .table-wrap { max-height: 26rem; }
+.trends th[scope=row] { position: static; }
+.timeline-slot h3 { scroll-margin-top: 65px; }
 button { min-height: 44px; max-width: 100%; padding: 6px 12px; border: 1px solid var(--muted); border-radius: 4px; background: transparent; color: var(--text); font-size: .875rem; font-weight: 600; }
 button.quiet { color: var(--muted); border-color: transparent; }
 button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); }
@@ -129,6 +157,7 @@ form[aria-busy="true"] > .sim-request-status { display: inline; }
   .app-layout .status-row { gap: 16px; }
 }
 @media (max-width: 700px) {
+  .trend-inspect { top: 0; }
   .app-layout .app-bar { position: static; display: grid; grid-template-columns: 1fr auto; padding: 0 12px; gap: 0; }
   .app-bar .mobile-signout { display: block; }
   .app-bar form { display: none; }

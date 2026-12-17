@@ -4,34 +4,87 @@
 
 {{define "charts.html"}}
 <nav class="pagination" aria-label="Chart period">
+  <button data-focus-key="period:1h" data-source="{{base}}/ui/{{.Endpoint}}?range=1h&amp;target={{urlquery .Target}}" data-region="#{{.Endpoint}}" aria-pressed="{{eq .Range "1h"}}">1 hour</button>
+  <button data-focus-key="period:6h" data-source="{{base}}/ui/{{.Endpoint}}?range=6h&amp;target={{urlquery .Target}}" data-region="#{{.Endpoint}}" aria-pressed="{{eq .Range "6h"}}">6 hours</button>
   <button data-focus-key="period:24h" data-source="{{base}}/ui/{{.Endpoint}}?range=24h&amp;target={{urlquery .Target}}" data-region="#{{.Endpoint}}" aria-pressed="{{eq .Range "24h"}}">24 hours</button>
   <button data-focus-key="period:week" data-source="{{base}}/ui/{{.Endpoint}}?range=week&amp;target={{urlquery .Target}}" data-region="#{{.Endpoint}}" aria-pressed="{{eq .Range "week"}}">7 days</button>
 </nav>
-<p>{{.Start}} – {{.End}}. {{if eq .Range "week"}}Hourly{{else}}15-minute{{end}} intervals. Gaps mean no eligible observations.</p>
-{{range $index, $series := .Series}}
-  {{if and (not $.Radio) (eq $index 0)}}<h3>Probe failures</h3><p>Share of observed checks across targets. A mark on the baseline means no failures; a gap means no checks.</p>{{end}}
-  {{if and (not $.Radio) (eq $index 3)}}<h3>TCP connection latency</h3>
-    {{if $.Targets}}<nav class="pagination" aria-label="TCP target">{{range $.Targets}}<button data-focus-key="target:{{.}}" data-source="{{base}}/ui/history-charts?range={{$.Range}}&amp;target={{urlquery .}}" data-region="#history-charts" aria-pressed="{{eq $.Target .}}">{{.}}</button>{{end}}</nav>{{end}}
-    <p>Only successful, separately timed connections count. Older whole-dial timings are excluded. P95 requires at least 20 timings per interval.</p>
-  {{end}}
-  <figure class="trend"><figcaption><strong>{{.Name}}</strong> · {{.Unit}}</figcaption>
-  {{if .Count}}
-    <p>{{.Summary}} Based on {{.Count}} observations.</p>
-    <small>Scale: {{f1 .Low}} to {{f1 .High}} {{.Unit}}</small>
-    <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true" focusable="false">
-      <path d="M0 98H1000" class="trend-axis"/>
-      <path d="{{.Path}}" class="{{if .Bars}}trend-bars{{else}}trend-line{{end}}"/>
-    </svg>
-    <div class="trend-time"><span>{{$.Start}}</span><span>{{$.End}}</span></div>
-  {{else}}<p>No eligible observations for this series.</p>{{end}}
-  </figure>
+{{template "trends" .}}
+{{if not .Radio}}
+<button type="button" class="quiet" data-chart-back hidden>Back to chart marker</button>
+<div id="chart-detail" class="timeline-slot"></div>
 {{end}}
-<details><summary data-focus-key="interval-data">Interval data</summary><div class="table-wrap"><table class="metrics"><thead><tr><th scope="col">Interval start</th>{{range .Series}}<th scope="col">{{.Name}} ({{.Unit}})</th>{{end}}</tr></thead><tbody>
-{{range $i, $at := .Times}}<tr><th scope="row">{{$at}}</th>{{range $.Series}}{{$p := index .Values $i}}<td>{{if $p.Count}}{{f1 $p.Value}}{{if $p.Label}} ({{$p.Label}}){{else}} (n={{$p.Count}}){{end}}{{else}}—{{end}}</td>{{end}}</tr>{{end}}
-</tbody></table></div></details>
-{{if not .Radio}}<h3>Incidents and device actions</h3>
-{{if .Events}}<p>{{len .Events}} events. Bars show incident duration inside this window; dots mark actions at their start.</p>
-<ol class="trend-events">{{range .Events}}<li>{{.Label}} · {{.Start}}{{if .End}} – {{.End}}{{end}}
-<svg viewBox="0 0 1000 10" preserveAspectRatio="none" aria-hidden="true" focusable="false"><path class="trend-axis" d="M0 5H1000"/>{{if .End}}<rect x="{{.X}}" y="2" width="{{.Width}}" height="6"/>{{end}}<circle cx="{{.X}}" cy="5" r="4"/></svg></li>{{end}}</ol>
-{{else}}<p>No incidents or device actions recorded in this window.</p>{{end}}{{end}}
+{{end}}
+
+{{define "trends"}}
+<div class="trends">
+  <p>{{.Start}} – {{.End}} · {{.Resolution}}. {{if not .Raw}}Lines show means unless labeled otherwise. Thin spikes show peaks and radio lows. {{end}}Gaps mean no eligible readings.</p>
+  {{if .Columns}}
+  <div class="trend-inspect">
+    <label>Interval starting <span data-chart-time>{{index .Times .Last}}</span>
+      <input type="range" min="0" max="{{.Last}}" value="{{.Last}}" data-interval-span="{{.IntervalSpan}}" aria-label="Inspect chart interval" aria-valuetext="{{index .Times .Last}}">
+    </label>
+    <button type="button" class="quiet" data-pin aria-pressed="false">Pin time</button>
+  </div>
+  <p class="muted">Hover or tap a chart, or use the slider’s arrow keys to inspect all readings together.</p>
+  {{else}}<p>No eligible observations for this period.</p>{{end}}
+  {{if .Events}}
+  <div class="trend-events">
+    <strong>{{if .Focus}}Timeline markers{{else}}Incidents, evidence and device actions{{end}}</strong>
+    {{if .OmittedWindows}}<p>{{.OmittedWindows}} older evidence markers omitted. Episode counts cover the full period.</p>{{end}}
+    <svg viewBox="0 0 1000 32" preserveAspectRatio="none" aria-hidden="true" focusable="false" data-plot>
+      <path d="M0 16H1000" class="trend-axis"/>
+      {{range $i, $e := .Events}}
+      <g {{if .Link}}data-marker="{{$i}}"{{end}}>
+        <title>{{.Start}} · {{.Label}}</title>
+        {{if .End}}<rect x="{{.X}}" y="4" width="{{.Width}}" height="10"/>{{end}}
+        <line x1="{{.X}}" x2="{{.X}}" y1="{{if .End}}2{{else}}16{{end}}" y2="{{if .End}}16{{else}}30{{end}}"/>
+      </g>
+      {{end}}
+      <line class="trend-cursor" x1="{{.Cursor}}" x2="{{.Cursor}}" y2="32"/>
+    </svg>
+    {{if not .Focus}}<details><summary>Browse {{len .Events}} markers</summary>{{end}}
+    <ol>{{range $i, $e := .Events}}
+      <li>{{if .Link}}<button type="button" data-open-marker="{{$i}}" data-source="{{base}}/ui/{{.Link}}" data-region="#chart-detail">{{.Start}} · {{.Label}}{{if .End}} – {{.End}}{{end}}</button>
+      {{else}}{{.Start}} · {{.Label}}{{end}}</li>
+    {{end}}</ol>
+    {{if not .Focus}}</details>{{end}}
+  </div>
+  {{end}}
+  {{range .Plots}}
+    {{if and $.Targets .SelectTarget}}
+    <nav class="pagination" aria-label="TCP target">{{range $.Targets}}<button data-focus-key="target:{{.}}" data-source="{{base}}/ui/history-charts?range={{$.Range}}&amp;target={{urlquery .}}" data-region="#history-charts" aria-pressed="{{eq $.Target .}}">{{.}}</button>{{end}}</nav>
+    {{if not .HasData}}<p>No successful, separately timed connections for {{$.Target}} in this period.</p>{{end}}
+    {{end}}
+    {{if .HasData}}
+    <figure class="trend">
+      <figcaption><strong>{{.Title}}</strong><span>{{f1 .Low}} – {{f1 .High}} {{.Unit}}</span></figcaption>
+      <div class="trend-legend">
+        {{range $i, $line := .Lines}}{{if .Count}}
+          <span class="ink-{{$i}}">{{.Name}} <b data-column="{{.Column}}">{{(index .Values $.Last).Text .Unit}}</b></span>
+        {{end}}{{end}}
+      </div>
+      <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true" focusable="false" data-plot>
+        <path d="M0 4H1000M0 50H1000M0 96H1000" class="trend-axis"/>
+        {{if $.Focus}}{{range $.Events}}<line class="trend-marker" x1="{{.X}}" x2="{{.X}}" y2="100"/>{{end}}{{end}}
+        {{range $i, $line := .Lines}}{{if .Count}}
+          <path d="{{.Path}}" class="trend-line ink-{{$i}}"/>
+          {{if .Peaks}}<path d="{{.Peaks}}" class="trend-peak ink-{{$i}}"/>{{end}}
+        {{end}}{{end}}
+        <line class="trend-cursor" x1="{{$.Cursor}}" x2="{{$.Cursor}}" y2="100"/>
+      </svg>
+      <div class="trend-time"><span>{{$.Start}}</span><span>{{$.End}}</span></div>
+      {{with .Note}}<p class="muted">{{.}}</p>{{end}}
+    </figure>
+    {{end}}
+  {{end}}
+  {{if .Columns}}
+  <details><summary data-focus-key="interval-data">Interval data</summary>
+    <div class="table-wrap"><table class="metrics">
+      <thead><tr><th scope="col">Interval start</th>{{range .Columns}}<th scope="col">{{.Name}} ({{.Unit}})</th>{{end}}</tr></thead>
+      <tbody>{{range $i, $at := .Times}}<tr><th scope="row">{{$at}}</th>{{range $.Columns}}<td>{{(index .Values $i).Text .Unit}}</td>{{end}}</tr>{{end}}</tbody>
+    </table></div>
+  </details>
+  {{end}}
+</div>
 {{end}}
