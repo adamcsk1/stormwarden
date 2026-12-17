@@ -166,6 +166,7 @@ func (a *App) missingPluginObservation(ctx context.Context, source, kind string)
 }
 
 func (a *App) collectMQTT(ctx context.Context, window *mqttWindow) (map[string]any, error) {
+	settings := a.currentDiagnostics()
 	states := map[string]any{}
 	addProbe := func(topic, kind, target string, age time.Duration) error {
 		query := `SELECT ` + sampleColumns + ` FROM samples WHERE probe_type=?`
@@ -190,7 +191,7 @@ func (a *App) collectMQTT(ctx context.Context, window *mqttWindow) (map[string]a
 		age                 time.Duration
 	}
 	const quick = 45 * time.Second
-	if a.cfg.Diagnostics.PublicTCP {
+	if settings.Diagnostics.PublicTCP {
 		const topic = "state/probes/dns/public-tcp"
 		s, err := a.publicTCP(ctx)
 		switch {
@@ -202,15 +203,15 @@ func (a *App) collectMQTT(ctx context.Context, window *mqttWindow) (map[string]a
 			states[topic] = mqttSample(*s, quick)
 		}
 	}
-	if a.cfg.Diagnostics.MQTT {
+	if settings.Diagnostics.MQTT {
 		states["state/diagnostics/tcp"] = a.mqttTCP(ctx)
 	}
 	paths := []path{{"dns/local-tcp", "dns", "pihole", quick}, {"dns/local-udp", "dns", "pihole-udp", quick}, {"dns/public-udp", "dns", "public-dns", quick}, {"dns/direct-doh", "doh", "direct-doh", quick}, {"http", "http", "", quick}, {"transfer", "transfer", "", 0}}
 	for _, c := range a.cfg.tcpControls() {
 		paths = append(paths, path{"tcp/" + topicID(c.Name), "tcp", tcpSampleTarget(c.Name), quick})
 	}
-	if a.cfg.PingEnabled {
-		for _, t := range a.pingTargets() {
+	if settings.PingEnabled {
+		for _, t := range a.pingTargets(settings) {
 			name := t.name
 			if name == "pihole" {
 				name = "local-resolver"
@@ -218,10 +219,10 @@ func (a *App) collectMQTT(ctx context.Context, window *mqttWindow) (map[string]a
 			paths = append(paths, path{"icmp/" + name, "icmp-burst", "icmp:" + t.name, 10 * time.Minute})
 		}
 	}
-	if a.cfg.TracerouteEnabled {
+	if settings.TracerouteEnabled {
 		paths = append(paths, path{"trace", "trace", "", 0})
 	}
-	if a.cfg.NICStatsEnabled {
+	if settings.NICStatsEnabled {
 		paths = append(paths, path{"nic", "nic", "", 0})
 	}
 	configured, err := setting(ctx, a.db, "asset_targets")
@@ -306,7 +307,7 @@ func (a *App) collectMQTT(ctx context.Context, window *mqttWindow) (map[string]a
 	if n.DefaultIface != "" {
 		routes["interface"] = n.DefaultIface
 	}
-	if a.cfg.NICStatsEnabled {
+	if settings.NICStatsEnabled {
 		nic := observation(a.nicObservedAt, 0)
 		if a.nicCounters != nil {
 			nic["interface"] = a.nicInterface
@@ -371,7 +372,7 @@ func (a *App) collectMQTT(ctx context.Context, window *mqttWindow) (map[string]a
 	}
 	for _, p := range a.cfg.Plugins {
 		base := "state/plugins/" + p.ID + "/"
-		if a.cfg.Diagnostics.MQTT && a.cfg.Diagnostics.WANSource == p.ID {
+		if settings.Diagnostics.MQTT && a.cfg.Diagnostics.WANSource == p.ID {
 			v, at, err := latestWANDetail(ctx, a.db, p.ID)
 			switch {
 			case errors.Is(err, sql.ErrNoRows):

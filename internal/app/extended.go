@@ -49,10 +49,18 @@ func (c *measuredConn) Write(p []byte) (int, error) {
 
 func (a *App) startExtended(ctx context.Context, e *episode) {
 	d := &a.evidence
+	// Keep the eligibility check and the durable rate-limit reservation together.
+	d.settingsMu.Lock()
+	defer d.settingsMu.Unlock()
 	set := func(state string) {
 		if _, err := a.db.ExecContext(ctx, `UPDATE diagnostic_windows SET collection=? WHERE id=?`, state, e.id); err != nil {
 			d.dropped.Add(1)
 		}
+	}
+	settings := a.measurements(ctx)
+	if !a.extendedEnabled(settings) {
+		set("disabled")
+		return
 	}
 	if !d.burst.try() {
 		d.skipped.Add(1)
@@ -68,8 +76,22 @@ func (a *App) startExtended(ctx context.Context, e *episode) {
 	gen := a.historyGeneration.Load()
 	if !d.launch(ctx, func(worker context.Context) {
 		defer d.burst.done()
-		state := a.extendedRounds(worker, e, gen)
+		rounds, cancel := context.WithCancel(worker)
+		defer cancel()
+		d.mu.Lock()
+		d.cancelExtended = cancel
+		if !a.extendedEnabled(settings) {
+			cancel()
+		}
+		d.mu.Unlock()
+		state := a.extendedRounds(rounds, e, gen)
+		d.mu.Lock()
+		d.cancelExtended = nil
+		d.mu.Unlock()
 		if worker.Err() == nil && gen == a.historyGeneration.Load() {
+			if rounds.Err() != nil {
+				state = "disabled"
+			}
 			set(state)
 		}
 	}) {
@@ -104,7 +126,7 @@ func (a *App) reserveBurst(ctx context.Context, id int64, now time.Time) bool {
 }
 
 func (a *App) extendedRounds(parent context.Context, e *episode, gen uint64) string {
-	c := a.cfg.Diagnostics
+	c := a.measurements(parent).Diagnostics
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(parent, c.Duration)
 	defer cancel()
@@ -112,6 +134,7 @@ func (a *App) extendedRounds(parent context.Context, e *episode, gen uint64) str
 	budget.remaining.Store(256 << 10)
 	ctx = context.WithValue(ctx, limitKey{}, budget)
 	var probes []func(context.Context) Sample
+	publicTCPIndex := -1
 	if e.scope == "local_dns" {
 		probes = []func(context.Context) Sample{
 			func(ctx context.Context) Sample { return probeDNSTCP(ctx, "pihole", a.cfg.LocalDNSAddr) },
@@ -128,6 +151,7 @@ func (a *App) extendedRounds(parent context.Context, e *episode, gen uint64) str
 			}
 		}
 		if !c.PublicTCP {
+			publicTCPIndex = len(probes)
 			probes = append(probes, func(ctx context.Context) Sample { return probeDNSTCP(ctx, "public-tcp", a.cfg.PublicDNS) })
 		}
 		probes = append(probes, func(ctx context.Context) Sample { return probeDNS(ctx, "public-dns", a.cfg.PublicDNS) })
@@ -166,9 +190,14 @@ func (a *App) extendedRounds(parent context.Context, e *episode, gen uint64) str
 		}
 		roundCtx, stop := context.WithDeadline(ctx, start.Add(time.Duration(round+1)*c.Interval))
 		deadline, _ := roundCtx.Deadline()
+		missedDeadline := func() bool {
+			// A socket can time out before the context timer fires. Cancellation is not a timeout.
+			err := roundCtx.Err()
+			return err == context.DeadlineExceeded || err == nil && !time.Now().Before(deadline)
+		}
 		var wg sync.WaitGroup
 		slots := make(chan struct{}, c.Concurrency)
-		for _, probe := range probes {
+		for i, probe := range probes {
 			select {
 			case slots <- struct{}{}:
 			case <-roundCtx.Done():
@@ -180,15 +209,18 @@ func (a *App) extendedRounds(parent context.Context, e *episode, gen uint64) str
 				a.evidence.skipped.Add(1)
 				break
 			}
+			// Scheduled DNS may have been enabled while waiting for a slot.
+			if i == publicTCPIndex && a.currentDiagnostics().Diagnostics.PublicTCP {
+				<-slots
+				continue
+			}
 			wg.Go(func() {
 				defer func() { <-slots }()
 				s := probe(roundCtx)
 				s.Message = ""
 				if budget.remaining.Load() <= 0 {
 					s.NetworkResult, s.ProbeControl = networkUnknown, probeInternalError
-				} else if (s.NetworkResult == networkParentCancelled || strings.HasSuffix(s.NetworkResult, "_timeout")) &&
-					(roundCtx.Err() != nil || !time.Now().Before(deadline)) {
-					// The socket deadline can fire before the context timer.
+				} else if (s.NetworkResult == networkParentCancelled || strings.HasSuffix(s.NetworkResult, "_timeout")) && missedDeadline() {
 					s.NetworkResult, s.ProbeControl = networkUnknown, probeCollectionDeadline
 				}
 				// The final round's deadline ends network I/O, not its own evidence write.
@@ -196,7 +228,7 @@ func (a *App) extendedRounds(parent context.Context, e *episode, gen uint64) str
 			})
 		}
 		wg.Wait()
-		if roundCtx.Err() != nil || !time.Now().Before(deadline) {
+		if missedDeadline() {
 			a.evidence.deadlines.Add(1)
 			state = "incomplete"
 		}

@@ -106,7 +106,6 @@ func (s Sample) destination() string {
 	return s.Target
 }
 
-type tcpOffKey struct{}
 type phaseKey struct{}
 
 // Keep the socket identity on the connection, not on a request that may be retried.
@@ -167,7 +166,8 @@ func measuredDialer(dialer net.Dialer) func(context.Context, string, string) (ne
 			return dialer.DialContext(ctx, network, address)
 		}
 		d := dialer
-		off, _ := ctx.Value(tcpOffKey{}).(bool)
+		settings, _ := ctx.Value(measurementKey{}).(*diagnosticSettings)
+		off := settings != nil && settings.Diagnostics.TCPOff
 		_, literalErr := netip.ParseAddrPort(address)
 		var retained failedSocket
 		if !off && literalErr == nil {

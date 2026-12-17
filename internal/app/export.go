@@ -309,7 +309,31 @@ func (a *App) writeExport(ctx context.Context, zw *zip.Writer, from, to time.Tim
 	if err := zipJSON(zw, "annotations.json", notes); err != nil {
 		return err
 	}
-	settings := map[string]any{"profile": profile, "asset_targets": redactedAssetTargets, "pihole_dns_target": a.cfg.LocalDNSAddr, "public_dns_target": a.cfg.PublicDNS, "doh_probe_url": redactURL(a.cfg.DoHURL), "http_dns_target": a.cfg.HTTPDNSAddr, "http_probe_url": redactURL(a.cfg.HTTPURL), "http_expected_status": a.cfg.HTTPExpectedStatus, "transfer_probe_url": redactURL(a.cfg.TransferURL), "tcp_controls": a.cfg.tcpControls(), "gateway_addr": a.cfg.GatewayAddr, "ping_enabled": a.cfg.PingEnabled, "smtp_enabled": a.cfg.smtpEnabled(), "teltonika_enabled": a.device != nil, "raw_retention_days": 30, "rollup_retention": "indefinite", "export_retention_days": 7}
+	var diagnostics diagnosticSettings
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=?`, diagnosticSettingsKey).Scan(&raw); err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(raw), &diagnostics); err != nil {
+		return err
+	}
+	c := diagnostics.Diagnostics
+	mode := "auto"
+	if c.TCPOff {
+		mode = "off"
+	}
+	settings := map[string]any{
+		"profile": profile, "asset_targets": redactedAssetTargets, "pihole_dns_target": a.cfg.LocalDNSAddr, "public_dns_target": a.cfg.PublicDNS,
+		"doh_probe_url": redactURL(a.cfg.DoHURL), "http_dns_target": a.cfg.HTTPDNSAddr, "http_probe_url": redactURL(a.cfg.HTTPURL),
+		"http_expected_status": a.cfg.HTTPExpectedStatus, "transfer_probe_url": redactURL(a.cfg.TransferURL), "tcp_controls": a.cfg.tcpControls(),
+		"gateway_addr": a.cfg.GatewayAddr, "smtp_enabled": a.cfg.smtpEnabled(), "teltonika_enabled": a.device != nil,
+		"raw_retention_days": 30, "rollup_retention": "indefinite", "export_retention_days": 7,
+		"ping_enabled": diagnostics.PingEnabled, "traceroute_enabled": diagnostics.TracerouteEnabled,
+		"nic_stats_enabled": diagnostics.NICStatsEnabled, "isp_hop_auto": diagnostics.ISPHopAuto,
+		"tcp_info_mode": mode, "public_dns_tcp_enabled": c.PublicTCP, "http_pair_enabled": c.Pair,
+		"diag_extended_enabled": c.Extended, "mqtt_diagnostics_enabled": c.MQTT,
+		"diag_pre_window_s": c.Pre.Seconds(), "diag_post_window_s": c.Post.Seconds(),
+	}
 	settings["local_dns_target"] = a.cfg.LocalDNSAddr
 	settings["managed_device_enabled"] = a.device != nil
 	settings["device_poll_timeout_ms"] = deviceTimeout.Milliseconds()

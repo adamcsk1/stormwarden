@@ -793,6 +793,7 @@ func TestDeleteExportRejectsPathEscapeAndBadCSRF(t *testing.T) {
 
 func TestExportContainsBoundedAIData(t *testing.T) {
 	a := newTestApp(t)
+	saveDiagnostics(t, a)(networkForm + "&ping_enabled=on&public_dns_tcp_enabled=on")
 	inside := Sample{CreatedAt: time.Now(), ProbeType: "aggregate", Target: "internet", Severity: Info, Success: true, Message: "inside"}
 	outside := inside
 	outside.CreatedAt = time.Now().Add(-48 * time.Hour)
@@ -840,6 +841,9 @@ func TestExportContainsBoundedAIData(t *testing.T) {
 			stream.Close()
 			if err != nil {
 				t.Fatal(err)
+			}
+			if settings["ping_enabled"] != true || settings["public_dns_tcp_enabled"] != true || settings["diag_post_window_s"] != 45.0 {
+				t.Error("export did not include saved diagnostic preferences")
 			}
 			for key, alias := range map[string]string{"local_dns_target": "pihole_dns_target", "managed_device_enabled": "teltonika_enabled", "device_poll_timeout_ms": "teltonika_timeout_ms"} {
 				if settings[key] == nil || settings[key] != settings[alias] {

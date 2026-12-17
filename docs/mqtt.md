@@ -30,9 +30,9 @@ Subscribe to `<prefix>/inventory`. Its retained JSON lists the current `state_to
 | `state/network`, `state/incidents` | Latest network severity, 24-hour availability percentage and severity counts; all active incidents with IDs, start times, categories, severity and available diagnosis. |
 | `state/baseline`, `state/network/routes`, `state/network/nic` | Cached 24-hour TCP/DNS latency baseline, observed routing information and the last interface counters read during diagnostics. |
 | `state/probes/dns/{local-tcp,local-udp,public-udp,direct-doh}` | Observed path success, severity, duration, available timing phases and validated DNS response details. Direct DoH measures a fresh connection. A validated NXDOMAIN is a successful observation. |
-| `state/probes/dns/public-tcp` | The same DNS contract, only when `PUBLIC_DNS_TCP_ENABLED=true`. Burst-only results are local. |
-| `state/diagnostics/tcp` | Gauges for the latest routine TCP control batch, only with `MQTT_DIAGNOSTICS_ENABLED=true`. |
-| `state/plugins/<id>/wan` | Passive rates for `WAN_COUNTER_SOURCE=<id>` with `MQTT_DIAGNOSTICS_ENABLED=true`. |
+| `state/probes/dns/public-tcp` | The same DNS contract, only when **Public DNS over TCP** is scheduled. Burst-only results are local. |
+| `state/diagnostics/tcp` | Gauges for the latest routine TCP control batch when **Publish TCP and WAN summaries** is on. |
+| `state/plugins/<id>/wan` | Passive rates for `WAN_COUNTER_SOURCE=<id>` when **Publish TCP and WAN summaries** is on. |
 | `state/probes/{http,transfer}`, `state/probes/{tcp,assets}/<id>` | HTTP status, DNS/connect/TLS/first-byte/total timing, bytes and throughput where measured. Asset observations include `cache_bust`. |
 | `state/probes/icmp/<path>`, `state/probes/trace`, `state/probes/nic` | Packet counts, loss percentage and RTT statistics; trace hop count and available hops; increases in interface error/drop counters during a diagnostic burst. |
 | `state/plugins/<id>/dns/{health,correlation}` | Provider check result, PID, uptime, HTTP failure stage/status and cleanup uncertainty when available; separately, incident correlation reports query outcome, resolver status, reply type/time, upstream IP and diagnostic types when available. It does not expose a queried hostname, client history or a resolver-wide query count. |
@@ -70,6 +70,10 @@ Version 1 uses JSON numbers and booleans. Time fields ending in `_at` or `_since
 An unadvertised topic is unsupported or unconfigured. An advertised observation starts at `not_checked`; a completed observation can be unsuccessful. Periodic measurements with a freshness threshold change to `stale` and retain their original timestamp. On-demand results describe the last check, not continuous health. Provider health and correlation start unchecked on process restart; skipping a check during cooldown does not overwrite the last result. Missing fields mean no usable measurement; numeric zero is a value. Older database records can lack protocol details and optional phase timings.
 
 ## Optional diagnostics
+
+Enable **Settings → Connections → MQTT telemetry → Publish TCP and WAN summaries** to publish existing observations. **Settings → Collection → Network diagnostics → Public DNS over TCP** independently schedules a probe and publishes its results. Both options default to off. Stormwarden imports `MQTT_DIAGNOSTICS_ENABLED` and `PUBLIC_DNS_TCP_ENABLED` once [on installation or upgrade](network-diagnostics.md#configuration). A broker is still required for publishing.
+
+Saving does not reconnect the broker or trigger a probe. The next successful snapshot updates the inventory and clears obsolete retained topics on the same broker and prefix. For example, turning off summaries keeps scheduled public TCP DNS and the ordinary TCP probe topics.
 
 The wire version remains **1**. The Home Assistant companion discovers scheduled public TCP DNS using its existing DNS entities. Companion 0.2.0 adds TCP gauges on the installation and WAN sensors on the selected plugin device. Existing entries and entity IDs carry over. Older companions ignore unfamiliar groups. A publisher without these options still works with the new companion.
 

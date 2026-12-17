@@ -659,11 +659,11 @@ func TestHTTPProbeConfigWithoutPair(t *testing.T) {
 		}
 	}
 	t.Setenv("HTTP_PROBE_URL", "https://example.test/probe?q=1")
-	if _, err := LoadConfig(); err != nil {
+	if _, err := diagnosticAppFromEnv(t, t.TempDir()); err != nil {
 		t.Fatal("routine probe rejected a query", err)
 	}
 	t.Setenv("HTTP_PAIR_ENABLED", "true")
-	if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "HTTP_PAIR_ENABLED") {
+	if _, err := diagnosticAppFromEnv(t, t.TempDir()); err == nil || !strings.Contains(err.Error(), "HTTP_PAIR_ENABLED") {
 		t.Fatal("comparison accepted a query", err)
 	}
 }

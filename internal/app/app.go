@@ -69,6 +69,8 @@ type App struct {
 	nicInterface       string
 	nicCounters        map[string]int64
 	ispHop             string
+	discoverISP        chan struct{}
+	cancelDiscovery    context.CancelFunc
 	baseMu             sync.Mutex
 	baseline           *Baseline
 	mailMu             sync.Mutex
@@ -180,6 +182,10 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := cfg.initializeDiagnosticSettings(context.Background(), db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("diagnostic settings: %w", err)
+	}
 	if err := os.MkdirAll(cfg.ExportDir, 0o750); err != nil {
 		db.Close()
 		return nil, err
@@ -245,7 +251,7 @@ func New(cfg Config, logger *slog.Logger) (*App, error) {
 	a := &App{
 		cfg: cfg, db: db, logger: logger, startedAt: time.Now(), sessions: sessions, exportJobs: make(chan exportJob, 16), loginLimiter: newLoginLimiter(), lastTransfer: lastTransfer, lastAssetProbe: lastAssetProbe, nextCacheBustProbe: lastCacheBustProbe.Add(cacheBustInterval), lastPersist: lastPersist, incidentStates: make(map[string]*incidentState),
 		burst: newBurstLimiter(cfg.BurstCooldown), traceLimit: newBurstLimiter(cfg.TracerouteCooldown),
-		reportSlot: make(chan struct{}, 1),
+		reportSlot: make(chan struct{}, 1), discoverISP: make(chan struct{}, 1),
 	}
 	a.refreshNetInfo()
 	configured := cfg.Plugins
@@ -1160,7 +1166,7 @@ func worstTCP(samples []Sample) (Sample, bool, bool) {
 }
 
 func (a *App) discoverLoop(ctx context.Context) {
-	a.discoverISPHop(ctx)
+	attempted := a.discoverISPHop(ctx)
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 	for {
@@ -1169,15 +1175,31 @@ func (a *App) discoverLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			a.refreshNetInfo()
-			a.discoverISPHop(ctx)
+			attempted = a.discoverISPHop(ctx)
+		case <-a.discoverISP:
+			// Toggling discovery must not force repeated traceroutes.
+			if attempted {
+				continue
+			}
+			a.refreshNetInfo()
+			attempted = a.discoverISPHop(ctx)
+			if attempted {
+				ticker.Reset(time.Hour)
+			}
 		}
 	}
 }
 
-func (a *App) discoverISPHop(ctx context.Context) {
-	if a.cfg.ISPHopAddr != "" || !a.cfg.ISPHopAuto || !a.cfg.TracerouteEnabled {
-		return
+func (a *App) discoverISPHop(ctx context.Context) bool {
+	a.netMu.Lock()
+	if a.cfg.ISPHopAddr != "" || !a.currentDiagnostics().discoverHop() || ctx.Err() != nil {
+		a.netMu.Unlock()
+		return false
 	}
+	traceCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	a.cancelDiscovery = cancel
+	a.netMu.Unlock()
 	trace := a.trace
 	if trace == nil {
 		trace = execTrace
@@ -1186,21 +1208,17 @@ func (a *App) discoverISPHop(ctx context.Context) {
 	if addr == "" {
 		addr = "1.1.1.1"
 	}
-	traceCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
 	sample := trace(traceCtx, addr, min(a.cfg.TracerouteMaxHops, 8))
-	if sample.details == nil || len(sample.details.Hops) == 0 {
-		return
+	a.netMu.Lock()
+	defer a.netMu.Unlock()
+	if a.cancelDiscovery != nil && sample.details != nil && traceCtx.Err() != context.Canceled {
+		if hop := pickISPHop(sample.details.Hops, a.netInfo.LANGateway); hop != "" {
+			a.ispHop, a.netInfo.ISPHop = hop, hop
+			a.netObservedAt = time.Now()
+		}
 	}
-	a.netMu.RLock()
-	gw := a.netInfo.LANGateway
-	a.netMu.RUnlock()
-	if hop := pickISPHop(sample.details.Hops, gw); hop != "" {
-		a.netMu.Lock()
-		a.ispHop = hop
-		a.netMu.Unlock()
-		a.refreshNetInfo()
-	}
+	a.cancelDiscovery = nil
+	return true
 }
 
 func severityRank(s Severity) int {

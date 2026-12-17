@@ -79,6 +79,9 @@ func (c *diagnosticConfig) defaults() {
 }
 
 type diagnosticState struct {
+	settingsMu                                         sync.Mutex
+	settings                                           atomic.Pointer[diagnosticSettings]
+	cancelExtended                                     context.CancelFunc
 	mu                                                 sync.Mutex
 	workers                                            sync.WaitGroup
 	cancel                                             context.CancelFunc
@@ -90,10 +93,6 @@ type diagnosticState struct {
 	skipped, dropped, lag, deadlines, active, lastGood atomic.Int64
 	deviations                                         map[string]bool
 	wan                                                wanHistory
-}
-
-func (a *App) measurementContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, tcpOffKey{}, a.cfg.Diagnostics.TCPOff)
 }
 
 func (a *App) initDiagnostics() error {
@@ -121,7 +120,7 @@ func (a *App) initDiagnostics() error {
 		// The old global fingerprint did not cover all HTTP and DoH settings.
 		compatible := binding == e.finding.ControlBinding
 		if e.finding.ControlBinding == "" && !slices.Contains(e.targets, "http") && !slices.Contains(e.targets, "direct-doh") {
-			compatible = e.config == a.evidenceConfig()
+			compatible = e.config == a.evidenceConfig(a.currentDiagnostics().Diagnostics)
 		}
 		if binding != "missing" && compatible {
 			continue
@@ -336,8 +335,7 @@ func (a *App) windowContext(ctx context.Context, tx *sql.Tx, at time.Time, f *wi
 	return rows.Err()
 }
 
-func (a *App) evidenceConfig() string {
-	c := a.cfg.Diagnostics
+func (a *App) evidenceConfig(c diagnosticConfig) string {
 	hash := sha256.Sum256([]byte(fmt.Sprintf("%v/%v/%s/%s/%s/%s", a.cfg.tcpControls(), c, a.cfg.LocalDNSAddr, a.cfg.PublicDNS, redactURL(a.cfg.HTTPURL), redactURL(a.cfg.DoHURL))))
 	return fmt.Sprintf("%x", hash[:8])
 }
@@ -761,7 +759,8 @@ func joinEpisodes(ctx context.Context, tx *sql.Tx, episodes []*episode, first, s
 }
 
 func (a *App) recordWindows(ctx context.Context, samples []Sample, now time.Time, episodes []*episode) error {
-	c := a.cfg.Diagnostics
+	settings := a.measurements(ctx)
+	c := settings.Diagnostics
 	d := &a.evidence
 	from := now
 	for _, s := range samples {
@@ -872,6 +871,7 @@ func (a *App) recordWindows(ctx context.Context, samples []Sample, now time.Time
 		}
 		owner.bad = append(owner.bad, unassigned...)
 	}
+	extended := a.extendedEnabled(settings)
 	var collect *episode
 	var httpRoot int64
 	var waitingRedirects, waitingShared []int64
@@ -880,7 +880,7 @@ func (a *App) recordWindows(ctx context.Context, samples []Sample, now time.Time
 		if e.point() {
 			// A transition is a point in time, not an outage with a presumed recovery.
 			capture = true
-			if c.Extended && e.collection == "pending" {
+			if extended && e.collection == "pending" {
 				switch {
 				case e.detected < dbTime(now.Add(-30*time.Second)):
 					_, err = tx.ExecContext(ctx, `UPDATE diagnostic_windows SET collection='missed_deadline' WHERE id=?`, e.id)
@@ -962,7 +962,7 @@ func (a *App) recordWindows(ctx context.Context, samples []Sample, now time.Time
 				}
 				finding, _ := json.Marshal(f)
 				e.detected = dbTime(now)
-				result, err := tx.ExecContext(ctx, `INSERT INTO diagnostic_windows(scope,pre_at,onset_at,detected_at,last_failure,trigger_sample,trigger,affected,config,finding,episode_id) VALUES(?,?,?,?,?,?,?,?,?,?,NULLIF(?,0))`, e.scope, dbTime(trigger.CreatedAt.Add(-c.Pre)), dbTime(trigger.CreatedAt), e.detected, dbTime(last), trigger.ID, controlName(*trigger), string(targets), a.evidenceConfig(), string(finding), e.root)
+				result, err := tx.ExecContext(ctx, `INSERT INTO diagnostic_windows(scope,pre_at,onset_at,detected_at,last_failure,trigger_sample,trigger,affected,config,finding,episode_id) VALUES(?,?,?,?,?,?,?,?,?,?,NULLIF(?,0))`, e.scope, dbTime(trigger.CreatedAt.Add(-c.Pre)), dbTime(trigger.CreatedAt), e.detected, dbTime(last), trigger.ID, controlName(*trigger), string(targets), a.evidenceConfig(c), string(finding), e.root)
 				if err != nil {
 					return err
 				}
@@ -970,9 +970,9 @@ func (a *App) recordWindows(ctx context.Context, samples []Sample, now time.Time
 				if err != nil {
 					return err
 				}
-				if c.Extended && collect == nil && e.root == 0 {
+				if extended && collect == nil && e.root == 0 {
 					collect = e
-				} else if c.Extended {
+				} else if extended {
 					if _, err = tx.ExecContext(ctx, `UPDATE diagnostic_windows SET collection='coalesced' WHERE id=?`, e.id); err != nil {
 						return err
 					}
@@ -1060,15 +1060,23 @@ func (a *App) pointWindow(ctx context.Context, db sampleWriter, at time.Time, sc
 	if at.Before(a.startedAt) || time.Since(at) > 30*time.Second {
 		return nil
 	}
-	c := a.cfg.Diagnostics
-	state := "disabled"
-	if c.Extended {
-		state = "pending"
+	settings := a.measurements(ctx)
+	c := settings.Diagnostics
+	// Serialize standalone ICMP inserts across off/on cycles. Radio transactions
+	// already hold the SQLite writer, so they cannot take settingsMu.
+	if db == a.db && c.Extended {
+		a.evidence.settingsMu.Lock()
+		defer a.evidence.settingsMu.Unlock()
 	}
 	finding, _ := json.Marshal(windowFinding{Observation: change, Hypothesis: "impact unknown", Confidence: "low", Missing: []string{"verified egress"}})
+	// A radio transition can arrive after a disable commits but before its snapshot is published.
 	_, err := db.ExecContext(ctx, `INSERT INTO diagnostic_windows(scope,pre_at,onset_at,detected_at,last_failure,trigger_sample,trigger,affected,config,finding,collection)
-		SELECT ?,?,?,?,?,NULLIF(?,0),?,'[]',?,?,? WHERE NOT EXISTS (SELECT 1 FROM diagnostic_windows WHERE scope=? AND trigger=? AND ended_at IS NULL)`,
-		scope, dbTime(at.Add(-c.Pre)), dbTime(at), dbTime(time.Now()), dbTime(at), sample, source, a.evidenceConfig(), string(finding), state, scope, source)
+		SELECT ?,?,?,?,?,NULLIF(?,0),?,'[]',?,?,
+			CASE WHEN ? AND (SELECT json_extract(value,'$.Diagnostics.Extended') FROM settings WHERE key=?)
+				THEN 'pending' ELSE 'disabled' END
+		WHERE NOT EXISTS (SELECT 1 FROM diagnostic_windows WHERE scope=? AND trigger=? AND ended_at IS NULL)`,
+		scope, dbTime(at.Add(-c.Pre)), dbTime(at), dbTime(time.Now()), dbTime(at), sample, source, a.evidenceConfig(c), string(finding),
+		a.extendedEnabled(settings), diagnosticSettingsKey, scope, source)
 	return err
 }
 

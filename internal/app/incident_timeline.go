@@ -12,9 +12,10 @@ import (
 func (a *App) incidentTimeline(ctx context.Context, v *incidentView, page int) {
 	const pageSize = 120
 	now := time.Now()
-	from, end := v.StartedAt.Add(-a.cfg.Diagnostics.Pre), now
+	c := a.currentDiagnostics().Diagnostics
+	from, end := v.StartedAt.Add(-c.Pre), now
 	if v.EndedAt != nil {
-		end = v.EndedAt.Add(a.cfg.Diagnostics.Post)
+		end = v.EndedAt.Add(c.Post)
 	}
 	label := func(t time.Time) string { return t.In(a.cfg.Timezone).Format(time.RFC3339) }
 	filter, id := `id=?2`, v.WindowID

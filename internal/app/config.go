@@ -17,7 +17,8 @@ type TCPControl struct {
 }
 
 type Config struct {
-	Diagnostics            diagnosticConfig
+	diagnosticSettings
+	seedDiagnosticsFromEnv bool
 	MQTT                   mqttConfig
 	Plugins                []*devicePlugin
 	BaseHref               string
@@ -35,21 +36,17 @@ type Config struct {
 	HTTPExpectedStatus     int
 	Timezone               *time.Location
 	CookieSecure           bool
-	PingEnabled            bool
 	PingPiholeAddr         string
 	GatewayAddr            string
 	ISPHopAddr             string
-	ISPHopAuto             bool
 	PingInternetAddr       string
 	BurstCount             int
 	BurstInterval          time.Duration
 	BurstCooldown          time.Duration
 	BurstTimeout           time.Duration
 	TCPControls            []TCPControl
-	TracerouteEnabled      bool
 	TracerouteMaxHops      int
 	TracerouteCooldown     time.Duration
-	NICStatsEnabled        bool
 	SMTPHost               string
 	SMTPPort               int
 	SMTPUser               string
@@ -97,22 +94,6 @@ func LoadConfig() (Config, error) {
 		return Config{}, err
 	}
 	controls, err := parseTCPControls(env("TCP_CONTROLS", "cloudflare|1.1.1.1:443;google|8.8.8.8:443;quad9|9.9.9.9:443"))
-	if err != nil {
-		return Config{}, err
-	}
-	pingEnabled, err := envBool("PING_ENABLED", true)
-	if err != nil {
-		return Config{}, err
-	}
-	ispAuto, err := envBool("ISP_HOP_AUTO", true)
-	if err != nil {
-		return Config{}, err
-	}
-	traceEnabled, err := envBool("TRACEROUTE_ENABLED", true)
-	if err != nil {
-		return Config{}, err
-	}
-	nicEnabled, err := envBool("NIC_STATS_ENABLED", true)
 	if err != nil {
 		return Config{}, err
 	}
@@ -186,11 +167,9 @@ func LoadConfig() (Config, error) {
 			return Config{}, errors.New("HTTP_PROBE_URL port must be between 1 and 65535")
 		}
 	}
-	if diagnostics.Pair && (u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery) {
-		return Config{}, errors.New("HTTP_PAIR_ENABLED requires an HTTP(S) probe URL without credentials, fragment or query")
-	}
 	return Config{
-		Diagnostics:            diagnostics,
+		diagnosticSettings:     diagnosticSettings{Diagnostics: diagnostics},
+		seedDiagnosticsFromEnv: true,
 		MQTT:                   mqtt,
 		Plugins:                plugins,
 		BaseHref:               baseHref,
@@ -208,21 +187,17 @@ func LoadConfig() (Config, error) {
 		HTTPExpectedStatus:     expectedStatus,
 		Timezone:               location,
 		CookieSecure:           secure,
-		PingEnabled:            pingEnabled,
 		PingPiholeAddr:         env("PING_PIHOLE_ADDR", hostOnly(localDNSAddr)),
 		GatewayAddr:            os.Getenv("GATEWAY_ADDR"),
 		ISPHopAddr:             os.Getenv("ISP_HOP_ADDR"),
-		ISPHopAuto:             ispAuto,
 		PingInternetAddr:       env("PING_INTERNET_ADDR", "1.1.1.1"),
 		BurstCount:             burstCount,
 		BurstInterval:          time.Duration(burstIntervalMS) * time.Millisecond,
 		BurstCooldown:          burstCooldown,
 		BurstTimeout:           burstTimeout,
 		TCPControls:            controls,
-		TracerouteEnabled:      traceEnabled,
 		TracerouteMaxHops:      traceHops,
 		TracerouteCooldown:     traceCooldown,
-		NICStatsEnabled:        nicEnabled,
 		SMTPHost:               smtpHost,
 		SMTPPort:               smtpPort,
 		SMTPUser:               os.Getenv("SMTP_USER"),
@@ -235,36 +210,94 @@ func LoadConfig() (Config, error) {
 	}, nil
 }
 
+type diagnosticSettings struct {
+	Diagnostics                                                 diagnosticConfig
+	PingEnabled, ISPHopAuto, TracerouteEnabled, NICStatsEnabled bool
+	extendedGeneration                                          uint64
+}
+
 type diagnosticConfig struct {
-	TCPOff, PublicTCP, Extended, Pair, MQTT  bool
-	WANSource                                string
-	Pre, Post, Duration, Interval, Retention time.Duration
-	Concurrency, MaxBytes                    int
+	TCPOff, PublicTCP, Extended, Pair, MQTT bool
+	WANSource                               string `json:"-"`
+	Pre, Post                               time.Duration
+	Duration, Interval, Retention           time.Duration `json:"-"`
+	Concurrency, MaxBytes                   int           `json:"-"`
+}
+
+func (s *diagnosticSettings) seedFromEnv() error {
+	c := &s.Diagnostics
+	switch env("TCP_INFO_MODE", "auto") {
+	case "auto":
+		c.TCPOff = false
+	case "off":
+		c.TCPOff = true
+	default:
+		return errors.New("TCP_INFO_MODE must be auto or off")
+	}
+	for _, field := range []struct {
+		name string
+		dst  *bool
+		def  bool
+	}{
+		{"PING_ENABLED", &s.PingEnabled, true},
+		{"ISP_HOP_AUTO", &s.ISPHopAuto, true},
+		{"TRACEROUTE_ENABLED", &s.TracerouteEnabled, true},
+		{"NIC_STATS_ENABLED", &s.NICStatsEnabled, true},
+		{"PUBLIC_DNS_TCP_ENABLED", &c.PublicTCP, false},
+		{"DIAG_EXTENDED_ENABLED", &c.Extended, false},
+		{"HTTP_PAIR_ENABLED", &c.Pair, false},
+		{"MQTT_DIAGNOSTICS_ENABLED", &c.MQTT, false},
+	} {
+		value, err := envBool(field.name, field.def)
+		if err != nil {
+			return err
+		}
+		*field.dst = value
+	}
+	var err error
+	if c.Pre, err = envDuration("DIAG_PRE_WINDOW", "90s"); err != nil {
+		return errors.New("DIAG_PRE_WINDOW must be a duration")
+	}
+	if c.Post, err = envDuration("DIAG_POST_WINDOW", "60s"); err != nil {
+		return errors.New("DIAG_POST_WINDOW must be a duration")
+	}
+	return nil
+}
+
+func (c diagnosticConfig) validate(cfg *Config) error {
+	if c.Pre < 15*time.Second || c.Pre > 5*time.Minute {
+		return errors.New("DIAG_PRE_WINDOW must be between 15 and 300 seconds")
+	}
+	if c.Post < 15*time.Second || c.Post > 5*time.Minute {
+		return errors.New("DIAG_POST_WINDOW must be between 15 and 300 seconds")
+	}
+	// Burst traffic must stay within the metered sockets, including DNS.
+	if c.Extended || c.PublicTCP {
+		if addr, err := netip.ParseAddrPort(cfg.PublicDNS); err != nil || addr.Port() == 0 {
+			return errors.New("PUBLIC_DNS_ADDR must be IP:port for diagnostic DNS")
+		}
+	}
+	if c.Extended {
+		if addr, err := netip.ParseAddrPort(cfg.LocalDNSAddr); err != nil || addr.Port() == 0 {
+			return errors.New("LOCAL_DNS_ADDR must be IP:port for extended diagnostics")
+		}
+	}
+	if c.Pair {
+		u, err := url.Parse(cfg.HTTPURL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+			return errors.New("HTTP_PAIR_ENABLED requires an HTTP(S) probe URL without credentials, fragment or query")
+		}
+	}
+	return nil
 }
 
 func loadDiagnosticConfig(plugins []*devicePlugin) (diagnosticConfig, error) {
 	var c diagnosticConfig
-	switch env("TCP_INFO_MODE", "auto") {
-	case "auto":
-	case "off":
-		c.TCPOff = true
-	default:
-		return c, errors.New("TCP_INFO_MODE must be auto or off")
-	}
-	for name, dst := range map[string]*bool{"PUBLIC_DNS_TCP_ENABLED": &c.PublicTCP, "DIAG_EXTENDED_ENABLED": &c.Extended, "HTTP_PAIR_ENABLED": &c.Pair, "MQTT_DIAGNOSTICS_ENABLED": &c.MQTT} {
-		value, err := envBool(name, false)
-		if err != nil {
-			return c, err
-		}
-		*dst = value
-	}
 	for _, d := range []struct {
 		name, def string
 		dst       *time.Duration
 		low, high time.Duration
 	}{
-		{"DIAG_PRE_WINDOW", "90s", &c.Pre, 15 * time.Second, 5 * time.Minute},
-		{"DIAG_POST_WINDOW", "60s", &c.Post, 15 * time.Second, 5 * time.Minute},
 		{"DIAG_EXTENDED_DURATION", "20s", &c.Duration, time.Second, 20 * time.Second},
 		{"DIAG_EXTENDED_INTERVAL", "5s", &c.Interval, 5 * time.Second, 20 * time.Second},
 		{"DIAG_EVIDENCE_RETENTION", "168h", &c.Retention, time.Hour, 168 * time.Hour},
@@ -283,17 +316,6 @@ func loadDiagnosticConfig(plugins []*devicePlugin) (diagnosticConfig, error) {
 	c.MaxBytes, err = envInt("DIAG_EVIDENCE_MAX_BYTES", 64<<20)
 	if err != nil || c.MaxBytes < 65536 || c.MaxBytes > 64<<20 {
 		return c, errors.New("DIAG_EVIDENCE_MAX_BYTES must be 65536-67108864")
-	}
-	// Burst traffic must stay within the metered sockets, including DNS.
-	if c.Extended || c.PublicTCP {
-		if addr, err := netip.ParseAddrPort(env("PUBLIC_DNS_ADDR", "1.1.1.1:53")); err != nil || addr.Port() == 0 {
-			return c, errors.New("PUBLIC_DNS_ADDR must be IP:port for diagnostic DNS")
-		}
-	}
-	if c.Extended {
-		if addr, err := netip.ParseAddrPort(env("LOCAL_DNS_ADDR", "127.0.0.1:53")); err != nil || addr.Port() == 0 {
-			return c, errors.New("LOCAL_DNS_ADDR must be IP:port for extended diagnostics")
-		}
 	}
 	c.WANSource = strings.TrimSpace(os.Getenv("WAN_COUNTER_SOURCE"))
 	if c.WANSource != "" {

@@ -68,14 +68,14 @@ func (b *burstLimiter) release() {
 type pingFn func(ctx context.Context, addr string, count int, interval, perPacket time.Duration) Sample
 type traceFn func(ctx context.Context, addr string, maxHops int) Sample
 
-func (a *App) pingTargets() []struct{ name, addr string } {
+func (a *App) pingTargets(settings *diagnosticSettings) []struct{ name, addr string } {
 	a.netMu.RLock()
 	gateway := a.cfg.GatewayAddr
 	if gateway == "" {
 		gateway = a.netInfo.LANGateway
 	}
 	isp := a.cfg.ISPHopAddr
-	if isp == "" {
+	if isp == "" && settings.discoverHop() {
 		isp = a.ispHop
 	}
 	a.netMu.RUnlock()
@@ -115,7 +115,8 @@ func isAnomaly(samples []Sample) bool {
 }
 
 func (a *App) maybeBurst(ctx context.Context, samples []Sample) []Sample {
-	if !a.cfg.PingEnabled || !isAnomaly(samples) {
+	settings := a.measurements(ctx)
+	if !settings.PingEnabled || !isAnomaly(samples) {
 		return nil
 	}
 	if !a.diagMu.TryLock() {
@@ -132,11 +133,11 @@ func (a *App) maybeBurst(ctx context.Context, samples []Sample) []Sample {
 	iface := a.netInfo.DefaultIface
 	a.netMu.RUnlock()
 	var nicBefore map[string]int64
-	if a.cfg.NICStatsEnabled {
+	if settings.NICStatsEnabled {
 		nicBefore = readNIC(iface)
 	}
 	extra := a.runPingBursts(burstCtx)
-	if a.cfg.NICStatsEnabled {
+	if settings.NICStatsEnabled {
 		after := readNIC(iface)
 		if len(after) > 0 && a.cfg.MQTT.broker != "" {
 			a.netMu.Lock()
@@ -147,14 +148,14 @@ func (a *App) maybeBurst(ctx context.Context, samples []Sample) []Sample {
 			extra = append(extra, *delta)
 		}
 	}
-	if a.shouldTrace(samples, extra) {
+	if settings.TracerouteEnabled && shouldTrace(samples, extra) {
 		extra = append(extra, a.maybeTrace(burstCtx)...)
 	}
 	return extra
 }
 
 func (a *App) runPingBursts(ctx context.Context) []Sample {
-	targets := a.pingTargets()
+	targets := a.pingTargets(a.measurements(ctx))
 	if len(targets) == 0 {
 		return nil
 	}
@@ -176,10 +177,7 @@ func (a *App) runPingBursts(ctx context.Context) []Sample {
 	return out
 }
 
-func (a *App) shouldTrace(probes, extra []Sample) bool {
-	if !a.cfg.TracerouteEnabled {
-		return false
-	}
+func shouldTrace(probes, extra []Sample) bool {
 	badTCP := 0
 	for _, s := range probes {
 		if s.ProbeType == "tcp" && s.Severity != Info {
@@ -197,11 +195,12 @@ func (a *App) shouldTrace(probes, extra []Sample) bool {
 
 func (a *App) forceDiag(ctx context.Context) []Sample {
 	var extra []Sample
-	if a.cfg.PingEnabled && a.burst != nil && a.burst.force() {
+	settings := a.measurements(ctx)
+	if settings.PingEnabled && a.burst != nil && a.burst.force() {
 		extra = append(extra, a.runPingOrdered(ctx)...)
 		a.burst.release()
 	}
-	if ctx.Err() == nil && a.cfg.TracerouteEnabled {
+	if ctx.Err() == nil && settings.TracerouteEnabled {
 		extra = append(extra, a.forceTrace(ctx)...)
 	}
 	return extra
@@ -213,7 +212,7 @@ func (a *App) runPingOrdered(ctx context.Context) []Sample {
 		ping = execPing
 	}
 	var out []Sample
-	for _, t := range a.pingTargets() {
+	for _, t := range a.pingTargets(a.measurements(ctx)) {
 		if ctx.Err() != nil {
 			break
 		}
