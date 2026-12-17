@@ -50,23 +50,49 @@ At startup, Stormwarden ends an interrupted window without recording recovery if
 
 ## Configuration
 
-Set these variables in the container environment. Stock Compose forwards them from `.env`. The settings page shows collector health under **Collection → Probe settings → Network evidence**. Skipped work, deadline misses and evictions describe the monitor, not internet health.
+Use **Settings → Collection → Network diagnostics** for collection and **Settings → Connections → MQTT telemetry** for publishing. Each form saves independently. **Collector health** shows skipped work, deadline misses and evictions. These describe the monitor, not internet health.
+
+On the first start with a new or upgraded database, Stormwarden imports the following preferences from the container environment. Stock Compose forwards existing `.env` values. Missing values use the defaults below. Once saved in SQLite, these preferences take precedence over later environment changes, including after a restart or **Clear recorded data**.
+
+### Standard settings
+
+| Topic | Control | Initial variable | Default | Effect |
+| --- | --- | --- | --- | --- |
+| Packet loss and routing | ICMP ping bursts | `PING_ENABLED` | `true` | Ping available targets on anomalies. Loss can contribute to incident classification. |
+| Packet loss and routing | Traceroute | `TRACEROUTE_ENABLED` | `true` | Automatic traces follow qualifying ping bursts. Manual traces can run without ping. |
+| Packet loss and routing | Discover the ISP hop | `ISP_HOP_AUTO` | `true` | Trace up to once an hour when traceroute is enabled and `ISP_HOP_ADDR` is empty. |
+| Local evidence | TCP socket evidence | `TCP_INFO_MODE` | `auto` | Read available Linux socket fields without extra traffic. Select `off` to skip inspection. |
+| Local evidence | Network interface counters | `NIC_STATS_ENABLED` | `true` | Read local interface counters around automatic ping bursts. |
+| Additional network checks | Public DNS over TCP | `PUBLIC_DNS_TCP_ENABLED` | `false` | Add one TCP DNS check per routine cycle. `PUBLIC_DNS_ADDR` must be a literal IP and port. |
+| Additional network checks | Persistent HTTP comparison | `HTTP_PAIR_ENABLED` | `false` | Add a request about every 30 seconds. The URL must have no credentials, query or fragment. |
+| Additional network checks | Extended diagnostics | `DIAG_EXTENDED_ENABLED` | `false` | Allow bounded follow-up rounds. Both DNS addresses must use literal `IP:port` or `[IPv6]:port`. |
+| MQTT telemetry | Publish TCP and WAN summaries | `MQTT_DIAGNOSTICS_ENABLED` | `false` | Publish [MQTT v1 summaries](mqtt.md#optional-diagnostics) when a broker is configured. |
+
+New probe batches use the saved preferences without a restart. A batch already underway keeps its settings. Disabling extended collection cancels active follow-ups and clears pending requests. Disabling automatic discovery or traceroute clears the discovered hop. Changing socket inspection mode retires the persistent HTTP connection. Toggling a collector does not reset its cooldown or traffic allowance.
+
+Stormwarden validates the selected checks against their targets on save and startup. Before changing an endpoint to one that is incompatible with a check, turn that check off in Settings. If startup reports an incompatible target, restore a compatible target before editing the preference.
+
+### Advanced settings
+
+Expand **Advanced settings → Evidence windows** to set the context in seconds. Each value accepts 15–300 seconds. A longer window can retain more detail but does not increase probe frequency.
+
+| Control | Initial variable | Default | Effect |
+| --- | --- | --- | --- |
+| Before a trigger | `DIAG_PRE_WINDOW` | `90s` | Request this much available history when a new window opens. |
+| After recovery | `DIAG_POST_WINDOW` | `60s` | Continue recording context after observed recovery or a point observation. |
+
+### Deployment settings
+
+Set these variables in the container environment. The UI shows the WAN source and latest available observation read-only. The source also determines which authenticated plugin can submit counters.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `TCP_INFO_MODE` | `auto` | `auto` uses available kernel fields; `off` disables socket inspection. |
-| `DIAG_PRE_WINDOW` | `90s` | Requested look-back, 15 seconds to 5 minutes. |
-| `DIAG_POST_WINDOW` | `60s` | Context after observed recovery, 15 seconds to 5 minutes. |
 | `DIAG_EVIDENCE_RETENTION` | `168h` | Auxiliary history, 1–168 hours. Age cleanup runs on startup and every five minutes. |
 | `DIAG_EVIDENCE_MAX_BYTES` | `67108864` | Auxiliary record budget, 65,536–67,108,864 bytes. Oldest records are evicted first. |
-| `DIAG_EXTENDED_ENABLED` | `false` | Allow follow-up rounds. Local and public DNS addresses must use literal `IP:port` or `[IPv6]:port`. |
 | `DIAG_EXTENDED_DURATION` | `20s` | Hard collection deadline, 1–20 seconds. |
 | `DIAG_EXTENDED_INTERVAL` | `5s` | Round interval, 5–20 seconds. |
 | `DIAG_EXTENDED_CONCURRENCY` | `2` | One or two simultaneous follow-up jobs. |
-| `PUBLIC_DNS_TCP_ENABLED` | `false` | Run public TCP DNS against `PUBLIC_DNS_ADDR` every routine cycle. Requires a literal IP and port. |
-| `HTTP_PAIR_ENABLED` | `false` | Send a persistent comparison request to `HTTP_PROBE_URL` about every 30 seconds. |
 | `WAN_COUNTER_SOURCE` | empty | Choose one configured plugin ID for counter deltas. Leave empty to disable rates. |
-| `MQTT_DIAGNOSTICS_ENABLED` | `false` | Publish optional [MQTT v1 summaries](mqtt.md#optional-diagnostics) if a broker is configured. |
 
 The ring has a 2 MiB metadata budget. The auxiliary storage budget counts encoded records plus an allowance per row, not SQLite pages, indexes, WAL or ZIP files. Raw measurements, including compact phase details, have their own 30-day retention. Closed, unlinked windows age out with raw history. Incident-linked summaries and the earliest window of a retained episode can outlive their details. Rollups cannot reconstruct individual attempts or percentiles.
 
@@ -74,11 +100,11 @@ The ring has a 2 MiB metadata budget. The auxiliary storage budget counts encode
 
 The worker allows up to four rounds, one burst at a time, with a two-minute cooldown and six starts per rolling hour. It meters up to 256 KiB per burst across socket reads and writes, including TLS records. This is not a carrier billing limit: packet headers, handshakes at the TCP layer and retransmissions cost additional bytes. Reservations survive a restart and **Clear recorded data**.
 
-For a device change or ICMP loss between routine batches, the next batch saves the available socket history even if `DIAG_POST_WINDOW` has elapsed. With extended collection enabled, the worker can start follow-up checks within 30 seconds of detection. `missed_deadline` means the next batch arrived too late. `coalesced` means another trigger was selected for the same batch.
+For a device change or ICMP loss between routine batches, the next batch saves the available socket history even if the post-window has elapsed. With extended collection enabled, the worker can start follow-up checks within 30 seconds of detection. `missed_deadline` means the next batch arrived too late. `coalesced` means another trigger was selected for the same batch.
 
 A local DNS symptom alone repeats local TCP and UDP DNS. This includes an HTTP lookup failure when HTTP uses the failing local resolver, public UDP DNS and DoH are healthy, and there is no separate TCP symptom.
 
-External rounds use up to two literal-IP TCP controls, public UDP DNS, public TCP DNS unless already scheduled, and a small HTTP request when the routine peer is known and the URL is eligible. The HTTP request uses the observed address with the original authority and skips redirects. No follow-up repeats a transfer, asset download or router action. Existing ICMP, trace and NIC controls have independent limits. Turning off `PING_ENABLED` does not disable TCP or DNS diagnostics.
+External rounds use up to two literal-IP TCP controls, public UDP DNS, public TCP DNS unless already scheduled, and a small HTTP request when the routine peer is known and the URL is eligible. The HTTP request uses the observed address with the original authority and skips redirects. No follow-up repeats a transfer, asset download or router action. Turning off **ICMP ping bursts** does not disable TCP or DNS diagnostics.
 
 An `incomplete` burst missed a round deadline. `deadline` means the overall collection budget ran out. A probe cut short by the collector has `probe_control: collection_deadline` and `network_result: unknown`. Its elapsed time cannot establish a network timeout or suggest a retransmission. A transport timeout reached before the collector deadline remains a measured failure.
 
@@ -188,4 +214,4 @@ Exports can include configured targets, IPs, cell locations, plugin labels and u
 
 Use the matching binary and bundled plugins together. The database migration is additive. Back up SQLite consistently, including any outstanding WAL data, and verify restore on a disposable copy. Historical samples do not acquire invented socket data. Existing plugin IDs, script mappings and alert keys continue to identify their original owners.
 
-The companion can upgrade independently. Before rolling the publisher back, disable the optional topics and wait for retained inventory reconciliation on the current broker and prefix. Stop new diagnostic pushes, disable extra probes and use the matching previous binary and plugins. Restoring a backup also rolls back queued notifications and action history; reconcile pending operations first.
+The companion can upgrade independently. Before rolling the publisher back, disable the optional topics and wait for retained inventory reconciliation on the current broker and prefix. Stop new diagnostic pushes, disable extra probes and use the matching previous binary and plugins. Versions without UI diagnostic preferences read the environment again, so check the old variables before restarting. Restoring a backup also rolls back queued notifications and action history; reconcile pending operations first.

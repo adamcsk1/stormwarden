@@ -94,6 +94,16 @@ button:focus-visible, .sign-in input:focus-visible { outline: 2px solid var(--ac
 .settings-group > h2 { grid-column: 1 / -1; border-bottom: 1px solid var(--line); margin: 0; padding-bottom: 8px; }
 .settings-group :is(.settings-card, .health-card) { padding: 8px 0; border: 0; border-radius: 0; background: transparent; }
 .settings-group button { justify-self: start; }
+#mqtt-connection .health-card { padding: 0; }
+#diagnostic-settings { grid-column: 1 / -1; border-top: 1px solid var(--line); padding-top: 20px; }
+#diagnostic-settings :is(h3, h4) { margin: 0; }
+#diagnostic-settings h4 { color: var(--muted); font-size: .85rem; }
+.diagnostic-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 20px 32px; }
+.diagnostic-groups fieldset { display: grid; align-content: start; gap: 6px; border: 0; padding: 0; margin: 0; min-width: 0; }
+.diagnostic-groups legend { padding: 0; margin-bottom: 12px; font-size: .9rem; font-weight: 700; }
+.diagnostic-groups label, #mqtt-settings label { color: var(--text); }
+.diagnostic-groups p { line-height: 1.45; margin-bottom: 8px; }
+#window-help { margin-top: 8px; }
 .settings-group #maintenance-actions { border-left: 2px solid var(--warn); padding-left: 14px; }
 .settings-group form[action$="/ui/clear-data"] button { color: var(--error); background: transparent; border: 1px solid currentColor; }
 .app-layout .settings-card button { max-width: 100%; }

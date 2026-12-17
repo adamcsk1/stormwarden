@@ -1961,6 +1961,10 @@ func TestWANFreshnessAfterRestart(t *testing.T) {
 				a := managedWANApp(t)
 				ctx := t.Context()
 				cfg := a.cfg
+				// managedWANApp enables MQTT summaries after the initial preferences are stored.
+				if err := cfg.diagnosticSettings.store(ctx, a.db); err != nil {
+					t.Fatal(err)
+				}
 				push := []*devicePlugin{{ID: "router", PushTokenEnv: "TELEMETRY", token: sha256.Sum256([]byte("test"))}}
 				if mode == "to_push" {
 					cfg.Plugins = push

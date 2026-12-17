@@ -150,6 +150,7 @@ export async function loadPanel(source, options = {}) {
   source.setAttribute('aria-busy', 'true');
   region.setAttribute('aria-busy', 'true');
   if (lockForm) {
+    source.querySelector('.alert.success')?.remove();
     feedback(source, '');
     feedback(region, 'Working…');
   }
@@ -254,7 +255,9 @@ document.addEventListener('click', event => {
 });
 document.addEventListener('input', event => {
   const form = event.target.closest('form');
-  if (form) form.dataset.unsaved = '';
+  if (!form || form.hasAttribute('data-unsaved')) return;
+  form.dataset.unsaved = '';
+  form.querySelector('.alert.success')?.remove();
 });
 document.addEventListener('toggle', event => {
   const panel = event.target.closest('[data-live]');

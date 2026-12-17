@@ -40,11 +40,15 @@ type connectionPair struct {
 func (p *connectionPair) close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.reset()
+	p.next = time.Time{}
+}
+
+func (p *connectionPair) reset() {
 	if p.client != nil {
 		p.client.CloseIdleConnections()
 	}
 	p.client = nil
-	p.next = time.Time{}
 	p.previous = ""
 }
 
@@ -114,7 +118,7 @@ func compareConnection(fresh, warm Sample, previous string) string {
 }
 
 func (a *App) startComparisons(ctx context.Context, now time.Time, cycle string) chan Sample {
-	c := a.cfg.Diagnostics
+	c := a.measurements(ctx).Diagnostics
 	d := &a.evidence
 	gen := a.historyGeneration.Load()
 	if c.PublicTCP {
@@ -132,7 +136,8 @@ func (a *App) startComparisons(ctx context.Context, now time.Time, cycle string)
 	}
 	p := &d.pair
 	p.mu.Lock()
-	if p.busy || now.Add(time.Second).Before(p.next) {
+	current := a.currentDiagnostics().Diagnostics
+	if !current.Pair || current.TCPOff != c.TCPOff || p.busy || now.Add(time.Second).Before(p.next) {
 		p.mu.Unlock()
 		return nil
 	}
@@ -152,13 +157,14 @@ func (a *App) startComparisons(ctx context.Context, now time.Time, cycle string)
 		s.details.Cycle = cycle
 		p.mu.Lock()
 		p.busy = false
+		failed := !s.Success || s.details.Capped || s.details.Redirects != 0
+		if failed && ctx.Err() == nil {
+			p.next = now.Add(2 * time.Minute)
+		}
 		if p.client == client {
 			p.previous = s.details.Connection
-			if !s.Success || s.details.Capped || s.details.Redirects != 0 {
-				p.next = now.Add(2 * time.Minute)
-				client.CloseIdleConnections()
-			}
-		} else {
+		}
+		if failed || p.client != client {
 			client.CloseIdleConnections()
 		}
 		p.mu.Unlock()

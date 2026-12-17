@@ -111,6 +111,10 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 
 ## Configuration
 
+Open **Settings → Collection → Network diagnostics** to choose which checks run. Standard settings cover packet loss and routing, local evidence and additional network checks. Expand **Advanced settings** to adjust how much context to keep before a trigger and after recovery (90 and 60 seconds by default). Under **Settings → Connections → MQTT telemetry**, choose whether to publish TCP and WAN summaries.
+
+On the first start after installation or upgrade, Stormwarden imports [these 11 preferences](docs/network-diagnostics.md#configuration) from the container environment into SQLite. Keep your existing `.env` and data volume for the upgrade. After import, use the UI: changes take effect without restarting and survive **Clear recorded data**. Probe targets, credentials, the trusted WAN source and resource limits remain deployment settings.
+
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `APP_PASSWORD` | required | UI password |
@@ -129,25 +133,16 @@ docker compose exec stormwarden stormwarden annotate "Disabled Omada IDS/IPS"
 | `ASSET_PROBES` | YouTube + Cloudflare test | Initial asset targets |
 | `TCP_CONTROLS` | CF/Google/Quad9 `:443` | Independent TCP-to-IP controls `name\|host:port;...` |
 | `GATEWAY_ADDR` | auto | LAN router IP. Set this if discovery is wrong. |
-| `ISP_HOP_ADDR` | auto | ISP first hop. Empty + `ISP_HOP_AUTO=true` discovers it. |
-| `ISP_HOP_AUTO` | `true` | Traceroute hop after the LAN gateway, cached hourly |
-| `PING_ENABLED` | `true` | Anomaly ICMP bursts |
+| `ISP_HOP_ADDR` | empty | A fixed ISP first hop overrides automatic discovery. |
 | `PING_PIHOLE_ADDR` | host of `LOCAL_DNS_ADDR` | Local resolver ICMP target |
 | `PING_INTERNET_ADDR` | `1.1.1.1` | Public ICMP target |
 | `DIAG_BURST_COUNT` | `10` | Pings per burst target |
 | `DIAG_BURST_INTERVAL_MS` | `150` | Spacing between burst pings |
 | `DIAG_BURST_COOLDOWN` | `2m` | Minimum time between bursts |
 | `DIAG_BURST_TIMEOUT` | `8s` | Time budget for the existing ICMP/trace collection |
-| `TCP_INFO_MODE` | `auto` | Read supported Linux probe sockets; use `off` to disable |
-| `PUBLIC_DNS_TCP_ENABLED` | `false` | Schedule a TCP check against `PUBLIC_DNS_ADDR` every routine cycle |
-| `HTTP_PAIR_ENABLED` | `false` | Compare the normal fresh request with a persistent request every 30 seconds |
 | `WAN_COUNTER_SOURCE` | empty | Plugin ID for passive WAN rates, e.g. `teltonika` |
-| `MQTT_DIAGNOSTICS_ENABLED` | `false` | Advertise the TCP batch and configured WAN summaries over [MQTT v1](docs/mqtt.md) |
-| `DIAG_EXTENDED_ENABLED` | `false` | Run bounded follow-up probes. See [limits, intervals and retention](docs/network-diagnostics.md#configuration) |
-| `TRACEROUTE_ENABLED` | `true` | Incident-only traceroute |
 | `TRACEROUTE_MAX_HOPS` | `15` | Traceroute cap |
 | `TRACEROUTE_COOLDOWN` | `10m` | Minimum time between traces |
-| `NIC_STATS_ENABLED` | `true` | Optional `/sys/class/net` error deltas |
 | `APP_TIMEZONE` | `Europe/Budapest` | Display timezone |
 | `APP_COOKIE_SECURE` | `false` | Require HTTPS session cookies |
 | `DATA_PATH` | `/data/stormwarden.db` | SQLite location in image |
@@ -454,7 +449,7 @@ Stock Compose publishes the UI and adds `NET_RAW` for ICMP. Probes follow system
 
 ## ISP-hop discovery
 
-When `ISP_HOP_ADDR` is empty and `ISP_HOP_AUTO=true`, Stormwarden traceroutes the public ICMP target, skips the LAN gateway hop, and caches the next responding hop. Intermediate `*` hops are ignored. Override with `ISP_HOP_ADDR` if discovery picks the wrong router.
+When `ISP_HOP_ADDR` is empty and both **Discover the ISP hop** and **Traceroute** are enabled, Stormwarden traceroutes the public ICMP target up to once an hour, skips the LAN gateway hop, and caches the next responding hop. Intermediate `*` hops are ignored. Override with `ISP_HOP_ADDR` if discovery picks the wrong router.
 
 ## Interpretation limits
 

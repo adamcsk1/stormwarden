@@ -293,21 +293,15 @@ func TestMQTTBroker(t *testing.T) {
 	if string(first.Payload()) != string(second.Payload()) {
 		t.Fatal("event identity changed on retry")
 	}
-	stop()
-	<-ended
-	await(ch, "availability", "offline")
-	// Reconcile the same destination after disabling optional telemetry.
-	a.cfg.Diagnostics.MQTT, a.cfg.Diagnostics.PublicTCP = false, false
-	publisher := reader()
-	defer publisher.Disconnect(0)
+	// Reconcile the running publisher after independent Settings saves.
+	save := saveDiagnostics(t, a)
+	save("section=mqtt")
+	save(networkForm)
 	removed := make(map[string]bool)
 	for _, topic := range []string{"state/diagnostics/tcp", "state/plugins/router/wan", "state/probes/dns/public-tcp"} {
 		removed[c.prefix+"/"+topic] = true
 	}
-	if err := a.syncMQTT(t.Context(), publisher, c.destination(), map[string][]byte{}, &mqttWindow{}); err != nil {
-		t.Fatal(err)
-	}
-	timer := time.NewTimer(5 * time.Second)
+	timer := time.NewTimer(15 * time.Second)
 	defer timer.Stop()
 	for len(removed) != 0 {
 		select {
@@ -319,10 +313,14 @@ func TestMQTTBroker(t *testing.T) {
 			t.Fatalf("missing retained tombstones: %v", removed)
 		}
 	}
+	await(ch, "inventory", "state/network")
 	inventory := await(subscribe(fresh, "inventory"), "inventory", "state/network")
 	for _, topic := range []string{"state/diagnostics/tcp", "state/plugins/router/wan", "state/probes/dns/public-tcp"} {
 		if strings.Contains(string(inventory.Payload()), topic) {
 			t.Fatalf("removed topic still advertised: %s", topic)
 		}
 	}
+	stop()
+	<-ended
+	await(ch, "availability", "offline")
 }

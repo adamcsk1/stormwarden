@@ -4,7 +4,10 @@
   <h2 id="connections-title">Connections</h2>
   {{range .PluginHealth}}{{template "plugin-health.html" .}}{{end}}
   {{template "smtp-health.html" .SMTPHealth}}
-  {{template "mqtt-health.html" .MQTTHealth}}
+  <div id="mqtt-connection" class="settings-card">
+    {{template "mqtt-health.html" .MQTTHealth}}
+    {{template "mqtt-settings.html" .DiagnosticSettings}}
+  </div>
   {{if .Mail.Digest}}{{template "digest-settings.html" .}}{{end}}
 
   {{if .Net}}
@@ -18,6 +21,7 @@
   <h2 id="collection-title">Collection</h2>
   {{template "probe-settings.html" .}}
   {{template "network-changes.html" .}}
+  {{template "diagnostic-settings.html" .DiagnosticSettings}}
   </section>
   <section class="settings-group" aria-labelledby="operations-title">
   <h2 id="operations-title">Recovery and maintenance</h2>
@@ -69,10 +73,77 @@
       <small class="muted">Name|URL runs every 30s. Name|cache-bust|URL adds a random query every 5m. Downloads stop after 512 KiB.</small>
       <button class="primary" type="submit">Save settings</button>
     </form>
-    <details><summary>Network evidence</summary>
-      <p>{{.EvidenceHealth}}</p>
-      {{with .Diagnostics}}<p>Socket evidence: {{if .TCPOff}}disabled{{else}}automatic{{end}} · public TCP DNS: {{if .PublicTCP}}scheduled{{else}}not scheduled{{end}} · persistent comparison: {{if .Pair}}30 s{{else}}disabled{{end}} · extended bursts: {{if .Extended}}enabled{{else}}disabled{{end}}</p>{{end}}
-    </details>
+  </section>
+{{end}}
+
+{{define "mqtt-settings.html"}}
+  <div id="mqtt-settings">
+    <form method="post" action="{{base}}/ui/settings/diagnostics" data-region="#mqtt-settings" data-replace>
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="section" value="mqtt">
+      <label class="checkbox-label"><input type="checkbox" name="mqtt_diagnostics_enabled" aria-describedby="mqtt-diagnostics-help" {{if .Settings.Diagnostics.MQTT}}checked{{end}}> Publish TCP and WAN summaries</label>
+      <p id="mqtt-diagnostics-help">A configured broker receives the latest TCP batch and any configured WAN rates. This adds no probes. Scheduled public DNS over TCP is published separately.</p>
+      <button class="primary" type="submit">Save MQTT preferences</button>
+      {{if .Saved}}<p class="alert success" role="status">MQTT preferences saved.</p>{{end}}
+    </form>
+  </div>
+{{end}}
+
+{{define "diagnostic-settings.html"}}
+  <section id="diagnostic-settings" class="settings-card" aria-labelledby="diagnostic-heading">
+    <h3 id="diagnostic-heading">Network diagnostics</h3>
+    <form method="post" action="{{base}}/ui/settings/diagnostics" data-region="#diagnostic-settings" data-replace>
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="section" value="network">
+      <h4>Standard settings</h4>
+      {{with .Settings}}
+      <div class="diagnostic-groups">
+        <fieldset>
+          <legend>Packet loss and routing</legend>
+          <label class="checkbox-label"><input type="checkbox" name="ping_enabled" aria-describedby="ping-help" {{if .PingEnabled}}checked{{end}}> ICMP ping bursts</label>
+          <p id="ping-help">Ping available targets when a probe detects a problem. Measured loss can help classify incidents.</p>
+          <label class="checkbox-label"><input type="checkbox" name="traceroute_enabled" aria-describedby="trace-help" {{if .TracerouteEnabled}}checked{{end}}> Traceroute</label>
+          <p id="trace-help">Trace the path after a burst shows upstream loss or multiple TCP problems. Manual traces also work without ping.</p>
+          <label class="checkbox-label"><input type="checkbox" name="isp_hop_auto" aria-describedby="isp-hop-help" {{if .ISPHopAuto}}checked{{end}}> Discover the ISP hop</label>
+          <p id="isp-hop-help">{{if $.FixedHop}}The fixed ISP_HOP_ADDR takes precedence.{{else}}Use traceroute up to once an hour to find the first responding hop beyond the gateway.{{end}}</p>
+        </fieldset>
+        <fieldset>
+          <legend>Local evidence</legend>
+          <label>TCP socket evidence
+            <select name="tcp_info_mode" aria-describedby="tcp-info-help">
+              <option value="auto" {{if not .Diagnostics.TCPOff}}selected{{end}}>Automatic</option>
+              <option value="off" {{if .Diagnostics.TCPOff}}selected{{end}}>Off</option>
+            </select>
+          </label>
+          <p id="tcp-info-help">Read TCP_INFO from existing probe sockets on supported Linux systems. No extra traffic.</p>
+          <label class="checkbox-label"><input type="checkbox" name="nic_stats_enabled" aria-describedby="nic-help" {{if .NICStatsEnabled}}checked{{end}}> Network interface counters</label>
+          <p id="nic-help">Compare local errors and drops before and after automatic ping bursts. Requires ping and a supported interface.</p>
+          <p>WAN counter source: {{if $.WANSource}}{{$.WANSource}} · {{$.WAN}}{{with $.WANTime}} · {{localTime .}}{{end}}{{if $.WANStale}} · stale{{end}}{{else}}not configured{{end}}. Set by WAN_COUNTER_SOURCE.</p>
+        </fieldset>
+        {{with .Diagnostics}}
+        <fieldset>
+          <legend>Additional network checks</legend>
+          <label class="checkbox-label"><input type="checkbox" name="public_dns_tcp_enabled" aria-describedby="public-tcp-help" {{if .PublicTCP}}checked{{end}}> Public DNS over TCP</label>
+          <p id="public-tcp-help">Add one TCP query every 15 seconds to compare with public UDP DNS. Requires a public DNS IP and port.</p>
+          <label class="checkbox-label"><input type="checkbox" name="http_pair_enabled" aria-describedby="http-pair-help" {{if .Pair}}checked{{end}}> Persistent HTTP comparison</label>
+          <p id="http-pair-help">Add a request about every 30 seconds to compare a reused connection with a fresh one. The probe URL must have no credentials, query or fragment.</p>
+          <label class="checkbox-label"><input type="checkbox" name="diag_extended_enabled" aria-describedby="extended-help" {{if .Extended}}checked{{end}}> Extended diagnostics</label>
+          <p id="extended-help">Run follow-up checks for up to 20 seconds after a trigger, at most six times per hour. Requires local and public DNS IPs and ports. Works without ping.</p>
+        </fieldset>
+      </div>
+      <details>
+        <summary>Advanced settings · Evidence windows</summary>
+        <div class="diagnostic-groups">
+          <label>Before a trigger (seconds)<input type="number" name="diag_pre_window" min="15" max="300" step="any" value="{{.Pre.Seconds}}" aria-describedby="window-help" required></label>
+          <label>After recovery (seconds)<input type="number" name="diag_post_window" min="15" max="300" step="any" value="{{.Post.Seconds}}" aria-describedby="window-help" required></label>
+        </div>
+        <p id="window-help">Choose 15–300 seconds of context on each side. Defaults: 90 seconds before, 60 after. Longer windows can retain more evidence without adding probes.</p>
+      </details>
+      {{end}}{{end}}
+      <button class="primary" type="submit">Save diagnostics</button>
+      {{if .Saved}}<p class="alert success" role="status">Network diagnostics saved.</p>{{end}}
+    </form>
+    <details><summary>Collector health</summary><p>{{.EvidenceHealth}}</p></details>
   </section>
 {{end}}
 

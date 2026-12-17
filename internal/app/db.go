@@ -556,7 +556,7 @@ func setting(ctx context.Context, db *sql.DB, key string) (string, error) {
 	return value, err
 }
 
-func setSetting(ctx context.Context, db *sql.DB, key, value string) error {
+func setSetting(ctx context.Context, db sampleWriter, key, value string) error {
 	_, err := db.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
 	return err
 }

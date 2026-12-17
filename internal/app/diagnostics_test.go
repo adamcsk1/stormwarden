@@ -1776,6 +1776,9 @@ func TestDiagnosticPointCaptureAtExpiry(t *testing.T) {
 			ctx := t.Context()
 			a.cfg.Diagnostics.Pre, a.cfg.Diagnostics.Post = 15*time.Second, 15*time.Second
 			a.cfg.Diagnostics.Extended = tc.name != "passive"
+			if err := a.cfg.diagnosticSettings.store(ctx, a.db); err != nil {
+				t.Fatal(err)
+			}
 			// Occupy the worker to observe admission without starting any probes.
 			if !a.evidence.burst.try() {
 				t.Fatal("could not reserve worker")
@@ -1830,6 +1833,9 @@ func TestDiagnosticBurstRoundDeadline(t *testing.T) {
 	if err := a.db.QueryRow(`SELECT collection FROM diagnostic_windows WHERE id=?`, b[0].windowID).Scan(&state); err != nil || state != "incomplete" {
 		t.Fatal("missed rounds reported as complete", state, err)
 	}
+	if a.evidence.deadlines.Load() == 0 {
+		t.Fatal("timed-out rounds did not count toward missed deadlines")
+	}
 	var count, failed int
 	if err := a.db.QueryRow(`SELECT count(*),sum(json_extract(record,'$.network_result')!='unknown' OR json_extract(record,'$.probe_control')!='collection_deadline'
 		OR COALESCE(json_extract(record,'$.connect_evidence'),'unavailable')!='unavailable') FROM diagnostic_observations WHERE kind='burst'`).Scan(&count, &failed); err != nil || count == 0 || failed != 0 {
@@ -1849,6 +1855,7 @@ func TestDiagnosticBurstRoundDeadline(t *testing.T) {
 }
 
 func TestDiagnosticBudgetAndConfig(t *testing.T) {
+	t.Setenv("APP_PASSWORD", "correct-password")
 	for key, value := range map[string]string{
 		"DIAG_PRE_WINDOW": "310s", "DIAG_POST_WINDOW": "0", "DIAG_EXTENDED_INTERVAL": "4s",
 		"DIAG_EXTENDED_CONCURRENCY": "3", "DIAG_EXTENDED_DURATION": "21s",
@@ -1857,7 +1864,7 @@ func TestDiagnosticBudgetAndConfig(t *testing.T) {
 	} {
 		t.Run(key, func(t *testing.T) {
 			t.Setenv(key, value)
-			if _, err := loadDiagnosticConfig(nil); err == nil || !strings.Contains(err.Error(), key) {
+			if _, err := diagnosticAppFromEnv(t, t.TempDir()); err == nil || !strings.Contains(err.Error(), key) {
 				t.Fatalf("expected %s validation, got %v", key, err)
 			}
 		})

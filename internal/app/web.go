@@ -140,6 +140,7 @@ func (a *App) routes() http.Handler {
 	mux.Handle("GET /ui/settings", a.requireAuth(http.HandlerFunc(a.settingsFragment)))
 	mux.Handle("GET /ui/connections/{card}", a.requireAuth(http.HandlerFunc(a.connectionCard)))
 	mux.Handle("POST /ui/settings", a.requireAuth(http.HandlerFunc(a.saveSettings)))
+	mux.Handle("POST /ui/settings/diagnostics", a.requireAuth(http.HandlerFunc(a.saveDiagnosticSettings)))
 	mux.Handle("POST /ui/settings/digests", a.requireAuth(http.HandlerFunc(a.saveDigestSettings)))
 	mux.Handle("POST /ui/modem-recovery", a.requireAuth(http.HandlerFunc(a.saveModemRecovery)))
 	mux.Handle("GET /ui/modem-recovery", a.requireAuth(http.HandlerFunc(a.modemRecoveryFragment)))
@@ -421,7 +422,7 @@ func (a *App) dnsPathsFragment(w http.ResponseWriter, r *http.Request) {
 		}
 		paths = append(paths, dnsPathView{Label: definition.label, Sample: sample, Stale: sample != nil && time.Since(sample.CreatedAt) > 45*time.Second})
 	}
-	if a.cfg.Diagnostics.PublicTCP {
+	if a.currentDiagnostics().Diagnostics.PublicTCP {
 		s, err := a.publicTCP(r.Context())
 		if err != nil {
 			http.Error(w, "DNS control unavailable", http.StatusInternalServerError)
@@ -654,6 +655,11 @@ func (a *App) renderTimeline(w http.ResponseWriter, r *http.Request, view incide
 }
 
 func (a *App) layersFragment(w http.ResponseWriter, r *http.Request) {
+	settings := a.currentDiagnostics()
+	a.netMu.RLock()
+	info := a.netInfo
+	a.netMu.RUnlock()
+	hasISPHop := a.cfg.ISPHopAddr != "" || settings.discoverHop() && info.ISPHop != ""
 	type layer struct {
 		Label  string
 		Sample *Sample
@@ -667,6 +673,9 @@ func (a *App) layersFragment(w http.ResponseWriter, r *http.Request) {
 	}
 	layers := make([]layer, 0, len(defs)+6)
 	for _, def := range defs {
+		if !settings.PingEnabled || def.target == "icmp:isp_hop" && !hasISPHop {
+			continue
+		}
 		sample, err := latestSampleByTarget(r.Context(), a.db, "icmp-burst", def.target)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -689,7 +698,7 @@ func (a *App) layersFragment(w http.ResponseWriter, r *http.Request) {
 		}
 		layers = append(layers, layer{Label: "TCP " + control.Name, Sample: sample, Stale: sample != nil && time.Since(sample.CreatedAt) > 45*time.Second})
 	}
-	if a.cfg.Diagnostics.Pair {
+	if settings.Diagnostics.Pair {
 		var raw string
 		var m measuredSample
 		if a.db.QueryRowContext(r.Context(), `SELECT record FROM diagnostic_observations WHERE kind='pair' AND source='http' ORDER BY created_at DESC,id DESC LIMIT 1`).Scan(&raw) == nil && json.Unmarshal([]byte(raw), &m) == nil {
@@ -700,18 +709,19 @@ func (a *App) layersFragment(w http.ResponseWriter, r *http.Request) {
 			layers = append(layers, layer{Label: "Persistent HTTP (diagnostic)", Sample: &m.Sample, Stale: time.Since(m.CreatedAt) > time.Minute})
 		}
 	}
-	a.netMu.RLock()
-	info := a.netInfo
-	a.netMu.RUnlock()
 	view := map[string]any{"Layers": layers, "Net": info}
+	a.addWANView(r.Context(), view)
+	a.render(w, "layers.html", view)
+}
+
+func (a *App) addWANView(ctx context.Context, view map[string]any) {
 	if source := a.cfg.Diagnostics.WANSource; source != "" {
 		view["WANSource"] = source
 		view["WAN"] = "No WAN observation available"
-		if detail, at, err := latestWANDetail(r.Context(), a.db, source); err == nil {
+		if detail, at, err := latestWANDetail(ctx, a.db, source); err == nil {
 			view["WAN"], view["WANTime"], view["WANStale"] = detail.summary(), at, time.Since(at) > a.wanFreshness(source, detail)
 		}
 	}
-	a.render(w, "layers.html", view)
 }
 
 func radioText(v *float64, unit string, prec int) string {
@@ -951,7 +961,11 @@ func (a *App) renderSettings(w http.ResponseWriter, r *http.Request, templateNam
 			return
 		}
 	}
-	a.render(w, templateName, map[string]any{"Intervals": periods, "EvidenceHealth": a.evidenceHealth(), "Diagnostics": a.cfg.Diagnostics, "Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Mail": mail, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "MQTTHealth": a.mqttHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes})
+	view := map[string]any{"Intervals": periods, "Failover": a.failoverView(r.Context()), "Profile": profile, "AssetTargets": assetTargets, "CSRF": s.CSRF, "Mail": mail, "Saved": r.URL.Query().Get("saved") != "", "Cleared": r.URL.Query().Get("cleared") != "", "PluginHealth": cards, "SMTPHealth": a.smtpHealthView(s.CSRF), "MQTTHealth": a.mqttHealthView(s.CSRF), "Recovery": a.modemRecoveryView(r.Context()), "Net": info, "Annotations": notes}
+	if templateName == "settings.html" {
+		view["DiagnosticSettings"] = a.diagnosticSettingsView(r.Context(), s.CSRF, false)
+	}
+	a.render(w, templateName, view)
 }
 
 type emailPreferences struct {
