@@ -489,7 +489,7 @@ The authenticated UI has four bookmarkable pages, all under `BASE_HREF`:
 
 - **Overview:** current health, active problems, reachability, and a compact radio summary.
 - **Diagnostics:** DNS paths, asset probes, full radio readings, and recent degraded measurements.
-- **History:** incident pages and timelines, A/B comparison, and downloadable reports.
+- **History:** [linked network charts](docs/network-diagnostics.md#network-history-charts), incident and evidence timelines, A/B comparison, and downloadable reports.
 - **Settings:** probe configuration, integration checks, automatic recovery, and maintenance.
 
 Live data regions refresh only while the tab is visible. Open details, focused

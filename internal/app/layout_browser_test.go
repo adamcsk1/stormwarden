@@ -32,8 +32,8 @@ func TestResponsivePagesBrowser(t *testing.T) {
 	now := time.Now()
 	a.recovery = recoveryMonitor{ModemSafe: true, CarrierKnown: true, LastCheck: now, LastModem: now, LastNetwork: now, Network: "healthy", FallbackSince: now.Add(-4 * time.Minute)}
 	for _, s := range []Sample{
-		{CreatedAt: now, ProbeType: "tcp", Target: "wan-a", Success: true, Severity: Info, ConnectMS: 10},
-		{CreatedAt: now, ProbeType: "tcp", Target: "wan-b", Success: true, Severity: Info, ConnectMS: 20},
+		{CreatedAt: now, ProbeType: "tcp", Target: "wan-a", Success: true, Severity: Info, ConnectMS: 10, details: &probeDetails{Version: 1, Cycle: "test", ConnectRetries: new(uint32(0))}},
+		{CreatedAt: now, ProbeType: "tcp", Target: "wan-b", Success: true, Severity: Info, ConnectMS: 20, details: newDetails("tcp")},
 		{CreatedAt: time.Now().Add(-2 * time.Minute), ProbeType: "aggregate", Target: "internet", Success: true, Severity: Info},
 		{CreatedAt: time.Now(), ProbeType: "http", Target: strings.Repeat("long-target-", 35), Severity: Warning},
 	} {
@@ -332,11 +332,42 @@ const layoutBrowserScript = `
           outside.focus();
           await until(() => !nextWeek.isConnected, 'Weekly chart did not render');
           assert(d.activeElement === outside, 'Chart refresh stole focus from outside its panel');
-          const details = charts.querySelector('details');
+          const details = charts.querySelector('[data-focus-key="interval-data"]').closest('details');
           details.open = true;
           assert(details.querySelectorAll('tbody tr').length === 168, 'Missing hourly chart data');
           assert(d.documentElement.scrollWidth <= d.documentElement.clientWidth + 1, 'Chart table overflows mobile page');
           details.open = false;
+          const hour = charts.querySelector('[data-focus-key="period:1h"]');
+          hour.click();
+          await until(() => !hour.isConnected, 'One-hour chart did not load');
+          const slider = charts.querySelector('input[type="range"]');
+          assert(slider.max === '239', 'One-hour inspection intervals missing');
+          const plot = charts.querySelector('.trend svg');
+          const box = plot.getBoundingClientRect();
+          plot.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, clientX: box.left + box.width / 2}));
+          const cursors = [...charts.querySelectorAll('.trend-cursor')];
+          assert(cursors.length > 2 && cursors.every(c => c.getAttribute('x1') === cursors[0].getAttribute('x1')) &&
+            Math.abs(Number(cursors[0].getAttribute('x1')) - 500) < 6, 'Chart cursors not synchronized');
+          const middle = slider.value;
+          plot.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, pointerType: 'touch', clientX: box.left + 1}));
+          assert(slider.value === middle, 'Touch scrolling changed the inspected interval');
+          plot.dispatchEvent(new PointerEvent('click', {bubbles: true, pointerType: 'touch', clientX: box.left + 1}));
+          plot.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, clientX: box.right - 1}));
+          assert(slider.value === '0' && charts.querySelector('[data-pin]').ariaPressed === 'true', 'Tap did not pin the reading');
+          slider.focus();
+          const reading = [...charts.querySelectorAll('tbody tr')].find(row => row.textContent.includes('20.00 @'));
+          assert(reading, 'Second target missing from one-hour table');
+          slider.value = reading.sectionRowIndex;
+          slider.dispatchEvent(new Event('input', {bubbles: true}));
+          assert(slider.getAttribute('aria-valuetext') === reading.querySelector('th').textContent &&
+            [...charts.querySelectorAll('[data-column]')].some(b => b.textContent.includes('20.00 @')), 'Chart inspection did not read raw values');
+          const marker = [...charts.querySelectorAll('[data-marker]')].at(-1);
+          marker.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+          await until(() => charts.querySelector('#chart-detail .trend') && charts.querySelector('#chart-detail .timeline'), 'Incident marker did not open its timeline');
+          assert(d.activeElement === charts.querySelector('#chart-detail h3'), 'Timeline heading did not receive focus');
+          assert(d.documentElement.scrollWidth <= d.documentElement.clientWidth + 1, 'Timeline overflowed the mobile page');
+          charts.querySelector('[data-chart-back]').click();
+          assert(d.activeElement === charts.querySelector('[data-open-marker][aria-current]'), 'Did not return to selected incident');
         }
         assert(d.documentElement.scrollWidth <= d.documentElement.clientWidth + 1, 'Horizontal page overflow: ' + path + ' at ' + width);
         for (const button of d.querySelectorAll('button')) {

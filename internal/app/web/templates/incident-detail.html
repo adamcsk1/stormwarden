@@ -1,6 +1,8 @@
 {{define "incident-detail.html"}}
+<h3 tabindex="-1" data-focus-key="timeline-page">{{if .WindowID}}Evidence window #{{.WindowID}}{{else}}Incident #{{.ID}}{{end}}</h3>
+{{with .Chart}}{{template "trends" .}}{{end}}
 {{range .Boundaries}}<p>{{.}}</p>{{end}}
-<pre class="timeline" tabindex="-1" data-focus-key="timeline-page">{{range .Timeline}}{{.}}
+<pre class="timeline" tabindex="-1">{{range .Timeline}}{{.}}
 {{end}}</pre>
 {{if or .HasNext .HasPrevious}}<nav class="pagination" aria-label="Timeline pages">
 {{$path := printf "incidents/%d" .ID}}{{if .WindowID}}{{$path = printf "windows/%d" .WindowID}}{{end}}

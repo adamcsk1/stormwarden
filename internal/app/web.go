@@ -505,6 +505,7 @@ type incidentView struct {
 	Events                 string
 	Timeline               []string
 	Boundaries             []string
+	Chart                  *chartView
 	PreviousPage, NextPage int
 	HasPrevious, HasNext   bool
 }
