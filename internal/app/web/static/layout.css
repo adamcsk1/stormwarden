@@ -192,6 +192,7 @@ form[aria-busy="true"] > .sim-request-status { display: inline; }
 @media (max-width: 520px) {
   .app-layout main { padding-inline: 12px; }
   .page-heading { gap: 0 6px; }
+  #pause-view { flex: 1 1 min-content; max-width: max-content; overflow-wrap: normal; }
   .app-layout .summary-stats { gap: 10px; }
   .app-layout .summary-stats strong { font-size: 1.25rem; }
   .app-layout .summary-stats span { font-size: .7rem; }
