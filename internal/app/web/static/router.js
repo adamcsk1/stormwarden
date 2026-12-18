@@ -40,6 +40,12 @@ function restoreScroll(page, position, signal) {
 }
 
 async function navigate(url, push, position) {
+  // Signing back in elsewhere also changes the session bound to the dashboard shell.
+  if (document.querySelector('#session-expiry a')) {
+    if (push) location.assign(url);
+    else location.reload();
+    return;
+  }
   navigation?.abort();
   const controller = new AbortController();
   navigation = controller;
@@ -74,10 +80,12 @@ async function navigate(url, push, position) {
     markCurrent(url);
     mountPanels(page);
     document.dispatchEvent(new Event('page-ready'));
-    page.tabIndex = -1;
-    page.focus({preventScroll: true});
+    const fragment = url.hash && document.getElementById(decodeURIComponent(url.hash.slice(1)));
+    const target = fragment ? fragment.querySelector('h2') || fragment : page.querySelector('h1') || page;
+    target.tabIndex = -1;
+    target.focus({preventScroll: true});
     if (position) restoreScroll(page, position, controller.signal);
-    else (document.getElementById(decodeURIComponent(url.hash.slice(1))) || page).scrollIntoView();
+    else (fragment ? target : page).scrollIntoView();
   } catch {
     if (controller.signal.aborted) return;
     loading.className = 'alert error';

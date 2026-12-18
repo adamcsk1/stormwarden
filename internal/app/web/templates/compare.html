@@ -1,10 +1,16 @@
-{{define "compare.html"}}<div class="compare" data-compare-range="{{.Range}}"><nav class="pagination" aria-label="Comparison period"><button data-source="{{base}}/ui/compare?range=24h" data-region="#compare-panel" aria-pressed="{{eq .Range "24h"}}"{{if ne .Range "24h"}} class="quiet"{{end}}>24h</button><button data-source="{{base}}/ui/compare?range=week" data-region="#compare-panel" aria-pressed="{{eq .Range "week"}}"{{if ne .Range "week"}} class="quiet"{{end}}>Week</button></nav><table class="metrics"><thead><tr><th></th><th>{{.A.Label}}</th><th>{{.B.Label}}</th></tr></thead><tbody>
-<tr><td>Incidents</td><td>{{.A.Anomalies}}</td><td>{{.B.Anomalies}}</td></tr>
-<tr><td>TCP median</td><td>{{observed .A.TCPMedian .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPMedian .B.TCPTimings 1 " ms"}}</td></tr>
-<tr><td>TCP P95</td><td>{{observed .A.TCPP95 .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPP95 .B.TCPTimings 1 " ms"}}</td></tr>
-<tr><td>TCP P99</td><td>{{observed .A.TCPP99 .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPP99 .B.TCPTimings 1 " ms"}}</td></tr>
-<tr><td>DNS fail</td><td>{{observed .A.DNSFailPct .A.DNSChecks 1 "%"}}</td><td>{{observed .B.DNSFailPct .B.DNSChecks 1 "%"}}</td></tr>
-<tr><td>HTTP failed or connect &gt;250 ms</td><td>{{observed .A.HTTPConnectFailPct .A.HTTPChecks 1 "%"}}</td><td>{{observed .B.HTTPConnectFailPct .B.HTTPChecks 1 "%"}}</td></tr>
+{{define "compare.html"}}<div class="compare" data-compare-range="{{.Range}}">
+<nav class="pagination" aria-label="Comparison period">
+  <button data-focus-key="compare:24h" data-source="{{base}}/ui/compare?range=24h" data-region="#compare-panel" aria-pressed="{{eq .Range "24h"}}"{{if ne .Range "24h"}} class="quiet"{{end}}>24h</button>
+  <button data-focus-key="compare:week" data-source="{{base}}/ui/compare?range=week" data-region="#compare-panel" aria-pressed="{{eq .Range "week"}}"{{if ne .Range "week"}} class="quiet"{{end}}>Week</button>
+</nav>
+<table class="metrics"><caption class="sr-only">A/B network comparison</caption>
+<thead><tr><th scope="col">Metric</th><th scope="col">{{.A.Label}}</th><th scope="col">{{.B.Label}}</th></tr></thead><tbody>
+<tr><th scope="row">Incidents</th><td>{{.A.Anomalies}}</td><td>{{.B.Anomalies}}</td></tr>
+<tr><th scope="row">TCP median</th><td>{{observed .A.TCPMedian .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPMedian .B.TCPTimings 1 " ms"}}</td></tr>
+<tr><th scope="row">TCP P95</th><td>{{observed .A.TCPP95 .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPP95 .B.TCPTimings 1 " ms"}}</td></tr>
+<tr><th scope="row">TCP P99</th><td>{{observed .A.TCPP99 .A.TCPTimings 1 " ms"}}</td><td>{{observed .B.TCPP99 .B.TCPTimings 1 " ms"}}</td></tr>
+<tr><th scope="row">DNS fail</th><td>{{observed .A.DNSFailPct .A.DNSChecks 1 "%"}}</td><td>{{observed .B.DNSFailPct .B.DNSChecks 1 "%"}}</td></tr>
+<tr><th scope="row">HTTP failed or connect &gt;250 ms</th><td>{{observed .A.HTTPConnectFailPct .A.HTTPChecks 1 "%"}}</td><td>{{observed .B.HTTPConnectFailPct .B.HTTPChecks 1 "%"}}</td></tr>
 </tbody></table>
 <p>TCP percentiles use successful connections with separate connect timings. Older whole-dial measurements are excluded.</p>
 <button class="quiet" data-source="{{base}}/ui/compare?range={{.Range}}&amp;evidence=1" data-region="next">Compare episodes, phases and load</button><div></div></div>{{end}}

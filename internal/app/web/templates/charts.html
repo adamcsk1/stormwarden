@@ -21,8 +21,8 @@
   <p>{{.Start}} – {{.End}} · {{.Resolution}}. {{if not .Raw}}Lines show means unless labeled otherwise. Thin spikes show peaks and radio lows. {{end}}Gaps mean no eligible readings.</p>
   {{if .Columns}}
   <div class="trend-inspect">
-    <label>Interval starting <span data-chart-time>{{index .Times .Last}}</span>
-      <input type="range" min="0" max="{{.Last}}" value="{{.Last}}" data-interval-span="{{.IntervalSpan}}" aria-label="Inspect chart interval" aria-valuetext="{{index .Times .Last}}">
+    <label>Interval starting <span data-chart-time aria-hidden="true">{{index .Times .Last}}</span>
+      <input type="range" min="0" max="{{.Last}}" value="{{.Last}}" data-interval-span="{{.IntervalSpan}}" aria-valuetext="{{index .Times .Last}}">
     </label>
     <button type="button" class="quiet" data-pin aria-pressed="false">Pin time</button>
   </div>
@@ -61,7 +61,7 @@
       <figcaption><strong>{{.Title}}</strong><span>{{f1 .Low}} – {{f1 .High}} {{.Unit}}</span></figcaption>
       <div class="trend-legend">
         {{range $i, $line := .Lines}}{{if .Count}}
-          <span class="ink-{{$i}}">{{.Name}} <b data-column="{{.Column}}">{{(index .Values $.Last).Text .Unit}}</b></span>
+          <span class="ink-{{$i}}"><svg width="48" height="10" aria-hidden="true" focusable="false"><path class="trend-line ink-{{$i}}" d="M1 5H47"/></svg> {{.Name}} <b data-column="{{.Column}}">{{(index .Values $.Last).Text .Unit}}</b></span>
         {{end}}{{end}}
       </div>
       <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true" focusable="false" data-plot>
@@ -79,9 +79,12 @@
     {{end}}
   {{end}}
   {{if .Columns}}
+  {{$context := "Network"}}{{if .Focus}}{{$context = "Timeline"}}{{else if .Radio}}{{$context = "Radio"}}{{end}}
   <details><summary data-focus-key="interval-data">Interval data</summary>
-    <div class="table-wrap"><table class="metrics">
-      <thead><tr><th scope="col">Interval start</th>{{range .Columns}}<th scope="col">{{.Name}} ({{.Unit}})</th>{{end}}</tr></thead>
+    <div class="table-wrap" role="region" aria-label="{{$context}} interval data"><table class="metrics">
+      <caption class="sr-only">{{$context}} readings by interval</caption>
+      {{/* Focus text: NVDA reads the entire scroller on focus and switches modes on a focusable th. */}}
+      <thead><tr><th scope="col"><span tabindex="0">Interval start</span></th>{{range .Columns}}<th scope="col">{{.Name}} ({{.Unit}})</th>{{end}}</tr></thead>
       <tbody>{{range $i, $at := .Times}}<tr><th scope="row">{{$at}}</th>{{range $.Columns}}<td>{{(index .Values $i).Text .Unit}}</td>{{end}}</tr>{{end}}</tbody>
     </table></div>
   </details>

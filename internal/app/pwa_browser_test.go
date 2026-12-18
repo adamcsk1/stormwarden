@@ -106,6 +106,7 @@ func TestPWABrowser(t *testing.T) {
       ['/static/panels.js', new URL('./panels.js', dashboard.querySelector('script[src*="dashboard.js"]').src)],
       ['/static/history.js', new URL('./history.js', dashboard.querySelector('link[href$="panels.js"]').href)],
       ['/static/layout.css', dashboard.querySelector('link[href*="layout.css"]').href],
+      ['/static/incidents.css', dashboard.querySelector('link[href$="/incidents.css"]').href],
       ['/static/app.css', dashboard.querySelector('link[href$="/app.css"]').href],
     ]) {
       await oldCache.put(path, new Response('old asset'));

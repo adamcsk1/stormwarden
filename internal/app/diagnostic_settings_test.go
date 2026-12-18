@@ -160,8 +160,8 @@ func TestDiagnosticSettingsValidation(t *testing.T) {
 		}
 	}
 	a.cfg.PublicDNS = "127.0.0.1:0"
-	if w := post(networkForm + "&public_dns_tcp_enabled=on"); w.Code != 400 {
-		t.Error("invalid public DNS accepted")
+	if w := post(networkForm + "&public_dns_tcp_enabled=on"); w.Code != 400 || w.Header().Get("X-Panel-Field") != "public_dns_tcp_enabled" {
+		t.Error("invalid public DNS did not identify the affected setting")
 	}
 	if _, err := a.db.Exec(`CREATE TRIGGER reject_diagnostics BEFORE UPDATE OF value ON settings WHEN OLD.key='network_diagnostics' BEGIN SELECT RAISE(ABORT,'test'); END`); err != nil {
 		t.Fatal(err)

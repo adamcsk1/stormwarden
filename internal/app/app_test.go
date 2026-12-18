@@ -753,6 +753,9 @@ func TestAnnotationValidationAndStorageFailure(t *testing.T) {
 		if w.Code != tc.status || strings.TrimSpace(w.Body.String()) != tc.message {
 			t.Errorf("got %d %q, want %d %q", w.Code, w.Body.String(), tc.status, tc.message)
 		}
+		if got := w.Header().Get("X-Panel-Field"); (got == "note") != (tc.status == http.StatusBadRequest) {
+			t.Errorf("unexpected invalid field %q for status %d", got, tc.status)
+		}
 	}
 }
 

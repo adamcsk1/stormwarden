@@ -14,7 +14,7 @@ var pwaAssets = []string{
 	"/static/app.css", "/static/brand.css", "/static/pwa.css", "/static/pwa.js",
 	"/static/layout.css", "/static/dashboard.js",
 	"/static/incidents.css", "/static/dns-paths.css", "/static/assets.css",
-	"/static/panels.js", "/static/router.js", "/static/readings.js", "/static/auth.js", "/static/sim-controls.js", "/static/history.js",
+	"/static/panels.js", "/static/forms.js", "/static/router.js", "/static/readings.js", "/static/auth.js", "/static/sim-controls.js", "/static/history.js",
 	"/static/favicon.svg", "/static/stormwarden-logo.svg",
 	"/static/icon-192.png", "/static/icon-512.png", "/static/icon-maskable-512.png", "/static/apple-touch-icon.png",
 }
@@ -36,7 +36,7 @@ var staticVersionPath = func() string {
 var dashboardAssetURLs = func() map[string]string {
 	urls := make(map[string]string)
 	for _, path := range pwaAssets {
-		if strings.HasSuffix(path, ".js") || path == "/static/layout.css" || path == "/static/app.css" {
+		if strings.HasSuffix(path, ".js") || path == "/static/layout.css" || path == "/static/app.css" || path == "/static/incidents.css" {
 			urls[path] = staticVersionPath + strings.TrimPrefix(path, "/static/")
 		}
 	}

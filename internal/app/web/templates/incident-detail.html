@@ -2,8 +2,7 @@
 <h3 tabindex="-1" data-focus-key="timeline-page">{{if .WindowID}}Evidence window #{{.WindowID}}{{else}}Incident #{{.ID}}{{end}}</h3>
 {{with .Chart}}{{template "trends" .}}{{end}}
 {{range .Boundaries}}<p>{{.}}</p>{{end}}
-<pre class="timeline" tabindex="-1">{{range .Timeline}}{{.}}
-{{end}}</pre>
+{{if .Timeline}}<ol class="timeline" aria-label="Timeline entries">{{range .Timeline}}<li>{{.}}</li>{{end}}</ol>{{end}}
 {{if or .HasNext .HasPrevious}}<nav class="pagination" aria-label="Timeline pages">
 {{$path := printf "incidents/%d" .ID}}{{if .WindowID}}{{$path = printf "windows/%d" .WindowID}}{{end}}
 {{if .HasPrevious}}<button data-focus-key="timeline-page" data-region="timeline" data-source="{{base}}/ui/{{$path}}?page={{.PreviousPage}}">Earlier samples</button>{{end}}

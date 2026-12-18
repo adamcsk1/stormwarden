@@ -89,6 +89,12 @@ func (a *App) diagnosticSettingsView(ctx context.Context, csrf string, saved boo
 	return view
 }
 
+type diagnosticFieldError struct {
+	field, message string
+}
+
+func (e diagnosticFieldError) Error() string { return e.message }
+
 func (s *diagnosticSettings) readForm(form url.Values) error {
 	c := &s.Diagnostics
 	for name, values := range form {
@@ -107,7 +113,7 @@ func (s *diagnosticSettings) readForm(form url.Values) error {
 		case "off":
 			c.TCPOff = true
 		default:
-			return errors.New("choose Automatic or Off for TCP socket evidence")
+			return diagnosticFieldError{"tcp_info_mode", "Choose Automatic or Off for TCP socket evidence."}
 		}
 		s.PingEnabled = form.Has("ping_enabled")
 		s.TracerouteEnabled = form.Has("traceroute_enabled")
@@ -120,7 +126,7 @@ func (s *diagnosticSettings) readForm(form url.Values) error {
 			seconds := form.Get(name)
 			value, err := time.ParseDuration(seconds + "s")
 			if err != nil || strings.Trim(seconds, "0123456789.") != "" {
-				return errors.New("enter evidence windows in seconds")
+				return diagnosticFieldError{name, "Enter evidence windows in seconds using decimal numbers."}
 			}
 			*dst = value
 		}
@@ -147,7 +153,11 @@ func (a *App) saveDiagnosticSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		d.settingsMu.Unlock()
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		if field, ok := err.(diagnosticFieldError); ok {
+			invalidField(w, field.field, field.message)
+		} else {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
 		return
 	}
 	if next != *old {

@@ -12,7 +12,7 @@
 
   {{if .Net}}
   <section id="network-info" class="settings-card" aria-labelledby="network-info-heading">
-    <strong id="network-info-heading">Network info</strong>
+    <h3 id="network-info-heading">Network info</h3>
     <p class="muted">Network: LAN gateway {{.Net.LANGateway}} ({{.Net.LANGatewaySource}}) · Docker gw {{.Net.DockerGateway}} · host-net {{.Net.HostNetwork}} · {{.Net.Note}}</p>
   </section>
   {{end}}
@@ -35,7 +35,7 @@
 {{define "digest-settings.html"}}
   <section id="digest-settings" class="settings-card" aria-labelledby="digest-heading">
     <h3 id="digest-heading">Email notifications</h3>
-    {{if .DigestSaved}}<p class="alert success" role="status">Email preferences saved.</p>{{end}}
+    {{if .DigestSaved}}<p class="alert success">Email preferences saved.</p>{{end}}
     <form method="post" action="{{base}}/ui/settings/digests" data-region="#digest-settings" data-replace>
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <input type="hidden" name="email_preferences" value="1">
@@ -58,8 +58,8 @@
 
 {{define "probe-settings.html"}}
   <section id="probe-settings" class="settings-card" aria-labelledby="probe-settings-heading">
-    <strong id="probe-settings-heading">Probe settings</strong>
-    {{if .Saved}}<p class="alert success" role="status">Settings updated.</p>{{end}}
+    <h3 id="probe-settings-heading">Probe settings</h3>
+    {{if .Saved}}<p class="alert success">Settings updated.</p>{{end}}
     <form method="post" action="{{base}}/ui/settings" data-region="#probe-settings" data-replace>
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <label>Traffic profile
@@ -69,8 +69,8 @@
           <option value="detailed" {{if eq .Profile "detailed"}}selected{{end}}>Detailed · ~15 GB/month</option>
         </select>
       </label>
-      <label>Asset probes · one entry per line<textarea name="asset_targets" rows="7" placeholder="YouTube thumbnail|https://i.ytimg.com/vi/VIDEO_ID/hqdefault.jpg">{{.AssetTargets}}</textarea></label>
-      <small class="muted">Name|URL runs every 30s. Name|cache-bust|URL adds a random query every 5m. Downloads stop after 512 KiB.</small>
+      <label>Asset probes · one entry per line<textarea name="asset_targets" rows="7" aria-describedby="asset-help" placeholder="YouTube thumbnail|https://i.ytimg.com/vi/VIDEO_ID/hqdefault.jpg">{{.AssetTargets}}</textarea></label>
+      <small class="muted" id="asset-help">Name|URL runs every 30s. Name|cache-bust|URL adds a random query every 5m. Downloads stop after 512 KiB.</small>
       <button class="primary" type="submit">Save settings</button>
     </form>
   </section>
@@ -84,7 +84,7 @@
       <label class="checkbox-label"><input type="checkbox" name="mqtt_diagnostics_enabled" aria-describedby="mqtt-diagnostics-help" {{if .Settings.Diagnostics.MQTT}}checked{{end}}> Publish TCP and WAN summaries</label>
       <p id="mqtt-diagnostics-help">A configured broker receives the latest TCP batch and any configured WAN rates. This adds no probes. Scheduled public DNS over TCP is published separately.</p>
       <button class="primary" type="submit">Save MQTT preferences</button>
-      {{if .Saved}}<p class="alert success" role="status">MQTT preferences saved.</p>{{end}}
+      {{if .Saved}}<p class="alert success">MQTT preferences saved.</p>{{end}}
     </form>
   </div>
 {{end}}
@@ -141,7 +141,7 @@
       </details>
       {{end}}{{end}}
       <button class="primary" type="submit">Save diagnostics</button>
-      {{if .Saved}}<p class="alert success" role="status">Network diagnostics saved.</p>{{end}}
+      {{if .Saved}}<p class="alert success">Network diagnostics saved.</p>{{end}}
     </form>
     <details><summary>Collector health</summary><p>{{.EvidenceHealth}}</p></details>
   </section>
@@ -149,15 +149,16 @@
 
 {{define "network-changes.html"}}
   <section id="network-changes" class="settings-card" aria-labelledby="network-changes-heading">
-    <strong id="network-changes-heading">Network changes</strong>
-    {{if .Saved}}<p class="alert success" role="status">Network note saved.</p>{{end}}
+    <h3 id="network-changes-heading">Network changes</h3>
+    {{if .Saved}}<p class="alert success">Network note saved.</p>{{end}}
     <form method="post" action="{{base}}/ui/annotations" data-region="#network-changes" data-replace>
       <input type="hidden" name="csrf" value="{{.CSRF}}">
-      <label>Network change note<input name="note" maxlength="500" placeholder="Disabled Omada IDS/IPS"></label>
+      <label>Network change note<input name="note" required maxlength="500" placeholder="Disabled Omada IDS/IPS"></label>
       <details><summary>Optional interval</summary>
         <label>Type<select name="kind"><option value="">Point note</option><option value="planned_change">Planned change</option><option value="experiment">Experiment</option><option value="maintenance">Maintenance</option><option value="power_loss">Power loss</option></select></label>
-        <label>Start with time zone<input name="start" placeholder="2026-01-02T10:00:00+01:00"></label>
-        <label>End with time zone<input name="end" placeholder="2026-01-02T11:00:00+01:00"></label>
+        <p id="interval-help">For intervals, enter both times with a time zone, for example 2026-01-02T10:00:00+01:00. End must be after start.</p>
+        <label>Start with time zone<input name="start" aria-describedby="interval-help" placeholder="2026-01-02T10:00:00+01:00"></label>
+        <label>End with time zone<input name="end" aria-describedby="interval-help" placeholder="2026-01-02T11:00:00+01:00"></label>
         <p>Only maintenance and power loss are excluded from routine evidence rates.</p>
       </details>
       <button type="submit">Annotate</button>
@@ -169,8 +170,8 @@
 
 {{define "maintenance-actions.html"}}
   <section id="maintenance-actions" class="settings-card" aria-labelledby="maintenance-actions-heading">
-    <strong id="maintenance-actions-heading">Maintenance</strong>
-    {{if .Cleared}}<p class="alert success" role="status">Recorded data cleared. Collection starts again on the next probe cycle.</p>{{end}}
+    <h3 id="maintenance-actions-heading">Maintenance</h3>
+    {{if .Cleared}}<p class="alert success">Recorded data cleared. Collection starts again on the next probe cycle.</p>{{end}}
     <div class="force-actions">
       <form method="post" action="{{base}}/ui/force-probes" data-region="#force-status" data-confirm="Run all probes now, ignoring timers?">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -199,7 +200,7 @@
   <section id="sim-failover" class="settings-card" aria-labelledby="sim-failover-heading">
     <h3 id="sim-failover-heading">SIM failover · {{.Router}}</h3>
     {{if .Error}}<p role="alert">{{.Error}}</p>{{else}}
-    <div id="sim-save-status" role="status">{{if .Saved}}Failover settings saved.{{end}}</div>
+    <div id="sim-save-status">{{if .Saved}}<p class="alert success">Failover settings saved.</p>{{end}}</div>
     <p>Active SIM: {{.Active}} · Automation: {{if .Policy.Paused}}paused after manual action{{else if .Policy.Enabled}}enabled{{else}}off{{end}}</p>
     {{if .Last}}<p>Last switch: {{.Last}}</p>{{end}}{{if .Next}}<p>Next main SIM trial eligible: {{.Next}}</p>{{end}}
     <form method="post" action="{{base}}/ui/sim-failover" data-region="#sim-failover" data-replace>
@@ -212,12 +213,12 @@
       <label class="checkbox-label"><input type="checkbox" name="quality" {{if .Policy.Quality}}checked{{end}}> Also switch for sustained poor quality</label>
       <small>Uses the same duration: connections to at least two public IPs fail or take 1 second or longer while internet is reachable.</small>
       <label class="checkbox-label"><input type="checkbox" name="switch_back" {{if .Policy.SwitchBack}}checked{{end}}> Automatically try the main SIM again</label>
-      <label class="sim-retry-cooldown">Retry cooldown (minutes) <input type="number" name="cooldown" value="{{.Policy.Cooldown}}" min="1" max="10080" required></label>
-      <small>A return trial briefly interrupts service. If verification fails, Stormwarden attempts to restore the secondary SIM. Automatic switches do not change the boot default.</small>
+      <label>Retry cooldown (minutes) <input type="number" name="cooldown" value="{{.Policy.Cooldown}}" min="1" max="10080" aria-describedby="retry-help" required></label>
+      <small id="retry-help">Enter 1–10080 minutes. Saved even when automatic retries are off. A return trial briefly interrupts service. If verification fails, Stormwarden attempts to restore the secondary SIM. Automatic switches do not change the boot default.</small>
       {{if .Policy.Paused}}<label class="checkbox-label"><input type="checkbox" name="resume"> Resume automatic switching</label>{{end}}
       <button type="submit" class="primary">Save failover settings</button>
     </form>{{end}}
   </section>
 {{end}}
 
-{{define "sim-save-error.html"}}<p class="alert error" role="alert">{{.}} Changes were not saved.</p>{{end}}
+{{define "sim-save-error.html"}}<p class="alert error" data-save-error>{{.}} Changes were not saved.</p>{{end}}

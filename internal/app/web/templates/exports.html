@@ -1,2 +1,26 @@
-{{define "exports.html"}}<form method="post" action="{{base}}/ui/exports" data-region="#exports-list"><input type="hidden" name="csrf" value="{{.CSRF}}"><label>Report period<select name="range"><option value="day">Last 24 hours</option><option value="week" selected>Last 7 days</option><option value="month">Last 30 days</option><option value="all">All retained history</option><option value="custom">Custom dates below</option></select></label><div class="date-grid"><label>From<input type="date" name="from"></label><label>Through<input type="date" name="to"></label></div><button type="submit">Queue report</button></form><div id="exports-list" data-live data-source="{{base}}/ui/exports?list=1" data-poll="30" data-events="refresh-view">{{template "export-list" .}}</div>{{end}}
-{{define "export-list"}}{{if .Exports}}<ul class="exports">{{range .Exports}}<li>{{if eq .Status "complete"}}<a href="{{base}}/exports/{{.ID}}/download">{{.RangeName}} report</a>{{else}}<strong>{{.RangeName}} report · {{.Status}}</strong>{{end}}<span>{{localTime .CreatedAt}} · {{.Size}}{{if .Error}} · {{.Error}}{{end}}</span><form method="post" action="{{base}}/ui/exports/{{.ID}}/delete" data-region="#exports-list" data-confirm="Delete this report?"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="quiet" type="submit">Delete</button></form></li>{{end}}</ul>{{else}}<p class="empty">No generated reports. Files expire after 7 days.</p>{{end}}{{end}}
+{{define "exports.html"}}
+<form method="post" action="{{base}}/ui/exports" data-region="#exports-list">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>Report period<select name="range"><option value="day">Last 24 hours</option><option value="week" selected>Last 7 days</option><option value="month">Last 30 days</option><option value="all">All retained history</option><option value="custom">Custom dates below</option></select></label>
+  <fieldset class="date-grid" aria-describedby="date-help">
+    <legend>Custom dates</legend>
+    <small id="date-help">Enter both dates for a custom report. Start today or earlier in the configured time zone. Through must be on or after From.</small>
+    <label>From<input type="date" name="from"></label>
+    <label>Through<input type="date" name="to"></label>
+  </fieldset>
+  <button type="submit">Queue report</button>
+</form>
+<p id="report-result" hidden></p>
+<h3 id="reports-heading" tabindex="-1">Generated reports</h3>
+<div id="exports-list" data-live data-source="{{base}}/ui/exports?list=1" data-poll="30" data-events="refresh-view" data-message="report-result" data-focus-after-delete="reports-heading">{{template "export-list" .}}</div>
+{{end}}
+{{define "export-list"}}
+{{if .Exports}}<ul class="exports">{{range .Exports}}<li>
+  {{$name := printf "%s report from %s" .RangeName (localTime .CreatedAt)}}
+  {{if eq .Status "complete"}}<a href="{{base}}/exports/{{.ID}}/download" aria-label="{{$name}}">{{.RangeName}} report</a>{{else}}<strong>{{.RangeName}} report · {{.Status}}</strong>{{end}}
+  <span>{{localTime .CreatedAt}} · {{.Size}}{{if .Error}} · {{.Error}}{{end}}</span>
+  <form method="post" action="{{base}}/ui/exports/{{.ID}}/delete" data-region="#exports-list" data-confirm="Delete this report?">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="quiet" type="submit" aria-label="Delete {{$name}}">Delete</button>
+  </form>
+</li>{{end}}</ul>{{else}}<p class="empty">No generated reports. Files expire after 7 days.</p>{{end}}
+{{end}}

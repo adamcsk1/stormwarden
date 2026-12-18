@@ -606,6 +606,7 @@ func (a *App) saveModemRecovery(w http.ResponseWriter, r *http.Request) {
 	minutes, err := strconv.Atoi(r.FormValue("cooldown_minutes"))
 	s := recoverySettings{Enabled: r.FormValue("enabled") == "on", CooldownMinutes: minutes}
 	if err != nil || !s.valid() {
+		w.Header().Set("X-Panel-Field", "cooldown_minutes")
 		a.recoverySaveError(w, r, s, "Choose a supported recovery cooldown. Changes were not saved.", http.StatusBadRequest)
 		return
 	}

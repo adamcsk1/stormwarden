@@ -266,26 +266,30 @@ func (s *diagnosticSettings) seedFromEnv() error {
 
 func (c diagnosticConfig) validate(cfg *Config) error {
 	if c.Pre < 15*time.Second || c.Pre > 5*time.Minute {
-		return errors.New("DIAG_PRE_WINDOW must be between 15 and 300 seconds")
+		return diagnosticFieldError{"diag_pre_window", "DIAG_PRE_WINDOW must be between 15 and 300 seconds"}
 	}
 	if c.Post < 15*time.Second || c.Post > 5*time.Minute {
-		return errors.New("DIAG_POST_WINDOW must be between 15 and 300 seconds")
+		return diagnosticFieldError{"diag_post_window", "DIAG_POST_WINDOW must be between 15 and 300 seconds"}
 	}
 	// Burst traffic must stay within the metered sockets, including DNS.
 	if c.Extended || c.PublicTCP {
 		if addr, err := netip.ParseAddrPort(cfg.PublicDNS); err != nil || addr.Port() == 0 {
-			return errors.New("PUBLIC_DNS_ADDR must be IP:port for diagnostic DNS")
+			field := "diag_extended_enabled"
+			if c.PublicTCP {
+				field = "public_dns_tcp_enabled"
+			}
+			return diagnosticFieldError{field, "PUBLIC_DNS_ADDR must be IP:port for diagnostic DNS"}
 		}
 	}
 	if c.Extended {
 		if addr, err := netip.ParseAddrPort(cfg.LocalDNSAddr); err != nil || addr.Port() == 0 {
-			return errors.New("LOCAL_DNS_ADDR must be IP:port for extended diagnostics")
+			return diagnosticFieldError{"diag_extended_enabled", "LOCAL_DNS_ADDR must be IP:port for extended diagnostics"}
 		}
 	}
 	if c.Pair {
 		u, err := url.Parse(cfg.HTTPURL)
 		if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
-			return errors.New("HTTP_PAIR_ENABLED requires an HTTP(S) probe URL without credentials, fragment or query")
+			return diagnosticFieldError{"http_pair_enabled", "HTTP_PAIR_ENABLED requires an HTTP(S) probe URL without credentials, fragment or query"}
 		}
 	}
 	return nil

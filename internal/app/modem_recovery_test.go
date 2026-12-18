@@ -430,7 +430,7 @@ func TestRecoveryAsyncSaveErrorsAreVisibleAndPreserveDraft(t *testing.T) {
 			w := httptest.NewRecorder()
 			a.Handler().ServeHTTP(w, r)
 			body := w.Body.String()
-			for _, text := range []string{`id="modem-recovery"`, `role="alert"`, "Changes were not saved", `name="enabled" checked`, `value="60" selected`, "Saved state: Disabled"} {
+			for _, text := range []string{`id="modem-recovery"`, `data-save-error`, "Changes were not saved", `name="enabled" checked`, `value="60" selected`, "Saved state: Disabled"} {
 				if w.Code != http.StatusOK || !strings.Contains(body, text) {
 					t.Fatalf("missing %q: status=%d body=%s", text, w.Code, body)
 				}

@@ -12,6 +12,8 @@ For example, a local TCP DNS check might connect in 3 ms, then fail with `read_l
 
 Open **History → Network history**. Hover over a plot, tap to pin a time, or move the slider with the arrow keys. All plots in that view show the same interval. Use **Pin time** to toggle pointer tracking and **Interval data** for the underlying values. Choose an incident or evidence marker on the strip or in **Browse markers** to open its chart and text timeline.
 
+Each legend shows the line pattern used for that series. The selected range and TCP target are underlined. The **Interval starting** slider announces the selected timestamp. Expand **Interval data** and press Tab to reach the scrollable table. Use the arrow keys to scroll or your screen reader's table commands to explore individual readings. Timeline entries wrap to fit the page. **Back to chart marker** returns focus to the marker you opened.
+
 | Range | Resolution |
 | --- | --- |
 | 1 hour | Individual probe and radio readings with 15-second inspection intervals |
