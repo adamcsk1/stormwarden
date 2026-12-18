@@ -2,7 +2,7 @@
 <section id="mqtt-health" class="health-card" role="status" aria-live="polite" {{if .Configured}}data-live data-replace data-poll="{{if eq .State "Connected"}}15{{else}}2{{end}}" data-source="{{base}}/ui/connections/mqtt-health"{{end}}>{{template "mqtt-health-content.html" .}}</section>
 {{end}}
 {{define "mqtt-health-content.html"}}
-<div class="health-card-heading"><strong>MQTT telemetry</strong>
+<div class="health-card-heading"><h3>MQTT telemetry</h3>
   {{if .Configured}}<span class="badge {{.Severity}}">{{.State}}</span>{{else}}<span class="badge warning">Not configured</span>{{end}}
 </div>
 {{if .Configured}}

@@ -4,7 +4,7 @@
 <div class="page-grid">
   <section class="panel full"><div class="section-title"><h2>Active problems</h2><a data-page href="{{base}}/history">Full history</a></div><div id="incidents-list" data-live data-incident-list data-source="{{base}}/ui/incidents?active=1" data-load data-poll="30" data-events="refresh-view refresh-probes"><p class="loading">Loading active problems...</p></div></section>
   <section class="panel"><div class="section-title"><h2>Reachability</h2><a data-page href="{{base}}/diagnostics">Diagnostics</a></div><p class="muted">TCP every 15 seconds. ICMP runs on anomalies.</p><div class="compact-readings" data-live data-source="{{base}}/ui/layers" data-load data-poll="15" data-events="refresh-view refresh-probes"><p class="loading">Loading layers...</p></div></section>
-  {{if .Modem}}<section class="panel"><div class="section-title"><h2>Mobile radio</h2><a data-page href="{{base}}/diagnostics#mobile-radio">Radio details</a></div>{{template "sim-panel.html" .}}<div data-live data-source="{{base}}/ui/modem?compact=1" data-load data-poll="60" data-events="refresh-view refresh-probes"><p class="loading">Loading radio...</p></div></section>{{end}}
+  {{if .Modem}}<section class="panel"><div class="section-title"><h2>Mobile radio</h2><a data-page href="{{base}}/diagnostics#mobile-radio">Radio details</a></div>{{template "sim-panel.html" .}}<div data-live data-has-essential data-source="{{base}}/ui/modem?compact=1" data-load data-poll="60" data-events="refresh-view refresh-probes"><p class="loading">Loading radio...</p></div></section>{{end}}
 </div>
 {{end}}
 

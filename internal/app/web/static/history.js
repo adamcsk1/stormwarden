@@ -7,16 +7,23 @@ const busyReport = '#history-charts[aria-busy], #compare-panel[aria-busy], #comp
 
 // History selections survive live refreshes without teaching the request layer about pages.
 document.addEventListener('panel-request', event => {
-  const {source} = event.detail;
+  const {source, options} = event.detail;
   const panel = event.target.closest('#compare-panel') ?? event.target;
   if (panel.matches(reportPanels)) {
     const active = document.querySelector(busyReport);
+    const previous = queued.get(panel);
     if (active && !event.target.hasAttribute('aria-busy')) {
       event.preventDefault();
       // Refreshes must not replace a queued selection or an in-flight evidence view.
-      if (source === panel && (panel.contains(active) || queued.has(panel))) return;
-      queued.set(panel, source);
-    } else if (source !== panel) queued.delete(panel);
+      if (source === panel && (panel.contains(active) || (previous && previous.source !== panel))) return;
+      if (source === panel && previous && !options.refresh) return;
+      previous?.deferred?.resolve();
+      if (options.refresh) event.detail.deferred = Promise.withResolvers();
+      queued.set(panel, event.detail);
+    } else if (source !== panel) {
+      previous?.deferred?.resolve();
+      queued.delete(panel);
+    }
   }
   if (!source.matches('[data-incident-list]')) return;
   if (source.querySelector('[data-history-page]:not([data-history-page="0"])')) {
@@ -30,7 +37,8 @@ document.addEventListener('panel-render', event => {
     event.target.dataset.source = url;
     // A refresh replaces the evidence button. Only replay it for the same period.
     const evidence = fragment.content.querySelector('[data-region="next"]');
-    if (evidence && queued.get(event.target)?.dataset.source === evidence.dataset.source) queued.set(event.target, evidence);
+    const next = queued.get(event.target);
+    if (evidence && next?.source.dataset.source === evidence.dataset.source) next.source = evidence;
   }
 });
 
@@ -108,7 +116,8 @@ document.addEventListener('panel-complete', event => {
       const next = queued.get(panel);
       if (next && !document.querySelector(busyReport)) {
         queued.delete(panel);
-        loadPanel(next);
+        const read = loadPanel(next.source, next.options);
+        next.deferred?.resolve(read);
       }
     }
   }

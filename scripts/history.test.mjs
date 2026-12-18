@@ -10,6 +10,28 @@ before(async t => {
   await import('../internal/app/web/static/history.js');
 });
 
+test('refresh announces a queued comparison only after its result arrives', async t => {
+  document.body.innerHTML = `<button id="refresh-view">Refresh</button><p id="action-status"></p>
+    <div id="compare-panel" data-live data-events="refresh-view" data-source="/ui/compare?range=week">Previous</div>
+    <div id="history-charts" data-initial data-load data-source="/ui/history-charts"></div>`;
+  const {loadPanel} = await import('../internal/app/web/static/panels.js');
+  const chart = Promise.withResolvers();
+  const compare = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', url => url.endsWith('/ui/history-charts') ? chart.promise : compare.promise);
+  const read = loadPanel(document.querySelector('#history-charts'));
+  document.dispatchEvent(new Event('visibilitychange'));
+  document.querySelector('#refresh-view').click();
+  chart.resolve(new Response('Chart'));
+  await read;
+  await new Promise(resolve => setImmediate(resolve));
+  const status = document.querySelector('#action-status');
+  assert.equal(status.textContent, '');
+  compare.resolve(new Response('Updated week'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(document.querySelector('#compare-panel').textContent, 'Updated week');
+  assert.equal(status.textContent, 'View refreshed.');
+});
+
 test('returning to the tab during a chart read queues one refresh of the selected comparison', async t => {
   document.body.innerHTML = `<div id="compare-panel" data-live data-events="refresh-view" data-source="/ui/compare?range=week">Previous</div>
     <div id="history-charts"><button data-source="/ui/history-charts?range=week" data-region="#history-charts">Week</button></div>`;
@@ -19,6 +41,7 @@ test('returning to the tab during a chart read queues one refresh of the selecte
     url.endsWith('/ui/compare?range=week') ? Promise.resolve(new Response('Updated')) : response.promise);
   const comparison = document.querySelector('#compare-panel');
   const read = loadPanel(document.querySelector('button'));
+  assert.equal(document.querySelectorAll('#history-charts[aria-busy], #history-charts [aria-busy]').length, 1);
   document.dispatchEvent(new Event('visibilitychange'));
   document.dispatchEvent(new Event('visibilitychange'));
   const callsWhileBusy = fetch.mock.callCount();

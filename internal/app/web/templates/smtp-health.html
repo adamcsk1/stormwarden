@@ -2,7 +2,7 @@
 <section id="smtp-health" class="health-card" role="status" aria-live="polite" {{if and .Configured (not .HasChecked)}}data-live data-replace data-poll="2" data-source="{{base}}/ui/connections/smtp-health"{{end}}>{{template "smtp-health-content.html" .}}</section>
 {{end}}
 {{define "smtp-health-content.html"}}
-<div class="health-card-heading"><strong>SMTP</strong><span class="badge {{.Severity}}">{{.State}}</span></div>
+<div class="health-card-heading"><h3>SMTP</h3><span class="badge {{.Severity}}">{{.State}}</span></div>
 <p>{{.Message}}</p>
 {{if .HasChecked}}<small class="muted">Last checked: {{localTime .CheckedAt}}</small>{{end}}
 <form method="post" action="{{base}}/ui/smtp-health" data-region="#smtp-health">

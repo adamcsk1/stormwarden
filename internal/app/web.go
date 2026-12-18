@@ -905,6 +905,11 @@ func (a *App) compareFragment(w http.ResponseWriter, r *http.Request) {
 	a.render(w, name, data)
 }
 
+func invalidField(w http.ResponseWriter, name, message string) {
+	w.Header().Set("X-Panel-Field", name)
+	http.Error(w, message, http.StatusBadRequest)
+}
+
 func (a *App) createAnnotation(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if err := r.ParseForm(); err != nil || !a.validCSRF(r) {
@@ -915,8 +920,21 @@ func (a *App) createAnnotation(w http.ResponseWriter, r *http.Request) {
 		start, e1 := time.Parse(time.RFC3339, r.FormValue("start"))
 		end, e2 := time.Parse(time.RFC3339, r.FormValue("end"))
 		note := strings.TrimSpace(r.FormValue("note"))
-		if e1 != nil || e2 != nil || !start.Before(end) || (kind != "maintenance" && kind != "power_loss" && kind != "experiment" && kind != "planned_change") || note == "" || len([]rune(note)) > 500 {
-			http.Error(w, "Provide a note and an ordered RFC3339 interval with time zone.", http.StatusBadRequest)
+		switch {
+		case note == "" || len([]rune(note)) > 500:
+			invalidField(w, "note", "Enter a network change note of 1 to 500 characters.")
+			return
+		case kind != "maintenance" && kind != "power_loss" && kind != "experiment" && kind != "planned_change":
+			invalidField(w, "kind", "Choose a network change type.")
+			return
+		case e1 != nil:
+			invalidField(w, "start", "Enter a start time with a time zone, for example 2026-01-02T10:00:00+01:00.")
+			return
+		case e2 != nil:
+			invalidField(w, "end", "Enter an end time with a time zone, for example 2026-01-02T11:00:00+01:00.")
+			return
+		case !start.Before(end):
+			invalidField(w, "end", "Choose an end time after the start time.")
 			return
 		}
 		if _, err := a.db.ExecContext(r.Context(), `INSERT INTO diagnostic_intervals(start_at,end_at,kind,label) VALUES(?,?,?,?)`, dbTime(start), dbTime(end), kind, note); err != nil {
@@ -925,7 +943,7 @@ func (a *App) createAnnotation(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if err := insertAnnotation(r.Context(), a.db, r.FormValue("note")); err != nil {
 		if errors.Is(err, errAnnotationRequired) || errors.Is(err, errAnnotationTooLong) {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			invalidField(w, "note", err.Error())
 		} else {
 			a.logger.Error("save network annotation", "error", err)
 			http.Error(w, "could not save network note", http.StatusInternalServerError)
@@ -1025,7 +1043,7 @@ func (a *App) saveDigestSettings(w http.ResponseWriter, r *http.Request) {
 	switch mode {
 	case "off", "weekly", "monthly", "both":
 	default:
-		http.Error(w, "invalid digest frequency", http.StatusBadRequest)
+		invalidField(w, "cadence", "Choose a digest frequency.")
 		return
 	}
 	p := emailPreferences{Digest: mode, Incidents: r.PostForm.Has("incidents"), Recovery: r.PostForm.Has("recovery"), SIM: r.PostForm.Has("sim")}
@@ -1385,12 +1403,12 @@ func (a *App) saveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	profile := r.FormValue("profile")
 	if profile != "minimal" && profile != "low" && profile != "detailed" {
-		http.Error(w, "invalid profile", http.StatusBadRequest)
+		invalidField(w, "profile", "Choose a traffic profile.")
 		return
 	}
 	assetTargets := strings.TrimSpace(r.FormValue("asset_targets"))
 	if _, err := parseAssetTargets(assetTargets); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		invalidField(w, "asset_targets", err.Error())
 		return
 	}
 	a.assetMu.Lock()

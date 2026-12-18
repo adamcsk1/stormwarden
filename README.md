@@ -492,16 +492,24 @@ The authenticated UI has four bookmarkable pages, all under `BASE_HREF`:
 - **History:** [linked network charts](docs/network-diagnostics.md#network-history-charts), incident and evidence timelines, A/B comparison, and downloadable reports.
 - **Settings:** probe configuration, integration checks, automatic recovery, and maintenance.
 
-Live data regions refresh only while the tab is visible. Open details, focused
-controls, and older incident pages pause their card's updates so reading and
-pagination remain stable. Close details and return to the newest incident page
-to resume. **Refresh view** reads stored data; it does not run probes or fetch
-the router. **Fetch radio now** and maintenance probe actions contact devices.
-Report-list refreshes never replace the date form, and settings are not
-automatically reloaded over unsaved edits. Saving one settings section keeps other
-sections' drafts. Failed initial section loads show a Retry button. Sample ages
-describe when measurements were collected, not when the view last refreshed. Failed refreshes keep the last
-displayed values with a stale-data warning.
+Use **Pause live updates** to read a snapshot without changing sample ages.
+The dashboard shows the pause time and remembers your choice in the current
+tab. Opening another page loads its initial readings. **Refresh** updates
+available sections once; **Resume live updates** restores automatic updates.
+SIM controls and recovery warnings stay live. Server monitoring, alerts,
+and recovery continue while the display is paused.
+
+Automatic updates run only while the tab is visible. Open details, focused
+controls, and older incident pages protect their card from replacement, even
+during a manual refresh. Close details and return to the newest incident page
+to resume that card. **Refresh** reads stored data; **Fetch radio now** and
+maintenance probe actions contact devices. Sample ages describe when measurements
+were collected. Failed refreshes keep the last readings with a stale-data warning.
+
+Report-list refreshes preserve the date form. Saving one settings section keeps
+other sections' drafts. If a field needs correction, the dashboard opens its
+section and shows the error next to the field. A successful save returns focus
+to the initiating control unless you have already moved elsewhere.
 
 The Overview radio card and Settings recovery status show when degradation was
 detected and the earliest possible restart, including the cooldown. The countdown
@@ -524,7 +532,7 @@ To run the real-browser recovery-settings regression, set `CHROME_BIN` to an ins
 
 Run `npm ci`, then `npm test` for the JavaScript behavior tests. DOM tests use jsdom; service-worker tests simulate cache and network responses. `npm run test:coverage` reports coverage for production JavaScript and fails if any script in `internal/app/web/static` is missing from the report.
 
-With `CHROME_BIN` set, `go test ./internal/app -run 'Browser$' -count=1` exercises dashboard startup, panel updates, routing, history selection, SIM controls, and sign-in/out in Chrome. It also checks branding, HTML email previews, service-worker installation, update consent, private-cache exclusion, and offline navigation. Browser execution is not included in Node's coverage percentages. These tests do not replace installation checks on real mobile devices or rendering checks in actual mail clients.
+With `CHROME_BIN` set, `go test ./internal/app -run 'Browser$' -count=1` exercises dashboard startup, panel updates, routing, history selection, SIM controls, and sign-in/out in Chrome. It also checks focus after navigation and form submission, validation inside collapsed sections, branding, HTML email previews, service-worker installation, update consent, private-cache exclusion, and offline navigation. Browser execution is not included in Node's coverage percentages. These tests do not replace screen-reader checks, installation checks on real mobile devices, or rendering checks in actual mail clients.
 
 ## Current Limits
 

@@ -770,8 +770,11 @@ func TestComparisonDistinguishesUnobservedFromHealthy(t *testing.T) {
 	w := httptest.NewRecorder()
 	a.render(w, "compare.html", map[string]any{"A": current, "B": prior, "Range": "24h"})
 	for _, row := range []string{
-		"DNS fail</td><td>No observations</td><td>0.0%", "HTTP failed or connect &gt;250 ms</td><td>0.0%</td><td>No observations",
-		"TCP median</td><td>No observations</td><td>12.0 ms", "TCP P95</td><td>No observations</td><td>12.0 ms", "TCP P99</td><td>No observations</td><td>12.0 ms",
+		`<th scope="row">DNS fail</th><td>No observations</td><td>0.0%</td>`,
+		`<th scope="row">HTTP failed or connect &gt;250 ms</th><td>0.0%</td><td>No observations</td>`,
+		`<th scope="row">TCP median</th><td>No observations</td><td>12.0 ms</td>`,
+		`<th scope="row">TCP P95</th><td>No observations</td><td>12.0 ms</td>`,
+		`<th scope="row">TCP P99</th><td>No observations</td><td>12.0 ms</td>`,
 	} {
 		if !strings.Contains(w.Body.String(), row) {
 			t.Errorf("comparison missing %q", row)

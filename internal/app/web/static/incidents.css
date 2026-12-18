@@ -25,9 +25,14 @@
 
 .timeline, .timeline-slot pre {
   font: 12px ui-monospace, monospace;
-  white-space: pre;
-  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  list-style: none;
   background: #0b1714;
   padding: 10px;
   border-radius: 8px;
+}
+
+.timeline li + li {
+  margin-top: .5em;
 }

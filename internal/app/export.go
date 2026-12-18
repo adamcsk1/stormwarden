@@ -106,8 +106,18 @@ func (a *App) createExport(w http.ResponseWriter, r *http.Request) {
 	case "custom":
 		from, fromErr := time.ParseInLocation("2006-01-02", r.FormValue("from"), a.cfg.Timezone)
 		to, toErr := time.ParseInLocation("2006-01-02", r.FormValue("to"), a.cfg.Timezone)
-		if fromErr != nil || toErr != nil || to.Before(from) || !from.Before(now) {
-			http.Error(w, "invalid date range", http.StatusBadRequest)
+		switch {
+		case fromErr != nil:
+			invalidField(w, "from", "Enter a From date for the custom report.")
+			return
+		case !from.Before(now):
+			invalidField(w, "from", "Choose a From date that has already started in the configured time zone.")
+			return
+		case toErr != nil:
+			invalidField(w, "to", "Enter a Through date for the custom report.")
+			return
+		case to.Before(from):
+			invalidField(w, "to", "Choose a Through date on or after the From date.")
 			return
 		}
 		job.From = from
@@ -115,7 +125,7 @@ func (a *App) createExport(w http.ResponseWriter, r *http.Request) {
 			job.To = end
 		}
 	default:
-		http.Error(w, "invalid range", http.StatusBadRequest)
+		invalidField(w, "range", "Choose a report period.")
 		return
 	}
 	id, err := randomToken()
@@ -131,7 +141,9 @@ func (a *App) createExport(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case a.exportJobs <- job:
+		w.Header().Set("X-Panel-Message", "Report queued.")
 	default:
+		w.Header().Set("X-Panel-Message", "Report queue is full. Try again later.")
 		_, _ = a.db.ExecContext(r.Context(), `UPDATE exports SET status='failed', error='export queue is full' WHERE id=?`, job.ID)
 	}
 	a.renderExports(w, r, "export-list")
@@ -718,6 +730,7 @@ func (a *App) deleteExport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
+	w.Header().Set("X-Panel-Message", "Report deleted.")
 	a.renderExports(w, r, "export-list")
 }
 

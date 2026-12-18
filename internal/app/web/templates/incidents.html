@@ -1,5 +1,6 @@
 {{define "incidents.html"}}
 <div data-history-page="{{.Page}}">
+{{if not .ActiveOnly}}<h3 tabindex="-1" data-focus-key="incident-page">Incidents · Page {{.DisplayPage}}</h3>{{end}}
 {{if .Windows}}<details><summary>Recent evidence windows, including short symptoms</summary>
 <ul class="evidence">{{range .Windows}}<li>{{.Text}}
 <button class="quiet" data-source="{{base}}/ui/windows/{{.ID}}" data-region="next">Load window #{{.ID}}</button><div class="timeline-slot"></div></li>{{end}}</ul></details>{{end}}
@@ -10,17 +11,17 @@
   <span class="badge {{.Severity}}">{{.Severity}}</span>
   <div class="incident-content"><strong>{{.Summary}}</strong><p>{{if $.ActiveOnly}}{{localTime .StartedAt}} / {{end}}Alert category: {{.Category}} / {{if .EndedAt}}recovered{{else}}active{{end}}</p>
     {{if .Classification}}<p>Diagnosis: {{.Classification}}{{if .Confidence}} ({{.Confidence}} confidence){{end}}</p>{{end}}
-    <details id="incident-{{.ID}}"><summary>Evidence and timeline</summary>
+    <details id="incident-{{.ID}}"><summary aria-label="Evidence and timeline for incident #{{.ID}}">Evidence and timeline</summary>
       {{if .EvidenceItems}}<ul class="evidence">{{range .EvidenceItems}}<li>{{.}}</li>{{end}}</ul>{{end}}
       {{if .ContradictionItems}}<p class="muted">Contradictions</p><ul class="contradictions">{{range .ContradictionItems}}<li>{{.}}</li>{{end}}</ul>{{end}}
       {{if .Events}}<code>{{.Events}}</code>{{end}}
-      <button class="quiet" data-source="{{base}}/ui/incidents/{{.ID}}" data-region="next">Load timeline</button><div class="timeline-slot"></div>
+      <button class="quiet" data-source="{{base}}/ui/incidents/{{.ID}}" data-region="next" aria-label="Load timeline for incident #{{.ID}}">Load timeline</button><div class="timeline-slot"></div>
     </details>
   </div>
 </article>
 {{end}}
 </div>
-{{if or .Previous .Next}}<nav class="pagination" aria-label="Incident pages">{{if .Previous}}<button data-source="{{base}}/ui/incidents?page={{.PreviousPage}}" data-region="#incidents-list">Newer</button>{{end}}<span>Page {{.DisplayPage}}</span>{{if .Next}}<button data-source="{{base}}/ui/incidents?page={{.NextPage}}" data-region="#incidents-list">Older</button>{{end}}</nav>{{end}}
+{{if or .Previous .Next}}<nav class="pagination" aria-label="Incident pages">{{if .Previous}}<button data-focus-key="incident-page" data-source="{{base}}/ui/incidents?page={{.PreviousPage}}" data-region="#incidents-list">Newer</button>{{end}}<span>Page {{.DisplayPage}}</span>{{if .Next}}<button data-focus-key="incident-page" data-source="{{base}}/ui/incidents?page={{.NextPage}}" data-region="#incidents-list">Older</button>{{end}}</nav>{{end}}
 {{else}}<p class="empty">{{if .ActiveOnly}}No active problems.{{else}}No incidents recorded. Healthy is quiet.{{end}}</p>{{end}}
 </div>
 {{end}}

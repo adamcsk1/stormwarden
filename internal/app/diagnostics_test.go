@@ -1258,6 +1258,16 @@ func TestDiagnosticCustomExportDates(t *testing.T) {
 		yesterday, tomorrow := today.AddDate(0, 0, -1), today.AddDate(0, 0, 1)
 		cookie := login(t, a)
 		s, _ := a.sessions.get(cookie.Value)
+		for _, tc := range []struct{ dates, field, hint string }{
+			{"", "from", "Enter a From date"},
+			{"from=" + yesterday.Format(time.DateOnly), "to", "Enter a Through date"},
+			{"from=" + today.Format(time.DateOnly) + "&to=" + yesterday.Format(time.DateOnly), "to", "on or after"},
+		} {
+			w := sessionRequest(a.Handler(), "POST", "/ui/exports", "csrf="+s.CSRF+"&range=custom&"+tc.dates, cookie)
+			if w.Code != http.StatusBadRequest || w.Header().Get("X-Panel-Field") != tc.field || !strings.Contains(w.Body.String(), tc.hint) || len(a.exportJobs) != 0 {
+				t.Errorf("missing correction for %s: %d %q", tc.field, w.Code, w.Body.String())
+			}
+		}
 		for _, tc := range []struct{ from, through, end time.Time }{
 			{yesterday, yesterday, today},
 			{today, today, now},
@@ -1267,12 +1277,12 @@ func TestDiagnosticCustomExportDates(t *testing.T) {
 			dates := "from=" + tc.from.Format(time.DateOnly) + "&to=" + tc.through.Format(time.DateOnly)
 			w := sessionRequest(a.Handler(), "POST", "/ui/exports", "csrf="+s.CSRF+"&range=custom&"+dates, cookie)
 			if tc.end.IsZero() {
-				if w.Code != http.StatusBadRequest || len(a.exportJobs) != 0 {
-					t.Error("accepted a future-only export", dates, w.Code)
+				if w.Code != http.StatusBadRequest || w.Header().Get("X-Panel-Field") != "from" || len(a.exportJobs) != 0 {
+					t.Error("future-only export did not identify the start date", dates, w.Code)
 				}
 				continue
 			}
-			if w.Code != http.StatusOK || len(a.exportJobs) != 1 {
+			if w.Code != http.StatusOK || w.Header().Get("X-Panel-Message") != "Report queued." || len(a.exportJobs) != 1 {
 				t.Fatal("export not queued", dates, w.Code)
 			}
 			job := <-a.exportJobs

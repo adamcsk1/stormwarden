@@ -6,6 +6,7 @@ document.addEventListener('submit', async event => {
   if (form.hasAttribute('aria-busy')) return;
   form.setAttribute('aria-busy', 'true');
   const button = event.submitter || form.querySelector('button');
+  const restore = button === document.activeElement;
   const previous = button.textContent;
   button.disabled = true;
   button.textContent = form.id === 'signout' ? 'Signing out…' : 'Signing in…';
@@ -24,4 +25,5 @@ document.addEventListener('submit', async event => {
   button.disabled = false;
   button.textContent = previous;
   form.removeAttribute('aria-busy');
+  if (restore && document.activeElement === document.body) button.focus();
 });

@@ -31,7 +31,7 @@ test('pagination updates only the selected evidence timeline and keeps focus the
   installDOM(t, `<div class="timeline-slot">First</div><div class="timeline-slot">
     <button data-source="/ui/windows/2?page=1" data-region="timeline" data-focus-key="timeline-page">Later</button></div>`);
   const {loadPanel} = await import('../internal/app/web/static/panels.js');
-  t.mock.method(globalThis, 'fetch', async () => new Response('<pre tabindex="-1" data-focus-key="timeline-page">Recovery</pre>'));
+  t.mock.method(globalThis, 'fetch', async () => new Response('<h3 tabindex="-1" data-focus-key="timeline-page">Recovery</h3>'));
   const button = document.querySelector('button');
   button.focus();
   await loadPanel(button);
@@ -80,17 +80,23 @@ test('failed panel submission unlocks controls and preserves the draft', async t
 });
 
 test('retry replaces a failed initial load and restores keyboard focus', {timeout: 5000}, async t => {
-  installDOM(t, '<section data-initial data-source="/summary"><p class="loading">Loading</p></section>');
+  installDOM(t, '<div id="action-status" role="status"></div><section data-initial data-source="/summary"><p class="loading">Loading</p></section>');
   Object.defineProperty(document, 'hidden', {value: false});
   const {loadPanel} = await import('../internal/app/web/static/panels.js');
   const panel = document.querySelector('section');
-  const responses = [new Response(null, {status: 503}), new Response('Live summary')];
+  const responses = [new Response(null, {status: 503}), new Response(null, {status: 503}), new Response('Live summary')];
   t.mock.method(globalThis, 'fetch', async () => responses.shift());
   await loadPanel(panel);
   assert.equal(panel.querySelector('.loading'), null);
   assert.match(panel.nextElementSibling.textContent, /Could not load this section/);
   const retry = panel.nextElementSibling.querySelector('button');
   retry.focus();
+  const failed = once(document, 'panel-complete');
+  retry.click();
+  await failed;
+  assert.equal(document.activeElement, retry);
+  assert.equal(document.getElementById('action-status').textContent, 'Could not load this section.');
+  assert.equal(panel.nextElementSibling.hasAttribute('role'), false);
   const complete = once(document, 'panel-complete');
   retry.click();
   await complete;
@@ -99,15 +105,17 @@ test('retry replaces a failed initial load and restores keyboard focus', {timeou
   assert.equal(document.activeElement, panel);
 });
 
-test('expired session preserves displayed values and offers sign-in instead of retry', async t => {
-  installDOM(t, '<section data-source="/summary">Last reading</section>');
+test('concurrent expired reads preserve displayed values and offer one sign-in instead of retries', async t => {
+  installDOM(t, '<div role="alert" id="session-expiry"></div><section data-source="/summary">Last reading</section><section data-source="/layers"></section>');
+  history.replaceState(null, '', '/diagnostics#mobile-radio');
   const {loadPanel} = await import('../internal/app/web/static/panels.js');
   t.mock.method(globalThis, 'fetch', async () => new Response(null, {status: 401}));
   const panel = document.querySelector('section');
-  await loadPanel(panel);
+  await Promise.all([...document.querySelectorAll('section')].map(section => loadPanel(section)));
   assert.equal(panel.textContent, 'Last reading');
-  const feedback = panel.nextElementSibling;
+  const feedback = document.getElementById('session-expiry');
   assert.match(feedback.textContent, /Session expired/);
-  assert.equal(feedback.querySelector('a').href, location.href);
+  assert.equal(document.querySelectorAll('a').length, 1);
+  assert.equal(feedback.querySelector('a').href, 'https://example.test/diagnostics');
   assert.equal(feedback.querySelector('button'), null);
 });

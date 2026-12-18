@@ -65,8 +65,22 @@ func (a *App) saveFailover(w http.ResponseWriter, r *http.Request) {
 	main, secondary := r.PostFormValue("main"), r.PostFormValue("secondary")
 	outage, err1 := strconv.Atoi(r.PostFormValue("outage"))
 	cooldown, err2 := strconv.Atoi(r.PostFormValue("cooldown"))
-	if (main != "1" && main != "2") || secondary != otherSIM(main) || err1 != nil || err2 != nil || outage < 1 || outage > 1440 || cooldown < 1 || cooldown > 10080 {
-		saveError("Choose distinct SIMs and valid durations.", 400)
+	switch {
+	case main != "1" && main != "2":
+		w.Header().Set("X-Panel-Field", "main")
+		saveError("Choose a main SIM.", 400)
+		return
+	case secondary != otherSIM(main):
+		w.Header().Set("X-Panel-Field", "secondary")
+		saveError("Choose a secondary SIM different from the main SIM.", 400)
+		return
+	case err1 != nil || outage < 1 || outage > 1440:
+		w.Header().Set("X-Panel-Field", "outage")
+		saveError("Enter 1 to 1440 whole minutes for the outage.", 400)
+		return
+	case err2 != nil || cooldown < 1 || cooldown > 10080:
+		w.Header().Set("X-Panel-Field", "cooldown")
+		saveError("Enter 1 to 10080 whole minutes for the retry cooldown.", 400)
 		return
 	}
 	a.recoveryActionMu.Lock()

@@ -1,7 +1,7 @@
 {{define "sim-panel.html"}}
 {{if supportsDevice "read_modem_state"}}
 <div id="sim-control">
-  <div id="sim-status" data-live data-source="{{base}}/ui/modem/sim{{if eq .Page "overview"}}?compact=1{{end}}" data-region="#sim-time" data-load data-poll="5" data-events="refresh-view sim-command-finished">
+  <div id="sim-status" data-live {{if eq .Page "diagnostics"}}data-essential {{end}}data-source="{{base}}/ui/modem/sim{{if eq .Page "overview"}}?compact=1{{end}}" data-region="#sim-time" data-load data-poll="5" data-events="refresh-view sim-command-finished">
     <div role="status"><div id="sim-reading" data-sim-reading><p class="loading">Loading SIM status...</p></div></div>
     <div id="sim-time"></div>
     <div role="status"><div id="sim-message"></div></div>
@@ -10,11 +10,11 @@
   <div id="sim-command" role="status" aria-label="SIM switch status" tabindex="-1" data-sim-action-error></div>
   <form data-command-status method="post" action="{{base}}/ui/modem/sim" data-region="#sim-command">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <button id="sim-slot-1" type="submit" name="slot" value="1" disabled>Switch to SIM 1</button>
-    <button id="sim-slot-2" type="submit" name="slot" value="2" disabled>Switch to SIM 2</button>
+    <button id="sim-slot-1" type="submit" name="slot" value="1" aria-describedby="sim-impact" disabled>Switch to SIM 1</button>
+    <button id="sim-slot-2" type="submit" name="slot" value="2" aria-describedby="sim-impact" disabled>Switch to SIM 2</button>
     <span class="sim-request-status" role="status">Sending switch request...</span>
   </form>
-  <p class="muted">Switching also sets the default SIM and briefly interrupts mobile connectivity. A manual switch pauses Stormwarden failover on this router until you resume it in Settings. Router automatic SIM-switch rules still apply. Read-only router accounts can view status; switching requires write access.</p>
+  <p class="muted"><span id="sim-impact">Switching also sets the default SIM and briefly interrupts mobile connectivity. A manual switch pauses Stormwarden failover on this router until you resume it in Settings.</span> Router automatic SIM-switch rules still apply. Read-only router accounts can view status; switching requires write access.</p>
   {{end}}
 </div>
 {{end}}

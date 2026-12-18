@@ -265,6 +265,7 @@ const layoutBrowserScript = `
     assert(overviewScroll > 0, 'Overview must scroll for history test');
     login.querySelector('.page-nav a[href$="/settings"]').click();
     await until(() => frame.contentDocument?.querySelector('#probe-settings'), 'Settings navigation failed');
+    assert(login.activeElement === login.querySelector('main h1'), 'Settings route did not focus the heading');
     frame.contentWindow.history.back();
     await until(() => frame.contentDocument?.querySelector('#summary .status-row'), 'Back did not restore Overview');
     await until(() => Math.abs(frame.contentWindow.scrollY - overviewScroll) <= 1, 'Back lost Overview scroll position');
@@ -302,6 +303,10 @@ const layoutBrowserScript = `
     login.querySelector('.page-nav a[href$="/settings"]').click();
     await until(() => login.querySelector('#radio-health button'), 'Missing primary health card');
     assert(login.querySelector('#radio-health button').textContent === 'Check connection', 'Device check changed primary card');
+    login.querySelector('.page-nav a').click();
+    await until(() => login.querySelector('a[href$="#mobile-radio"]'), 'Missing radio jump');
+    login.querySelector('a[href$="#mobile-radio"]').click();
+    await until(() => login.activeElement === login.querySelector('#mobile-radio h2'), 'Radio link did not focus its destination');
     for (const width of [360, 768, 1280]) {
       for (const path of ['', 'diagnostics', 'history', 'settings']) {
         const d = await open(path, width);
@@ -342,7 +347,9 @@ const layoutBrowserScript = `
           await until(() => !hour.isConnected, 'One-hour chart did not load');
           const slider = charts.querySelector('input[type="range"]');
           assert(slider.max === '239', 'One-hour inspection intervals missing');
-          const plot = charts.querySelector('.trend svg');
+          const plot = charts.querySelector('.trend [data-plot]');
+          assert(slider.labels[0].textContent.includes('Interval starting') && !slider.hasAttribute('aria-label'), 'Slider label overridden');
+          assert(charts.querySelector('.table-wrap[aria-label] caption') && charts.querySelector('.table-wrap th [tabindex="0"]'), 'Interval data has no keyboard entry point or table caption');
           const box = plot.getBoundingClientRect();
           plot.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, clientX: box.left + box.width / 2}));
           const cursors = [...charts.querySelectorAll('.trend-cursor')];
@@ -365,6 +372,8 @@ const layoutBrowserScript = `
           marker.dispatchEvent(new MouseEvent('click', {bubbles: true}));
           await until(() => charts.querySelector('#chart-detail .trend') && charts.querySelector('#chart-detail .timeline'), 'Incident marker did not open its timeline');
           assert(d.activeElement === charts.querySelector('#chart-detail h3'), 'Timeline heading did not receive focus');
+          const log = charts.querySelector('#chart-detail .timeline');
+          assert(log.scrollWidth <= log.clientWidth + 1 && log.querySelector('li'), 'Timeline text needs horizontal scrolling');
           assert(d.documentElement.scrollWidth <= d.documentElement.clientWidth + 1, 'Timeline overflowed the mobile page');
           charts.querySelector('[data-chart-back]').click();
           assert(d.activeElement === charts.querySelector('[data-open-marker][aria-current]'), 'Did not return to selected incident');
@@ -467,11 +476,29 @@ const layoutBrowserScript = `
     d.querySelector('#refresh-view').focus();
     await frame.contentWindow.testView.loadPanel(list);
     assert(list.nextElementSibling.querySelector('[data-retry-fragment]'), 'Polling discarded failed page selection');
-    list.nextElementSibling.querySelector('[data-retry-fragment]').click();
+    const retryPage = list.nextElementSibling.querySelector('[data-retry-fragment]');
+    retryPage.focus();
+    retryPage.click();
     await until(() => list.querySelector('[data-history-page="1"]'), 'Older page not selected');
+    const pageVisible = number => {
+      const heading = list.querySelector('h3');
+      const box = heading.getBoundingClientRect();
+      assert(d.activeElement === heading && heading.textContent.includes('Page ' + number) && box.top >= 0 && box.bottom <= frame.contentWindow.innerHeight && d.elementFromPoint(box.left + 5, box.top + 5) === heading, 'New incident page out of view or not focused');
+    };
+    pageVisible(2);
     d.querySelector('#refresh-view').click();
     await sleep(100);
     assert(list.querySelector('[data-history-page="1"]'), 'Refresh reset pagination');
+    const newer = list.querySelector('.pagination button');
+    newer.focus();
+    newer.click();
+    await until(() => list.querySelector('[data-history-page="0"]'), 'Newer page not selected');
+    pageVisible(1);
+    const compareWeek = d.querySelector('#compare-panel [data-focus-key="compare:week"]');
+    compareWeek.focus();
+    compareWeek.click();
+    await until(() => d.querySelector('[data-compare-range="week"]'), 'Comparison did not change');
+    assert(d.activeElement === d.querySelector('#compare-panel [aria-pressed=true]'), 'Comparison lost selected button focus');
     for (const name of ['refresh-first', 'selection-first', 'superseded-failure', 'selection-failure', 'superseded-drop', 'selection-drop', 'superseded-timeout', 'selection-timeout']) {
       d = await open('history');
       stage('comparison ' + name);
@@ -546,12 +573,31 @@ const layoutBrowserScript = `
     const report = from.form;
     report.elements.range.value = 'custom';
     report.elements.to.value = '2026-01-01';
+    report.querySelector('button').focus();
     report.requestSubmit();
-    await until(() => report.nextElementSibling?.textContent.includes('invalid date range'), 'Missing report date validation');
+    await until(() => report.querySelector('.alert.error')?.textContent.includes('on or after'), 'Missing report date validation');
+    assert(d.activeElement === report.elements.to && report.elements.to.ariaInvalid === 'true', 'Wrong report correction point');
+    const dateError = d.getElementById(report.elements.to.getAttribute('aria-errormessage'));
+    assert(dateError === report.querySelector('.alert.error') && dateError.ariaLive === 'polite', 'Missing accessible date correction');
     const exportsList = d.querySelector('#exports-list');
     await frame.contentWindow.testView.loadPanel(exportsList);
-    assert(report.nextElementSibling.textContent.includes('invalid date range') && !report.nextElementSibling.hidden, 'Polling cleared report validation');
+    assert(report.querySelector('.alert.error')?.textContent.includes('on or after'), 'Polling cleared report validation');
     assert(!from.disabled && from.value === '2026-01-02' && report.elements.to.value === '2026-01-01', 'Invalid report dates not preserved for correction');
+    report.elements.to.value = '2026-01-02';
+    const queue = report.querySelector('button');
+    queue.focus();
+    queue.click();
+    await until(() => d.querySelector('#action-status').textContent.includes('Report queued'), 'No report confirmation');
+    assert(d.activeElement === queue && !report.querySelector('[aria-invalid]'), 'Queueing report lost focus or retained errors');
+    const reportResult = d.querySelector('#report-result');
+    assert(!reportResult.hidden && reportResult.textContent === 'Report queued.', 'Missing visible report confirmation');
+    const removeReport = exportsList.querySelector('button');
+    assert(removeReport.getAttribute('aria-label').includes('Delete custom report from'), 'Report deletion lacks context');
+    frame.contentWindow.confirm = () => true;
+    removeReport.focus();
+    removeReport.click();
+    await until(() => d.querySelector('#action-status').textContent === 'Report deleted.', 'No deletion confirmation');
+    assert(d.activeElement === d.querySelector('#reports-heading') && !reportResult.hidden && reportResult.textContent === 'Report deleted.', 'Deletion lost focus or left stale feedback');
     d = await open('settings');
     stage('settings draft');
     const note = d.querySelector('[name="note"]');
@@ -578,6 +624,7 @@ const layoutBrowserScript = `
       logoutRequests++;
       return new Promise(resolve => { finishLogout = resolve; });
     };
+    mobileSignout.focus();
     mobileSignout.click();
     d.querySelector('#signout').requestSubmit();
     assert(logoutRequests === 1 && mobileSignout.disabled, 'Duplicate sign-out submitted while the first request was pending');
@@ -585,6 +632,7 @@ const layoutBrowserScript = `
     const authStatus = d.querySelector('[data-auth-status]');
     await until(() => authStatus.textContent.includes('Request failed'), 'Missing sign-out failure');
     assert(authStatus.getClientRects().length && authStatus.getAttribute('role') === 'status' && !mobileSignout.disabled, 'Mobile sign-out failure hidden or control still disabled');
+    assert(d.activeElement === mobileSignout, 'Failed mobile sign-out lost focus');
     frame.contentWindow.fetch = fetchBeforeLogout;
     stage('return during settings save');
     const profile = d.querySelector('#probe-settings [name="profile"]');
@@ -652,6 +700,38 @@ const layoutBrowserScript = `
       }
     }
     d = await open('');
+    stage('paused readings and live recovery');
+    const snapshot = d.querySelector('#summary .status-row');
+    const radio = d.querySelector('.radio-summary');
+    const warning = d.querySelector('.recovery-timing');
+    d.querySelector('#pause-view').click();
+    await frame.contentWindow.testView.loadPanel(d.querySelector('#summary'));
+    await frame.contentWindow.testView.loadPanel(radio.closest('[data-live]'));
+    assert(snapshot.isConnected && radio.isConnected && !warning.isConnected && d.querySelector('[data-recovery-countdown]'), 'Pause replaced readings or froze recovery');
+    d.querySelector('#refresh-view').click();
+    await until(() => d.querySelector('#action-status').textContent.includes('View refreshed'), 'Explicit refresh was not announced');
+    assert(!snapshot.isConnected && d.querySelector('#view-status').textContent.includes('paused'), 'Refresh did not update the paused snapshot');
+    await fetch('/layout-control/recovery/fail', {method: 'POST'});
+    d = await open('');
+    stage('paused recovery after a failed first load');
+    const failedRadio = d.querySelector('[data-source*="/ui/modem?compact"]');
+    const retryRadio = failedRadio.nextElementSibling.querySelector('button');
+    retryRadio.focus();
+    await frame.contentWindow.testView.loadPanel(failedRadio);
+    assert(d.activeElement === retryRadio, 'Another failed poll lost focus on Retry');
+    await fetch('/layout-control/recovery/recover', {method: 'POST'});
+    await frame.contentWindow.testView.loadPanel(failedRadio);
+    assert(failedRadio.querySelector('[data-recovery-countdown]') && !failedRadio.classList.contains('live-stale'), 'Paused card never recovered its live warning');
+    const restored = failedRadio.querySelector('.recovery-timing');
+    await frame.contentWindow.testView.loadPanel(failedRadio);
+    assert(!restored.isConnected && d.activeElement === failedRadio, 'Restoring focus after Retry froze the next recovery warning');
+    d = await open('settings');
+    assert(d.querySelector('#pause-view').textContent === 'Resume live updates' && d.querySelector('#probe-settings'), 'Paused tab did not load Settings after a reload');
+    d.querySelector('.page-nav a').click();
+    await until(() => d.querySelector('#summary .status-row'), 'Paused navigation did not load Overview');
+    assert(d.querySelector('#pause-view').textContent === 'Resume live updates', 'Navigation resumed background updates');
+    d.querySelector('#pause-view').click();
+    await until(() => !d.querySelector('[aria-busy]') && d.querySelector('#view-status').textContent.includes('View refreshed'), 'Resume did not refresh live data');
     stage('visibility and outage');
     const count = async () => (await (await fetch('/layout-control/count')).text()).length;
     const before = await count();
@@ -675,8 +755,13 @@ const layoutBrowserScript = `
     const settings = new DOMParser().parseFromString(await (await fetch('/stormwarden/ui/settings')).text(), 'text/html');
     const csrf = settings.querySelector('[name="csrf"]').value;
     await fetch('/stormwarden/logout', {method: 'POST', body: new URLSearchParams({csrf})});
-    await refreshed(d, '#summary');
-    assert(d.querySelector('#summary').nextElementSibling.textContent.includes('Session expired'), 'Expired session lacks sign-in instruction');
+    d.querySelector('#refresh-view').click();
+    await until(() => d.querySelector('#session-expiry a') && !d.querySelector('[aria-busy]'), 'Expired session lacks sign-in instruction');
+    assert(d.querySelectorAll('a[href="' + d.location.href + '"]').length === 1 && d.querySelector('#session-expiry').textContent.includes('Session expired'), 'Session notice missing or duplicated');
+    assert(d.querySelector('[data-recovery-countdown]').textContent.includes('unavailable'), 'Session expiry left a running countdown');
+    await fetch('/stormwarden/login', {method: 'POST', body: new URLSearchParams({password: 'correct-password'})});
+    d.querySelector('.page-nav a[href$="/settings"]').click();
+    await until(() => frame.contentDocument?.querySelector('#probe-settings'), 'Navigation after signing in elsewhere kept the expired session');
     document.querySelector('#browser-result').textContent = 'PASS';
   } catch (error) {
     document.querySelector('#browser-result').textContent = 'FAIL: ' + document.querySelector('#browser-result').dataset.stage + ': ' + error.stack;
